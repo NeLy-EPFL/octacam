@@ -43,6 +43,7 @@ crashed transfer or lost frames.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -445,6 +446,131 @@ class AssembleResult:
     frame_count: int = 0
     dest_path: Path | None = None
     error: str | None = None
+    # The failure was a share that stopped answering, not the data: worth
+    # building the stack again once the share is back (`wait_for_share`).
+    transient: bool = False
+
+
+# A share that stops answering fails the call in flight with one of these while
+# the kernel reconnects (the NAS is a CIFS `soft` mount): sv-nas1 was silent
+# twice for 180 s on 2026-10-28 and a verified 5 GB stack's rename got EAGAIN.
+_TRANSIENT_ERRNOS = frozenset(
+    {
+        errno.EAGAIN,
+        errno.EBUSY,
+        errno.EIO,
+        errno.ETIMEDOUT,
+        errno.EHOSTDOWN,
+        errno.EHOSTUNREACH,
+        errno.ENETDOWN,
+        errno.ENETUNREACH,
+        errno.ENETRESET,
+        errno.ECONNABORTED,
+        errno.ECONNRESET,
+        errno.ENOTCONN,
+        errno.ESTALE,
+    }
+)
+# The waits between attempts while a share is away: ~10 min in all, two of the
+# NAS's 180 s reconnects with room to spare.
+SHARE_RETRY_DELAYS_S: tuple[float, ...] = (5, 15, 30, 60, 120, 180, 180)
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """Whether *exc* (or what it wraps: tifffile re-raises) is a share outage."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and cur.errno in _TRANSIENT_ERRNOS:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def wait_for_share(*folders: Path) -> bool:
+    """Wait (`SHARE_RETRY_DELAYS_S`) until every one of *folders* can be listed
+    again; False if one is still away at the end.
+    """
+    for delay in SHARE_RETRY_DELAYS_S:
+        time.sleep(delay)
+        try:
+            for folder in folders:
+                os.listdir(folder)
+        except OSError as e:
+            log.info("2P stacks: %s still not answering", e)
+            continue
+        return True
+    return False
+
+
+def _page_count(path: Path) -> int:
+    import tifffile
+
+    with tifffile.TiffFile(path) as tf:
+        return len(tf.pages)
+
+
+def _landed(temp_path: Path, dest_path: Path, n: int) -> bool:
+    """Whether a rename that reported failure was done anyway: the server can
+    apply it and lose the reply. Only a temp that is provably gone (not merely
+    unreachable) and a destination with all *n* pages count.
+    """
+    try:
+        os.stat(temp_path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        return False
+    try:
+        return _page_count(dest_path) == n
+    except Exception:
+        return False
+
+
+def _discard(temp_path: Path) -> None:
+    """Remove a failed stack's temp file; a share still away keeps it (the
+    caller's fallback must not die of the cleanup).
+    """
+    try:
+        temp_path.unlink(missing_ok=True)
+    except OSError as e:
+        log.warning(
+            "2P stacks: could not remove %s (%s); delete it by hand", temp_path, e
+        )
+
+
+def _promote(temp_path: Path, dest_path: Path, n: int) -> str | None:
+    """Sync the verified *temp_path* to disk and rename it onto *dest_path*, riding
+    out a share outage (`SHARE_RETRY_DELAYS_S`). None on success, else the
+    reason (*temp_path* is left for the caller to remove).
+    """
+    for delay in (*SHARE_RETRY_DELAYS_S, None):
+        try:
+            fd = os.open(temp_path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temp_path, dest_path)
+            return None
+        except OSError as e:
+            if _landed(temp_path, dest_path, n):
+                log.info("2P stacks: %s was renamed despite %s", dest_path, e)
+                return None
+            if delay is None or not is_transient_error(e):
+                return f"failed promoting {temp_path}: {e}"
+            log.info(
+                "2P stacks: renaming %s failed (%s) \N{EM DASH} share not "
+                "answering, retrying in %gs",
+                temp_path.name,
+                e,
+                delay,
+            )
+            time.sleep(delay)
+    return None  # unreachable: the last delay is None
 
 
 def _ome_metadata(plan: ChannelPlan, experiment_xml: Path) -> dict:
@@ -557,8 +683,12 @@ def assemble_channel_stack(
         with tifffile.TiffWriter(temp_path, bigtiff=True, ome=True) as writer:
             writer.write(_frames(), shape=shape, dtype=dtype, metadata=metadata)
     except Exception as e:
-        temp_path.unlink(missing_ok=True)
-        return AssembleResult(ok=False, error=f"failed writing {temp_path}: {e}")
+        _discard(temp_path)
+        return AssembleResult(
+            ok=False,
+            error=f"failed writing {temp_path}: {e}",
+            transient=is_transient_error(e),
+        )
     except BaseException:
         # A cancelled job (KeyboardInterrupt/SystemExit) must not leave a
         # multi-GB partial stack behind on the NAS (real 2026-10-15 cancel).
@@ -590,22 +720,20 @@ def assemble_channel_stack(
                             error=f"page {i} does not match source {src}",
                         )
     except Exception as e:
-        temp_path.unlink(missing_ok=True)
-        return AssembleResult(ok=False, error=f"failed verifying {temp_path}: {e}")
+        _discard(temp_path)
+        return AssembleResult(
+            ok=False,
+            error=f"failed verifying {temp_path}: {e}",
+            transient=is_transient_error(e),
+        )
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
 
-    try:
-        fd = os.open(temp_path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temp_path, dest_path)
-    except OSError as e:
-        temp_path.unlink(missing_ok=True)
-        return AssembleResult(ok=False, error=f"failed promoting {temp_path}: {e}")
+    error = _promote(temp_path, dest_path, n)
+    if error is not None:
+        _discard(temp_path)
+        return AssembleResult(ok=False, error=error)
 
     return AssembleResult(ok=True, frame_count=n, dest_path=dest_path)
 

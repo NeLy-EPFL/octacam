@@ -30,6 +30,10 @@ from octacam.transfer import TransferResult, transfer_folder, transfer_tree
 
 log = logging.getLogger("octacam")
 
+# How many times a channel's stack is built again after a share outage failed
+# it (`AssembleResult.transient`) before its frames are copied as they are.
+STACK_RETRIES = 1
+
 
 @dataclass(frozen=True)
 class CopyMode:
@@ -135,6 +139,7 @@ def copy_twophoton_folder(
         make_progress_logger,
         plan_assembly,
         tifffile_available,
+        wait_for_share,
     )
 
     src = folder.path
@@ -161,15 +166,27 @@ def copy_twophoton_folder(
         if _stack_is_complete(stack, ch.source_files, recheck=mode.by_content):
             result.skipped.append(stack.name)
             continue
-        assembled = assemble_channel_stack(
-            ch.source_files,
-            stack,
-            axis=ch.axis or "T",
-            experiment_xml=experiment_xml if experiment_xml.is_file() else None,
-            full_verify=mode.verify,
-            on_progress=make_progress_logger(src, ch.channel),
-            declared_count=ch.declared_count,
-        )
+        for attempt in range(1 + STACK_RETRIES):
+            assembled = assemble_channel_stack(
+                ch.source_files,
+                stack,
+                axis=ch.axis or "T",
+                experiment_xml=experiment_xml if experiment_xml.is_file() else None,
+                full_verify=mode.verify,
+                on_progress=make_progress_logger(src, ch.channel),
+                declared_count=ch.declared_count,
+            )
+            if assembled.ok or not assembled.transient or attempt == STACK_RETRIES:
+                break
+            log.info(
+                "2P stacks: %s %s: %s \N{EM DASH} share not answering, building "
+                "the stack again once it is back",
+                src,
+                ch.channel,
+                assembled.error,
+            )
+            if not wait_for_share(src, dest):
+                break
         if assembled.ok:
             result.copied.append(stack.name)
             log.info(

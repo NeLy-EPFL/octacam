@@ -11,6 +11,8 @@ numeric groups at all, also confirmed present alongside genuine per-frame
 files on real data.
 """
 
+import errno
+import os
 from pathlib import Path
 
 import pytest
@@ -506,3 +508,169 @@ def test_plan_assembly_zstack_repeated_over_time_stacks_each_plane(tmp_path):
         "ChanA_Z03.tif",
     ]
     assert all(c.frame_count == 4 for c in plan.ready)
+
+
+# ------------------------------------------------- share outages (CIFS soft mount)
+
+
+def _eagain(*args, **kwargs):
+    raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+
+
+@pytest.fixture
+def no_wait(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr(ttiff.time, "sleep", slept.append)
+    return slept
+
+
+def _one_channel(tmp_path, frames=3):
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    _write_experiment_xml(folder, timepoints=frames)
+    _write_streaming_channel(folder, "ChanA", frames)
+    (ch,) = plan_assembly(folder).channels
+    return folder, ch, folder / ch.dest_name
+
+
+def test_a_rename_failed_by_a_share_outage_is_retried(tmp_path, monkeypatch, no_wait):
+    # 2026-10-28: the NAS stopped answering for 180 s and a verified 5 GB
+    # ChanB stack's rename got EAGAIN; its frames were copied instead.
+    folder, ch, dest = _one_channel(tmp_path)
+    real_replace = os.replace
+    calls = iter([_eagain, _eagain, real_replace])
+    monkeypatch.setattr(ttiff.os, "replace", lambda *a: next(calls)(*a))
+    result = assemble_channel_stack(ch.source_files, dest)
+    assert result.ok
+    assert no_wait == list(ttiff.SHARE_RETRY_DELAYS_S[:2])
+    with tifffile.TiffFile(dest) as tf:
+        assert len(tf.pages) == 3
+    assert not list(folder.glob("*.octacam-assemble-part*"))
+
+
+def test_a_rename_the_server_did_despite_the_error_counts(
+    tmp_path, monkeypatch, no_wait
+):
+    # The server can apply the rename and lose the reply.
+    _, ch, dest = _one_channel(tmp_path)
+    real_replace = os.replace
+
+    def done_but_lost(src, dst):
+        real_replace(src, dst)
+        _eagain()
+
+    monkeypatch.setattr(ttiff.os, "replace", done_but_lost)
+    result = assemble_channel_stack(ch.source_files, dest)
+    assert result.ok
+    assert no_wait == []
+    with tifffile.TiffFile(dest) as tf:
+        assert len(tf.pages) == 3
+
+
+def test_a_rename_refused_for_another_reason_is_not_retried(
+    tmp_path, monkeypatch, no_wait
+):
+    folder, ch, dest = _one_channel(tmp_path)
+
+    def denied(*args):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(ttiff.os, "replace", denied)
+    result = assemble_channel_stack(ch.source_files, dest)
+    assert not result.ok
+    assert not result.transient
+    assert no_wait == []
+    assert not dest.exists()
+    assert not list(folder.glob("*.octacam-assemble-part*"))
+
+
+def test_a_share_that_never_comes_back_fails_the_rename(tmp_path, monkeypatch, no_wait):
+    folder, ch, dest = _one_channel(tmp_path)
+    monkeypatch.setattr(ttiff.os, "replace", _eagain)
+    result = assemble_channel_stack(ch.source_files, dest)
+    assert not result.ok
+    assert "failed promoting" in result.error
+    assert no_wait == list(ttiff.SHARE_RETRY_DELAYS_S)
+    assert not dest.exists()
+    assert not list(folder.glob("*.octacam-assemble-part*"))
+
+
+def test_a_write_failed_by_a_share_outage_is_marked_transient(tmp_path, monkeypatch):
+    folder, ch, dest = _one_channel(tmp_path)
+    real_read = ttiff._read_single_page
+    reads = {"n": 0}
+
+    def flaky_read(path):
+        reads["n"] += 1
+        if reads["n"] == 2:
+            raise OSError(errno.EIO, "Input/output error")
+        return real_read(path)
+
+    monkeypatch.setattr(ttiff, "_read_single_page", flaky_read)
+    result = assemble_channel_stack(ch.source_files, dest)
+    assert not result.ok
+    assert result.transient
+    assert not list(folder.glob("*.octacam-assemble-part*"))
+
+
+def test_is_transient_error_looks_through_a_wrapping_exception():
+    try:
+        try:
+            _eagain()
+        except OSError as e:
+            raise ValueError("tifffile wrapped it") from e
+    except ValueError as wrapped:
+        assert ttiff.is_transient_error(wrapped)
+    assert not ttiff.is_transient_error(ValueError("bad data"))
+    assert not ttiff.is_transient_error(FileNotFoundError(errno.ENOENT, "gone"))
+
+
+def test_a_stack_failed_by_an_outage_is_built_again_not_copied_as_frames(
+    tmp_path, monkeypatch, no_wait
+):
+    from octacam.plugins.twophoton import copying
+    from octacam.plugins.twophoton.matching import classify_twophoton_folder
+
+    folder, ch, _ = _one_channel(tmp_path)
+    source = classify_twophoton_folder(folder)
+    assert source is not None and source.kind == "image"
+    dest = tmp_path / "nas" / "rec"
+    real_assemble = ttiff.assemble_channel_stack
+    attempts = []
+
+    def outage_once(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return ttiff.AssembleResult(ok=False, error="EIO", transient=True)
+        return real_assemble(*args, **kwargs)
+
+    monkeypatch.setattr(ttiff, "assemble_channel_stack", outage_once)
+    mode = copying.CopyMode(verify=True, by_content=False, dry_run=False)
+    result = copying.copy_twophoton_folder(source, dest, mode)
+    assert len(attempts) == 2
+    assert not result.failed
+    assert (dest / ch.dest_name).is_file()
+    assert not list(dest.glob("ChanA_0*"))  # no frame-by-frame fallback
+    assert no_wait == [ttiff.SHARE_RETRY_DELAYS_S[0]]
+
+
+def test_a_stack_still_failing_after_the_outage_falls_back_to_frames(
+    tmp_path, monkeypatch, no_wait
+):
+    from octacam.plugins.twophoton import copying
+    from octacam.plugins.twophoton.matching import classify_twophoton_folder
+
+    folder, ch, _ = _one_channel(tmp_path)
+    source = classify_twophoton_folder(folder)
+    assert source is not None
+    dest = tmp_path / "nas" / "rec"
+    monkeypatch.setattr(
+        ttiff,
+        "assemble_channel_stack",
+        lambda *a, **k: ttiff.AssembleResult(ok=False, error="EIO", transient=True),
+    )
+    mode = copying.CopyMode(verify=True, by_content=False, dry_run=False)
+    result = copying.copy_twophoton_folder(source, dest, mode)
+    assert not result.failed
+    assert not (dest / ch.dest_name).exists()
+    assert len(list(dest.glob("ChanA_0*"))) == 3

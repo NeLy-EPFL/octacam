@@ -269,6 +269,11 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- **2P stacks survive a NAS that stops answering** (`twophoton`): a stack whose
+  final rename failed while the share reconnected (a CIFS `soft` mount returns
+  EAGAIN/EIO) is renamed again for up to ~10 min, and one whose write failed
+  that way is built again once the share is back, instead of its frames being
+  copied one by one with an ERROR to notice and `twophoton reassemble` to run.
 - **No more false "started N pulse(s) late" on external-trigger rigs.** The
   start check compared when each camera's first frames reached the host, and
   six acA1920s on one USB bus deliver a pulse up to 2.4 periods apart: every
