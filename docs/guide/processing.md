@@ -252,3 +252,15 @@ watch from a terminal with `octacam jobs attach`.
     (with how many warnings it logged; **Notify me** makes those desktop
     notifications), and Start recording asks first while a step is still
     running. `octacam jobs list` shows each job's warning count.
+
+!!! info "New recordings go first"
+    A run moves its data first (transcode, transfer, the plugins' data steps
+    such as the 2P copy) and builds its presentation outputs last (grids, their
+    transfer, renders). While a run is on its presentation outputs, it **pauses
+    between folders whenever another job has data to move** (a job starting,
+    in its data steps, or any run transcoding) and picks up where it was once
+    that data is through: `octacam jobs list` shows it as *paused
+    (data-first)*. So a session's job started while the previous one still
+    builds grids gets the new recordings onto the destination first, and the
+    renders of both follow. A job paused by hand in its data steps holds back
+    no one.

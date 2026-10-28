@@ -207,6 +207,108 @@ def test_pause_gate_does_not_swallow_interrupt(monkeypatch):
         pj.pause_gate(pj.NullReporter(), unit="file")
 
 
+# ------------------------------------------------------- data before presentation
+
+
+def _other_job(job_id, *, locked=True, **fields):
+    """A job directory as another worker leaves it; *locked* holds its flock
+    like a live worker (the handle is returned so the test keeps it).
+    """
+    import fcntl
+
+    jd = pj.job_dir(job_id)
+    jd.mkdir(parents=True, exist_ok=True)
+    pj.write_status(jd, pj.JobStatus(job_id=job_id, pid=999_999, **fields))
+    if not locked:
+        return None
+    handle = open(pj._lock_path(jd), "a+")  # noqa: SIM115
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    return handle
+
+
+@pytest.mark.parametrize(
+    ("fields", "locked", "waiting"),
+    [
+        ({"state": "starting"}, False, True),  # just spawned, no lock yet
+        ({"state": "running", "stage": "data"}, True, True),
+        (
+            {
+                "state": "running",
+                "stage": "data",
+                "paused": True,
+                "paused_reason": "capture-active",
+            },
+            True,
+            True,
+        ),
+        ({"state": "running", "stage": "presentation"}, True, False),
+        # Paused by hand, it may stay so for hours: nothing waits on it.
+        (
+            {
+                "state": "running",
+                "stage": "data",
+                "paused": True,
+                "paused_reason": "manual",
+            },
+            True,
+            False,
+        ),
+        ({"state": "running", "stage": "data"}, False, False),  # crashed
+        ({"state": "running"}, True, False),  # a worker from before stages
+        ({"state": "done", "stage": "data"}, False, False),
+    ],
+)
+def test_data_waiting_reads_the_other_jobs(cache_dir, fields, locked, waiting):
+    handle = _other_job("other", locked=locked, **fields)
+    try:
+        assert pj.data_waiting() is waiting
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def test_data_waiting_ignores_the_run_itself(cache_dir, monkeypatch):
+    handle = _other_job("me", state="running", stage="data")
+    try:
+        monkeypatch.setattr(pj.os, "getpid", lambda: 999_999)
+        assert pj.data_waiting() is False
+    finally:
+        handle.close()
+
+
+def test_data_waiting_counts_any_transcode(cache_dir, monkeypatch):
+    from octacam import session_cache
+
+    monkeypatch.setattr(session_cache, "transcode_running", lambda: 1)
+    assert pj.data_waiting() is True
+
+
+def test_presentation_work_yields_to_another_job_s_data(monkeypatch):
+    # 2026-10-28: a day's grids and renders held back the next day's data.
+    from octacam import session_cache
+
+    monkeypatch.setattr(session_cache, "capture_active", lambda: False)
+    seq = iter([True, True, False])
+    monkeypatch.setattr(pj, "data_waiting", lambda: next(seq, False))
+    monkeypatch.setattr(pj.time, "sleep", lambda s: None)
+    reporter = _FakeReporter()
+    reporter.begin_stage(pj.PRESENTATION)
+    pj.pause_gate(reporter, unit="folder")
+    assert reporter.calls == [(True, "data-first"), (True, "data-first"), (False, None)]
+
+
+def test_data_work_never_yields_to_another_job(monkeypatch):
+    from octacam import session_cache
+
+    monkeypatch.setattr(session_cache, "capture_active", lambda: False)
+    monkeypatch.setattr(pj, "data_waiting", lambda: pytest.fail("must not ask"))
+    monkeypatch.setattr(pj.time, "sleep", lambda s: pytest.fail("must not wait"))
+    reporter = _FakeReporter()
+    reporter.begin_stage(pj.DATA)
+    pj.pause_gate(reporter, unit="file")
+    assert reporter.calls == []
+
+
 # ------------------------------------------------------------- _finish_gui_session
 
 

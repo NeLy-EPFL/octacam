@@ -46,6 +46,12 @@ FAILED = "failed"
 CANCELLED = "cancelled"
 _TERMINAL = frozenset({DONE, FAILED, CANCELLED})
 
+# A run's stages: its data first (transcode, transfer, the plugins' data steps),
+# then the presentation outputs (grids, their transfer, the plugins' renders).
+# A run in its presentation stage yields to another job's data (`pause_gate`).
+DATA = "data"
+PRESENTATION = "presentation"
+
 JOBS_DIR_NAME = "jobs"
 STATUS_FILENAME = "status.json"
 LOG_FILENAME = "log.txt"
@@ -73,8 +79,11 @@ class JobStatus:
     job_id: str
     state: str = STARTING  # starting|running|done|failed|cancelled
     phase: str | None = None  # transcode|grid|transfer|None
+    stage: str | None = None  # DATA|PRESENTATION|None (not started)
     paused: bool = False
-    paused_reason: str | None = None  # None|manual|capture-active|capture-active+manual
+    # None, or "+"-joined: capture-active, data-first (another job's data goes
+    # first), manual.
+    paused_reason: str | None = None
     pid: int | None = None
     session_id: str | None = None
     started: str = ""
@@ -320,6 +329,11 @@ class NullReporter:
     detached job records the run, and nothing pauses it by hand.
     """
 
+    stage: str | None = None
+
+    def begin_stage(self, stage: str) -> None:
+        self.stage = stage
+
     def begin_phase(self, phase: str, total: int) -> None:
         pass
 
@@ -382,6 +396,11 @@ class JobReporter(NullReporter):
     def _set_percent(self, done: float, total: float) -> None:
         if total > 0:
             self._status.percent = round(max(0.0, min(100.0, 100.0 * done / total)), 1)
+
+    def begin_stage(self, stage: str) -> None:
+        self.stage = stage
+        self._status.stage = stage
+        self._flush(force=True)
 
     def begin_phase(self, phase: str, total: int) -> None:
         self._status.phase = phase
@@ -573,8 +592,9 @@ def worker(jd: Path | None) -> Iterator[NullReporter]:
 def pause_gate(
     reporter: NullReporter, *, unit: str, ignore_capture: bool = False
 ) -> None:
-    """Block at a work-unit boundary while a gui/record holds the cameras or the
-    job is paused by hand, polling every second.
+    """Block at a work-unit boundary while a gui/record holds the cameras, while
+    another job has data to move and this run is on its presentation outputs
+    (`data_waiting`), or while the job is paused by hand, polling every second.
 
     A cancel or Ctrl-C interrupts the sleep. The capture pause has no timeout,
     so `ignore_capture` is the operator's only way past it.
@@ -584,6 +604,8 @@ def pause_gate(
         reasons = []
         if not ignore_capture and session_cache.capture_active():
             reasons.append("capture-active")
+        if reporter.stage == PRESENTATION and data_waiting():
+            reasons.append("data-first")
         if reporter.manually_paused():
             reasons.append("manual")
         if not reasons:
@@ -601,6 +623,33 @@ def pause_gate(
     if announced:
         reporter.set_paused(False, None)
         log.info("Resumed processing.")
+
+
+def data_waiting() -> bool:
+    """Whether another run has data to move: a detached job starting or in its
+    data stage (unless paused by hand: it may stay so for hours), or any run
+    transcoding. A run's own transcode marker is gone by its presentation stage.
+
+    New recordings reach the destination first: a job spawned while an older
+    one builds grids or renders gets the machine and the network.
+    """
+    if session_cache.transcode_running():
+        return True
+    me = os.getpid()
+    for jd in _job_dirs():
+        status = read_status(jd)
+        if status is None or status.pid == me:
+            continue
+        status = _reconcile(jd, status)
+        if status.state == STARTING:
+            return True
+        if (
+            status.state == RUNNING
+            and status.stage == DATA
+            and "manual" not in (status.paused_reason or "")
+        ):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------

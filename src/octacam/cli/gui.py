@@ -354,8 +354,13 @@ def gui(
         controller.close()
         plugins.teardown_all()
         rig_lock.close()  # a relaunch need not wait for this process to exit
-        # Drop the marker before a processing job starts, or it parks at once.
-        capture_stack.close()
         process_after = app is not None and app.state.app_state.process_after
-        _finish_gui_session(session_id, config_dir, process_after)
+        try:
+            # Spawned while the marker still holds every other job, so one on
+            # its grids/renders sees the new job (`starting`) and lets its data
+            # go first. The marker drops right after: the child takes its
+            # first gate only after its imports.
+            _finish_gui_session(session_id, config_dir, process_after)
+        finally:
+            capture_stack.close()
         log.info("octacam stopped.")

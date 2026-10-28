@@ -174,6 +174,7 @@ def run(
         lambda folder: config_for_recording(folder, options.config_dir)
     )
     done = Transcoded()
+    reporter.begin_stage(process_jobs.DATA)
     if options.transcode:
         jobs = transcode_jobs(folders, options.recursive)
         if not jobs:
@@ -234,6 +235,8 @@ def run(
             transfer_failed += failed
             for folder in plugin_folders if failed else ():
                 failed_by_folder[folder] = failed_by_folder.get(folder, 0) + failed
+        # The data is on its way: from here this run yields to a newer job's.
+        reporter.begin_stage(process_jobs.PRESENTATION)
         grids = (
             build_grids(done.outputs, done.rewritten, options, configs, reporter, bar)
             if options.grid

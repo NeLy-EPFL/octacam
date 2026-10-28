@@ -701,7 +701,13 @@ share one WebSocket.
 
 **Background-processing notice** (`js/jobs.js`): a GUI session marks
 capture-active, so a detached `process` job finishes its current step and
-parks until the GUI closes; the GUI only makes that visible. `ws.jobs_loop`
+parks until the GUI closes; the GUI only makes that visible. A run marks its
+stage (`JobStatus.stage`: `data` = transcode/transfer/plugin data steps, then
+`presentation` = grids/grid transfer/renders); at a presentation gate it also
+waits while another job has data to move (`process_jobs.data_waiting`, reason
+`data-first`), so new recordings reach the NAS before old renders. The GUI
+spawns its exit job *before* dropping its capture marker so no older job slips
+a step into that gap. `ws.jobs_loop`
 polls `AppState.refresh_jobs` every `JOBS_INTERVAL_S` and broadcasts WS `jobs`
 = `{live: [process_jobs.notice_dict], ended: [...]}` when it changes (also in
 `/api/system`). The strip announces pause/end transitions (never what was

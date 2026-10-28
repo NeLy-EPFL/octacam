@@ -173,6 +173,13 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- **New recordings go first** (`octacam process`): a job on its grids or renders
+  pauses between folders while another job has data to move (starting, in its
+  transcode/transfer/2P-copy steps, or any run transcoding), so a session's job
+  gets its recordings to the destination before the previous day's
+  presentation outputs; `jobs list` shows *paused (data-first)*. The GUI now
+  starts its job before releasing the cameras, so an older job cannot slip a
+  step in between.
 - **Breaking: `octacam record --output` is now `--out`** (`-o` is unchanged), as
   in deeperfly and spintrack.
 - **Breaking: the root `-l`/`--log-level` option is gone**; logging is INFO, and

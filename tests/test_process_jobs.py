@@ -285,7 +285,17 @@ def test_worker_transcodes_and_marks_done(cache_dir, tmp_path):
     s = pj.read_status(jd)
     assert s.state == "done" and s.files_done == s.files_total == 1
     assert s.percent == 100.0
+    assert s.stage == "data"  # no grid or transfer: never got past its data
     assert (folder / "cam.mp4").exists()
+
+
+def test_worker_reaches_its_presentation_stage_after_its_data(cache_dir, tmp_path):
+    # Its grids and renders are what a newer job's data goes before.
+    folder = _recording_folder(tmp_path)
+    jd, result = _run_worker("w2", folder, "--no-transfer")
+    assert result.exit_code == 0, result.output
+    s = pj.read_status(jd)
+    assert s.state == "done" and s.stage == "presentation"
 
 
 def test_worker_failure_marks_failed(cache_dir, tmp_path, monkeypatch):
