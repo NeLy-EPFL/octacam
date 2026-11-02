@@ -3,8 +3,11 @@
 import fcntl
 import os
 
+import pytest
+
 from octacam.files import (
     PARTIAL_INFIX,
+    atomic_write,
     atomic_write_text,
     flock_held,
     is_partial,
@@ -62,3 +65,15 @@ def test_flock_held(tmp_path):
         pass
     else:
         raise AssertionError("an unopenable path must raise")
+
+
+def test_a_failed_atomic_write_keeps_the_previous_file(tmp_path):
+    # A full disk while the final summary replaces the provisional one must not
+    # leave a truncated file: a raw take's geometry lives in it.
+    path = tmp_path / "recording_summary.json"
+    atomic_write_text(path, '{"provisional": true}\n')
+    with pytest.raises(OSError, match="No space"), atomic_write(path) as handle:
+        handle.write('{"fin')
+        raise OSError(28, "No space left on device")
+    assert path.read_text() == '{"provisional": true}\n'
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]

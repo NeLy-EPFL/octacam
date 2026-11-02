@@ -193,3 +193,15 @@ def test_resolve_config_dir_keeps_a_rig_config_that_was_recorded_into(tmp_path):
     rig = _nested(tmp_path / "rig", config=True)
     (rig / CONFIG_SNAPSHOT_FILENAME).write_text("# rig\n")
     assert resolve_config_dir(rig) == rig
+
+
+def test_timestamps_are_written_whole_into_the_subfolder(tmp_path):
+    import numpy as np
+
+    from octacam.recording_format import write_timestamps
+
+    path = write_timestamps(tmp_path, {"cam0_timestamp_ns": np.arange(3)})
+    assert path == tmp_path / RECORDING_INFO_DIRNAME / "timestamps.npz"
+    with np.load(path) as data:
+        assert data["cam0_timestamp_ns"].tolist() == [0, 1, 2]
+    assert [p.name for p in path.parent.iterdir()] == ["timestamps.npz"]

@@ -282,6 +282,11 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- **A full disk at the end of a take no longer erases its summary.** The
+  final summary overwrote the provisional one in place, so a write that failed
+  (a disk filled by a long raw take) left an empty file, and a raw take lost
+  the geometry `octacam process` needs. The summary and `timestamps.npz` are
+  now written to a temp and renamed into place.
 - **No more false "started N pulse(s) late" on external-trigger rigs.** The
   start check compared when each camera's first frames reached the host, and
   six acA1920s on one USB bus deliver a pulse up to 2.4 periods apart: every

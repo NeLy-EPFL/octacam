@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from octacam.ffmpeg import encoder_of, nvenc_max_sessions
+from octacam.files import atomic_write, atomic_write_text
 
 if TYPE_CHECKING:
     from octacam.cameras.take import CameraStats
@@ -132,8 +133,10 @@ def write_summary(folder: str | Path, summary: dict) -> Path:
     always use it); return its path.
     """
     path = Path(folder) / RECORDING_INFO_DIRNAME / RECORDING_SUMMARY_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(summary, indent=2) + "\n")
+    # Atomic: the final summary replaces the provisional one written at the
+    # start, and a full disk at the end of a long take must not truncate it to
+    # nothing (a raw take's geometry lives there).
+    atomic_write_text(path, json.dumps(summary, indent=2) + "\n")
     return path
 
 
@@ -142,9 +145,10 @@ def write_timestamps(folder: str | Path, arrays: dict[str, np.ndarray]) -> Path:
     `octacam_recording` subfolder; return its path.
     """
     path = Path(folder) / RECORDING_INFO_DIRNAME / TIMESTAMPS_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # The keys are array names, never `allow_pickle`; the numpy stubs cannot tell.
-    np.savez_compressed(path, **arrays)  # pyrefly: ignore[bad-argument-type]
+    with atomic_write(path, "xb") as handle:
+        # The keys are array names, never `allow_pickle`; the numpy stubs cannot
+        # tell.
+        np.savez_compressed(handle, **arrays)  # pyrefly: ignore[bad-argument-type]
     return path
 
 
