@@ -291,13 +291,19 @@ class FfmpegVideoWriter(AsyncFrameWriter):
         self._filename = filename
         self._stderr_tail.clear()
         # bufsize=0: frames go straight to the pipe (no Python-side
-        # double-buffering) and the write syscall releases the GIL.
+        # double-buffering) and the write syscall releases the GIL. Its own
+        # process group keeps a terminal Ctrl-C (SIGINT to the foreground group)
+        # off the encoder: ffmpeg would finalize the file at once and exit 255,
+        # so the frames octacam writes while it stops the take would hit a
+        # closed pipe and every video would read as failed. octacam closes
+        # stdin on the way out, and if octacam dies the pipe's EOF ends ffmpeg.
         self._proc = subprocess.Popen(
             args,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             bufsize=0,
+            process_group=0,
         )
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr, args=(self._proc,), daemon=True

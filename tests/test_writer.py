@@ -436,3 +436,57 @@ def test_a_failed_sink_only_ever_refuses():
     assert wait_until(lambda: writer.failed, timeout=2.0, interval=0.001)
     assert {writer.write(frame) for _ in range(10)} == {REFUSED}
     writer.close()
+
+
+_CTRL_C_CHILD = """
+import os, sys, time
+import numpy as np
+from octacam.writer import FfmpegVideoWriter
+
+writer = FfmpegVideoWriter()
+assert writer.open(sys.argv[1], 30.0, (64, 48))
+frame = np.zeros((48, 64), np.uint8)
+written = 0
+print("ready", flush=True)
+try:
+    while True:
+        written += writer.write(frame).value == "written"
+        time.sleep(0.01)
+except KeyboardInterrupt:
+    # What `octacam record` does on Ctrl-C: finish the take, then close.
+    for _ in range(20):
+        written += writer.write(frame).value == "written"
+        time.sleep(0.01)
+writer.close()
+print(written, writer.frames_written, writer.failed, flush=True)
+"""
+
+
+def test_a_terminal_ctrl_c_does_not_reach_the_capture_encoder(tmp_path):
+    # A terminal's Ctrl-C is a SIGINT to its whole foreground process group.
+    # The encoder must not get it: ffmpeg would finalize the file at once and
+    # exit 255, failing every frame octacam writes while it stops the take.
+    import os
+    import signal
+    import sys
+
+    out = tmp_path / "ctrl_c.mkv"
+    with subprocess.Popen(
+        [sys.executable, "-c", _CTRL_C_CHILD, str(out)],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as child:
+        try:
+            assert child.stdout is not None
+            assert child.stdout.readline().strip() == "ready"
+            time.sleep(0.3)
+            os.killpg(child.pid, signal.SIGINT)
+            written, frames_written, failed = child.stdout.readline().split()
+            assert child.wait(timeout=30) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+    assert failed == "False"
+    assert int(frames_written) == int(written) > 20
+    assert len(read_all_frames(out)) == int(written)
