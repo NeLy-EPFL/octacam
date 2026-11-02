@@ -65,6 +65,12 @@ train the recording was counted against (`pulse_train`), whether the take
 `completed` (ran to its end rather than being stopped) and a cross-camera `sync`
 verdict with its warnings and informational `notes`.
 
+octacam writes a provisional summary (`provisional: true`, no frames counted)
+when a take starts and replaces it when the take ends. If octacam dies during
+the take (a crash, a hard kill, a power cut), that provisional summary is what
+stays: `octacam check` reports the recording as interrupted, and `octacam
+process` still transcodes the frames that reached the disk.
+
 ### Frame alignment and missed trigger pulses
 
 A camera that misses a trigger pulse delivers no frame for it, and nothing in
@@ -168,8 +174,8 @@ from the recorder's own accounting: per frame from `timestamps.npz` when it was
 saved, otherwise from the summary's per-camera counts, which are authoritative.
 The recorder's own `sync` verdict counts: a failed one is a problem. Unequal frame
 counts are only a warning when the take was aborted or stopped before its train
-ended (`completed` false). A folder whose summary or timestamps cannot be read is
-reported as *unreadable* and fails the check.
+ended (`completed` false). An interrupted take (above) fails the check, as does a
+folder whose summary or timestamps cannot be read (reported as *unreadable*).
 
 Recordings made before octacam counted pulses (summary `schema_version` < 4)
 are checked by re-deriving the pulse of every frame from `timestamps.npz` —

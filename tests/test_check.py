@@ -676,3 +676,10 @@ def test_a_fake_recording_checks_the_same_with_or_without_timestamps(
             "frames stay aligned"
         )
     ]
+
+
+def test_a_take_octacam_died_during_is_a_problem(tmp_path):
+    # Only the teardown replaces the summary written at the start: one still on
+    # disk counts no frame, which must not read as a clean recording.
+    rec = _summary4(tmp_path / "a", [_cam4("top", 0), _cam4("bottom", 0)], aborted=True)
+    assert any("interrupted" in p for p in check_recording(rec).problems)

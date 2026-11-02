@@ -282,6 +282,13 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- **A take octacam died during is no longer lost or passed as clean.** Its
+  provisional summary (written at the start, counting no frame) stayed, so
+  `octacam process` skipped every video as "0 frames" although they held the
+  take, and `octacam check` reported it ok. The provisional summary is now
+  marked (`provisional`; older ones are recognized), `process` transcodes what
+  reached the disk (a raw file sized by its bytes, an encoded one when it
+  decodes a frame), and `check` reports the take as interrupted.
 - **No more false "started N pulse(s) late" on external-trigger rigs.** The
   start check compared when each camera's first frames reached the host, and
   six acA1920s on one USB bus deliver a pulse up to 2.4 periods apart: every

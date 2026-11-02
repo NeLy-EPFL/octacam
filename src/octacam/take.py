@@ -626,7 +626,9 @@ class Take:
         before the teardown rewrites it.
         """
         self._write_config_snapshot(camera_params)
-        self._write_summary([take.stats() for take in self.camera_takes], aborted=True)
+        self._write_summary(
+            [take.stats() for take in self.camera_takes], aborted=True, provisional=True
+        )
 
     def start_sequence(self) -> None:
         """Prime, then count, then start the train, and set `hooks_done`. Each
@@ -968,7 +970,9 @@ class Take:
         except Exception:
             log.exception("Failed to save the camera parameter files to %s", info_dir)
 
-    def _write_summary(self, stats: list[CameraStats], aborted: bool) -> None:
+    def _write_summary(
+        self, stats: list[CameraStats], aborted: bool, *, provisional: bool = False
+    ) -> None:
         """Write the summary (its `file` entries name videos in the recording
         folder).
         """
@@ -986,6 +990,7 @@ class Take:
                 first_frame_wall_ns=self.first_frame_wall_ns,
                 ended_by=self.ended_by,
                 duration_limit_s=self.ceiling[1] if self.ceiling else None,
+                provisional=provisional,
             )
             log.info("Wrote recording summary: %s", write_summary(folder, summary))
         except Exception:

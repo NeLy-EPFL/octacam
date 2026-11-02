@@ -12,6 +12,7 @@ import contextlib
 import functools
 import logging
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,11 +26,13 @@ from octacam.config import (
     load_config_dir,
     resolve_dir_template,
 )
+from octacam.ffmpeg import find_ffmpeg, quiet_argv
 from octacam.files import is_partial
 from octacam.grid import build_grid_video
 from octacam.recording_format import (
     RECORDING_SUMMARY_FILENAME,
     find_recordings,
+    is_provisional,
     is_recording_dir,
     read_summary,
     recording_folder,
@@ -788,6 +791,7 @@ def transcode_jobs(paths: list[Path], recursive: bool) -> list[TranscodeJob]:
             data = _read_summary(directory)
             if data is not None:
                 fps_target = data.get("fps_target")
+                interrupted = is_provisional(data)
                 for entry in data.get("cameras", []):
                     name = entry.get("file")
                     if not name:
@@ -795,10 +799,8 @@ def transcode_jobs(paths: list[Path], recursive: bool) -> list[TranscodeJob]:
                     video = directory / name
                     if not video.exists():
                         log.warning("%s lists %s but it is missing", summary_path, name)
-                    elif entry.get("frames") == 0:
-                        _warn_zero_frames(video)
-                    else:
-                        add(_job_from_entry(video, entry, fps_target))
+                    elif job := _job_for(video, entry, fps_target, interrupted):
+                        add(job)
                 return
         loose = sorted(
             p
@@ -827,10 +829,12 @@ def transcode_jobs(paths: list[Path], recursive: bool) -> list[TranscodeJob]:
         else:
             entry = None
             fps_target = None
+            interrupted = False
             if recording_summary_path(path.parent).exists():
                 data = _read_summary(path.parent)
                 if data is not None:
                     fps_target = data.get("fps_target")
+                    interrupted = is_provisional(data)
                     entry = next(
                         (
                             e
@@ -839,10 +843,9 @@ def transcode_jobs(paths: list[Path], recursive: bool) -> list[TranscodeJob]:
                         ),
                         None,
                     )
-            if entry is not None and entry.get("frames") == 0:
-                _warn_zero_frames(path)
-            elif entry is not None:
-                add(_job_from_entry(path, entry, fps_target))
+            if entry is not None:
+                if job := _job_for(path, entry, fps_target, interrupted):
+                    add(job)
             else:
                 log.warning(
                     "No %s entry for %s; transcoding with defaults",
@@ -893,6 +896,47 @@ def find_recording_dirs(roots: list[Path], recursive: bool) -> list[Path]:
             "to copy the recordings found beneath the path(s) above."
         )
     return result
+
+
+def _job_for(
+    video: Path, entry: dict, fps_target: float | None, interrupted: bool
+) -> TranscodeJob | None:
+    """The transcode of one camera's video from its summary entry, or None for
+    a video that holds no frame.
+
+    A take octacam died during (`interrupted`: its provisional summary counts
+    no frame) keeps what reached the disk: a raw file is sized by its bytes,
+    and an encoded one is kept when it decodes a frame.
+    """
+    if entry.get("frames") != 0:
+        return _job_from_entry(video, entry, fps_target)
+    if interrupted and (
+        video.stat().st_size > 0 if video.suffix == ".raw" else _decodes_a_frame(video)
+    ):
+        log.warning(
+            "%s: octacam stopped during this take (its summary is the provisional "
+            "one), so its frames are uncounted; transcoding what is on disk",
+            video,
+        )
+        return _job_from_entry(video, {**entry, "frames": None}, fps_target)
+    _warn_zero_frames(video)
+    return None
+
+
+def _decodes_a_frame(video: Path) -> bool:
+    """Whether ffmpeg decodes a frame from *video* (a header-only file fails)."""
+    try:
+        cmd = quiet_argv(find_ffmpeg(), "-v", "error", "-i", str(video))
+        result = subprocess.run(
+            [*cmd, "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except OSError, RuntimeError, subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0
 
 
 def _job_from_entry(video: Path, entry: dict, fps_target: float | None) -> TranscodeJob:
