@@ -282,6 +282,13 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- **A rotated or flipped camera no longer misses pulses on large sensors.**
+  Baking the View tab's orientation into the video ran a numpy strided copy
+  in each camera's grab loop: 8-14 ms per quarter turn of a 2048x2048 frame,
+  longer than the 8 ms period at 125 fps, so four such cameras missed 13-20 %
+  of their pulses (fake cameras, filled). It now uses OpenCV's kernels
+  (0.7 ms; a flip 0.15 ms instead of 0.8 ms), and the same take misses under
+  0.5 %.
 - **No more false "started N pulse(s) late" on external-trigger rigs.** The
   start check compared when each camera's first frames reached the host, and
   six acA1920s on one USB bus deliver a pulse up to 2.4 periods apart: every
