@@ -8,6 +8,7 @@ run the wrong rig. The live settings are strict instead:
 `RecordingSettings.updated` rejects a bad value.
 """
 
+import contextlib
 import dataclasses
 import datetime
 import difflib
@@ -19,7 +20,7 @@ import time
 import tomllib
 import types
 import typing
-from collections.abc import Sequence
+from collections.abc import Generator, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple
@@ -121,8 +122,8 @@ class RecordConfig(BaseModel):
     record start (`resolve_save_path`).
     """
 
-    fps: float = 100.0
-    duration: float = 5.0
+    fps: PositiveFloat = 100.0
+    duration: PositiveFloat = 5.0
     duration_unit: DurationUnit = "seconds"
     trigger_source: TriggerSource = "software"
     preview_trigger_source: PreviewTriggerSource = "auto"
@@ -206,7 +207,8 @@ class TransferConfig(BaseModel):
 class GuiConfig(BaseModel):
     """The `[gui]` section: pure web-UI render settings (rig-tunable)."""
 
-    display_refresh_interval_ms: int = 33
+    # At least 1 ms: 0 would spin the preview loop.
+    display_refresh_interval_ms: Annotated[int, Field(ge=1)] = 33
     # The rig's default theme; a browser's own choice overrides it.
     theme: Literal["dark", "light"] = "dark"
 
@@ -502,6 +504,60 @@ _SETTINGS_FIELDS = frozenset(f.name for f in dataclasses.fields(RecordingSetting
 # ---------------------------------------------------------------------------
 
 
+# Keys an older octacam read and this one ignores, by table ("" is the top
+# level). Old rig configs and recordings' config snapshots still carry them, and
+# they are not the typo `_warn_unknown_keys` is there to catch.
+_RETIRED_KEYS: dict[str, frozenset[str]] = {
+    "": frozenset({"expected_cols", "grid", "layout", "nas"}),
+    "record": frozenset(
+        {"experiment", "experimenter", "subject_number", "trial_number"}
+    ),
+    "transcode": frozenset({"crf", "format", "pix_fmt", "preset"}),
+    "gui": frozenset(
+        {
+            "check_record_started_timer_interval_ms",
+            "crf_default",
+            "dock_max_width",
+            "dock_min_width",
+            "duration_default",
+            "duration_max",
+            "duration_min",
+            "duration_unit_default_index",
+            "fps_default",
+            "fps_max",
+            "fps_min",
+            "pix_fmt_default",
+            "preset_default",
+            "record_countdown_timer_interval_ms",
+            "record_form_default",
+            "save_dir_edit_height_factor",
+            "save_directory_default",
+            "save_frame_timestamps_default",
+            "trigger_source_default_index",
+            "video_writer_default",
+            "video_writer_default_index",
+        }
+    ),
+    # Older snapshots' 2P settings, which the twophoton plugin still reads.
+    "transfer": frozenset({"twophoton"}),
+}
+
+
+def _warn_unknown_keys(
+    table: dict, known: Iterable[str], context: str, retired: Iterable[str] = ()
+) -> None:
+    """Warn about each key of `table` the config does not read: a misspelled
+    key would otherwise leave its setting at the default without a word.
+    """
+    known = list(known)
+    for key in table:
+        if key in known or key in retired:
+            continue
+        close = difflib.get_close_matches(str(key), known, n=1)
+        hint = f' (did you mean "{close[0]}"?)' if close else ""
+        log.warning('Ignoring unknown key "%s" in %s%s', key, context, hint)
+
+
 def _parse_visualization(src: object) -> list[VisualizationConfig]:
     """Parse the optional `[[visualization]]` array.
 
@@ -516,10 +572,11 @@ def _parse_visualization(src: object) -> list[VisualizationConfig]:
     result: list[VisualizationConfig] = []
     seen_names: set[str] = set()
     for index, entry in enumerate(src):
-        context = f'the {index}th "visualization" entry'
+        context = f'"visualization" entry {index + 1}'
         if not isinstance(entry, dict):
             log.warning("Ignoring %s as it is not a table", context)
             continue
+        _warn_unknown_keys(entry, VisualizationConfig.model_fields, context)
         viz = _lenient_validate(VisualizationConfig, entry, context, None)
         if viz is None:
             continue
@@ -539,7 +596,8 @@ def _validate_visualization_cameras(config: OctacamConfig) -> None:
     """
     if not config.visualization or not config.cameras:
         return
-    known = {c.name for c in config.cameras if c.name}
+    # A camera without a name records, and is laid out, under its serial.
+    known = {c.name or c.serial_number for c in config.cameras}
     unknown = sorted(
         {
             cell
@@ -598,21 +656,21 @@ def _lenient_validate[ModelT: BaseModel, DefaultT](
                         'Ignoring %s: invalid "%s" (%s)', context, key, err["msg"]
                     )
                     return fallback
-            removable = {
-                err["loc"][0]
-                for err in exc.errors()
-                if err["loc"]
-                and isinstance(err["loc"][0], str)
-                and err["loc"][0] in data
-            }
+            # Each invalid field with its first error, which names the rule.
+            removable: dict[str, str] = {}
+            for err in exc.errors():
+                key = err["loc"][0] if err["loc"] else None
+                if isinstance(key, str) and key in data:
+                    removable.setdefault(key, err["msg"])
             if not removable:
-                log.warning(
-                    'Could not parse the "%s" config section; using defaults', context
-                )
+                log.warning("Could not parse %s; using defaults", context)
                 return fallback
-            for key in removable:
+            for key, msg in removable.items():
                 log.warning(
-                    'Ignoring invalid "%s" in %s; using the default', key, context
+                    'Ignoring invalid "%s" in %s (%s); using the default',
+                    key,
+                    context,
+                    msg,
                 )
                 data.pop(key, None)
 
@@ -638,6 +696,7 @@ def _parse_plugins(plugins_src: object) -> list[PluginConfig]:
             raw_name = entry.get("name")
             if isinstance(raw_name, str) and raw_name:
                 name = raw_name
+                _warn_unknown_keys(entry, PluginConfig.model_fields, f'plugin "{name}"')
                 raw_options = entry.get("options", {})
                 if isinstance(raw_options, dict):
                     options = raw_options
@@ -647,9 +706,7 @@ def _parse_plugins(plugins_src: object) -> list[PluginConfig]:
                         name,
                     )
         if not name:
-            log.warning(
-                'Ignoring the %dth entry of "plugins" as it is malformed', index
-            )
+            log.warning('Ignoring "plugins" entry %d as it is malformed', index + 1)
             continue
         if name in seen:
             log.warning('Ignoring duplicate plugin "%s" in the config file', name)
@@ -680,6 +737,9 @@ def _parse_users(users_src: object) -> dict[str, UserConfig]:
             continue
         plugins = {k: dict(v) for k, v in entry.items() if isinstance(v, dict)}
         fields = {k: v for k, v in entry.items() if not isinstance(v, dict)}
+        _warn_unknown_keys(
+            fields, UserConfig.model_fields.keys() - {"plugins"}, f"[users.{initials}]"
+        )
         try:
             users[initials] = UserConfig(**fields, plugins=plugins)
         except ValidationError as e:
@@ -714,10 +774,10 @@ def _parse_cameras(cameras_src: list) -> list[CameraConfig]:
     used_serial_numbers: set[str] = set()
     used_names: set[str] = set()
 
-    for index, src in enumerate(cameras_src):
+    for index, src in enumerate(cameras_src, start=1):
         if not isinstance(src, dict) or "serial_number" not in src:
             log.warning(
-                'Ignoring the %dth entry of "cameras" as its "serial_number" is absent',
+                'Ignoring "cameras" entry %d as its "serial_number" is absent',
                 index,
             )
             continue
@@ -725,31 +785,30 @@ def _parse_cameras(cameras_src: list) -> list[CameraConfig]:
             serial_number = _scalar_str(src["serial_number"])
         except ValueError:
             log.warning(
-                'Ignoring the %dth entry of "cameras" as its "serial_number" is not a '
-                "scalar",
+                'Ignoring "cameras" entry %d as its "serial_number" is not a scalar',
                 index,
             )
             continue
         if serial_number in used_serial_numbers:
             log.warning(
-                'Ignoring the %dth entry of "cameras" as its "serial_number" is not '
-                "unique",
+                'Ignoring "cameras" entry %d as its "serial_number" is not unique',
                 index,
             )
             continue
         used_serial_numbers.add(serial_number)
 
+        _warn_unknown_keys(src, CameraConfig.model_fields, f'"cameras" entry {index}')
         fields = dict(src)
         fields["serial_number"] = serial_number
         camera = _lenient_validate(
             CameraConfig,
             fields,
-            f'the {index}th entry of "cameras"',
+            f'"cameras" entry {index}',
             CameraConfig(serial_number=serial_number),
         )
         if camera.name and not is_safe_segment(camera.name):
             log.warning(
-                'Ignoring unsafe "name" %r in the %dth entry of "cameras"; '
+                'Ignoring unsafe "name" %r in "cameras" entry %d; '
                 "falling back to the serial number",
                 camera.name,
                 index,
@@ -760,7 +819,7 @@ def _parse_cameras(cameras_src: list) -> list[CameraConfig]:
         effective_name = camera.name or serial_number
         if effective_name in used_names:
             log.warning(
-                'Ignoring the %dth entry of "cameras" as its "name" is not unique',
+                'Ignoring "cameras" entry %d as its "name" is not unique',
                 index,
             )
             continue
@@ -781,7 +840,10 @@ def _parse_section[ModelT: BaseModel, DefaultT](
     if not isinstance(src, dict):
         log.warning('Ignoring "%s" in octacam config as it is not a table', key)
         return default
-    return _lenient_validate(model_cls, src, key, model_cls())
+    _warn_unknown_keys(
+        src, model_cls.model_fields, f"[{key}]", _RETIRED_KEYS.get(key, ())
+    )
+    return _lenient_validate(model_cls, src, f"[{key}]", model_cls())
 
 
 class ConfigError(Exception):
@@ -926,6 +988,9 @@ def parse_config(file_path: str | Path) -> OctacamConfig:
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{file_path}: {e}") from e
 
+    _warn_unknown_keys(
+        data, OctacamConfig.model_fields, "octacam config", _RETIRED_KEYS[""]
+    )
     config.backend = _parse_backend(data.get("backend"))
     config.record = parse_record_section(data)
     config.transcode = _parse_section(
@@ -957,6 +1022,27 @@ def parse_config(file_path: str | Path) -> OctacamConfig:
     log.info("Found %d camera(s) in octacam config file", len(config.cameras))
     _validate_visualization_cameras(config)
     return config
+
+
+@contextlib.contextmanager
+def captured_warnings() -> Generator[list[str]]:
+    """Collect, instead of logging, the warnings parsing a config logs while the
+    block runs (each ignored key or value), for a caller that reports them
+    itself, such as `octacam doctor`.
+    """
+    warnings: list[str] = []
+
+    def collect(record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.WARNING and record.pathname == __file__:
+            warnings.append(record.getMessage())
+            return False
+        return True
+
+    log.addFilter(collect)
+    try:
+        yield warnings
+    finally:
+        log.removeFilter(collect)
 
 
 def find_config_file(config_dir: str | Path) -> Path:

@@ -18,6 +18,7 @@ from octacam.cli._common import (
     check_user,
     command,
     open_rig,
+    positive,
     resolve_config_arg,
     resolve_enabled,
     stderr_console,
@@ -156,7 +157,10 @@ def record(
     fps: Annotated[
         float | None,
         typer.Option(
-            "--fps", "-f", help="Frame rate (default: the config's `record.fps`)."
+            "--fps",
+            "-f",
+            help="Frame rate (default: the config's `record.fps`).",
+            callback=positive,
         ),
     ] = None,
     duration: Annotated[
@@ -167,6 +171,7 @@ def record(
             help="Recording duration in seconds (default: the config's "
             "`record.duration` and `record.duration_unit`). Given here, it is "
             "exact: a plugin that would end the take itself does not.",
+            callback=positive,
         ),
     ] = None,
     out: Annotated[

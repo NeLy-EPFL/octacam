@@ -13,7 +13,13 @@ from typing import TYPE_CHECKING, Annotated, Self
 import typer
 from typer.core import TyperCommand
 
-from octacam.cli._common import Verbose, command, resolve_config_arg, stderr_console
+from octacam.cli._common import (
+    Verbose,
+    command,
+    positive,
+    resolve_config_arg,
+    stderr_console,
+)
 
 if TYPE_CHECKING:
     from rich.progress import TaskID
@@ -229,7 +235,9 @@ def check(
     fps: Annotated[
         float | None,
         typer.Option(
-            "--fps", help="Trigger rate to check against (default: each summary's)."
+            "--fps",
+            help="Trigger rate to check against (default: each summary's).",
+            callback=positive,
         ),
     ] = None,
     as_json: Annotated[

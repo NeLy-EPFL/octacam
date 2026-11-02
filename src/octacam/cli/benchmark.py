@@ -18,6 +18,7 @@ from octacam.cli._common import (
     Verbose,
     command,
     open_rig,
+    positive,
     resolve_config_arg,
     stderr_console,
     warn_if_transcoding,
@@ -308,13 +309,19 @@ def benchmark(
     fps: Annotated[
         float | None,
         typer.Option(
-            "--fps", "-f", help="Target fps to test (default: from the config)."
+            "--fps",
+            "-f",
+            help="Target fps to test (default: from the config).",
+            callback=positive,
         ),
     ] = None,
     duration: Annotated[
         float,
         typer.Option(
-            "--duration", "-d", help="Seconds per measurement window (each scenario)."
+            "--duration",
+            "-d",
+            help="Seconds per measurement window (each scenario).",
+            callback=positive,
         ),
     ] = 5.0,
     find_max: Annotated[
