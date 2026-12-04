@@ -92,6 +92,11 @@ class Plugin:
         off with 0; True once sent. Only a ``drives_opto`` plugin has outputs."""
         return False
 
+    def get_opto_power(self) -> int:
+        """Return the current power level of the opto output (0-255).
+        Or -1 if the opto plugin isn't running."""
+        return -1
+
     def opto_forced(self, channel: int) -> bool:
         """Whether an operator override holds opto ``channel`` on (set_opto
         cannot switch it off)."""

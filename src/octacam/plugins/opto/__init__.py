@@ -205,6 +205,11 @@ class OptoPlugin(SerialPlugin):
         self.channels[channel - 1].power = self.stimulation_power
         return self._gate(channel, duration_s, self.stimulation_power)
 
+    def get_opto_power(self) -> int:
+        """Return the current power level of the opto output (0-255).
+        Or -1 if the opto plugin isn't running."""
+        return self.stimulation_power
+
     def opto_forced(self, channel: int) -> bool:
         return channel in self._forced
 

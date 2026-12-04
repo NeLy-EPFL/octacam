@@ -206,17 +206,17 @@ class LoopLog:
             + [f"light{channel}" for channel in channels]
         )
         self._events.writerow(
-            ["frame", "timestamp_ns", "corridor", "channel", "event", "displacement_px", "duration_s"]
+            ["frame", "timestamp_ns", "corridor", "channel", "event", "displacement_px", "duration_s","stim_power"]
         )
         self._flushed = time.monotonic()
 
     def frame(
-        self, frame: TapFrame, latency_ms: float, balls: list[Ball | None], lights: list[bool]
+        self, frame: TapFrame, latency_ms: float, balls: list[Ball | None], lights: list[int]
     ) -> None:
         row: list = [frame.pulse, frame.timestamp_ns, f"{latency_ms:.2f}"]
         for ball in balls:
             row += ["", "", ""] if ball is None else [f"{ball.x:.2f}", f"{ball.y:.2f}", f"{ball.score:.3f}"]
-        self._frames.writerow(row + [int(on) for on in lights])
+        self._frames.writerow(row + [on for on in lights])
         now = time.monotonic()
         if now - self._flushed >= FLUSH_PERIOD_S:
             self._flushed = now
@@ -231,6 +231,7 @@ class LoopLog:
         kind: str,
         displacement: float | None = None,
         duration: float | None = None,
+        stim_power: int | None = None,
     ) -> None:
         self._events.writerow(
             [
@@ -241,6 +242,7 @@ class LoopLog:
                 kind,
                 "" if displacement is None else f"{displacement:.2f}",
                 "" if duration is None else f"{duration:.3f}",
+                "" if stim_power is None else f"{stim_power:d}",
             ]
         )
 
@@ -378,7 +380,9 @@ class ClosedLoopPlugin(Plugin):
             self._log = loop_log
             for state in self._states.values():
                 if state.forced:
-                    loop_log.event(None, state.pair.corridor, state.pair.channel, "override_on")
+                    opto = self._opto()
+                    stim_power = opto.get_opto_power() if opto is not None else 0
+                    loop_log.event(None, state.pair.corridor, state.pair.channel, "override_on", stim_power=stim_power)
         if self._tracking is None:
             log.warning(
                 "closedloop: no balls tracked yet (%s); the loop starts once all %d "
@@ -494,12 +498,14 @@ class ClosedLoopPlugin(Plugin):
             for corridor, displacement in pushes:
                 lit |= self._on_push(frame, now, corridor, displacement, loop_log, live)
             if loop_log is not None and tracking is not None:
+                opto = self._opto()
+                light_power = opto.get_opto_power() if opto is not None else 0
                 lights = [
-                    any(
+                    light_power if any(
                         s.lit_since is not None or s.forced
                         for s in self._states.values()
                         if s.pair.channel == ch
-                    )
+                    ) else 0
                     for ch in self.channels
                 ]
                 loop_log.frame(frame, latency_ms, balls, lights)
@@ -538,7 +544,12 @@ class ClosedLoopPlugin(Plugin):
             else:
                 kind = "stim_failed"
         if loop_log is not None:
-            loop_log.event(frame, corridor, state.pair.channel, kind, displacement)
+            if kind == "stim":
+                opto = self._opto()
+                stim_power = opto.get_opto_power() if opto is not None else 0
+                loop_log.event(frame, corridor, state.pair.channel, kind, displacement, stim_power=stim_power)
+            else:
+                loop_log.event(frame, corridor, state.pair.channel, kind, displacement)
         return kind == "stim"
 
     def _lights_out(self) -> None:
@@ -604,7 +615,8 @@ class ClosedLoopPlugin(Plugin):
             state.lit_since = None
             if loop_log is not None:
                 kind = "override_on" if forced else "override_off"
-                loop_log.event(frame, state.pair.corridor, state.pair.channel, kind)
+                stim_power = opto.get_opto_power() if opto is not None else 0
+                loop_log.event(frame, state.pair.corridor, state.pair.channel, kind, stim_power=stim_power if kind == "override_on" else None)
         return changed
 
     def _hold(
