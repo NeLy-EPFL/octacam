@@ -70,7 +70,7 @@ class OptoPlugin(SerialPlugin):
     # A silent board is most likely not flashed yet, not wedged.
     recover_silent = False
     _link: TriggerboxLink
-    stimulation_power: int = 255  # the default power for set_opto, 0-255
+    stimulation_power: int
 
     def __init__(
         self,
@@ -78,6 +78,7 @@ class OptoPlugin(SerialPlugin):
         baud: int = DEFAULT_BAUD,
         auto_flash: bool = False,
         channels: list[OptoChannel] | None = None,
+        stimulation_power: int = 255,
     ):
         super().__init__(
             TriggerboxLink(self._on_state, self._on_link_broken),
@@ -86,17 +87,19 @@ class OptoPlugin(SerialPlugin):
             auto_flash=auto_flash,
         )
         self.channels = channels or []
+        stimulation_power = max(0, min(255, stimulation_power))
+        self.stimulation_power = stimulation_power
         self._forced: set[int] = set()  # channels held on by the override
         self._stop = threading.Event()
         self._keepalive: threading.Thread | None = None
 
     @classmethod
     def from_options(cls, options: dict) -> OptoPlugin:
-        raw = options.get("channels", [])
-        if not isinstance(raw, list) or len(raw) > MAX_OPTO:
+        channels_raw = options.get("channels", [])
+        if not isinstance(channels_raw, list) or len(channels_raw) > MAX_OPTO:
             raise ValueError(f"'channels' must be an array of at most {MAX_OPTO} tables")
         channels: list[OptoChannel] = []
-        for number, entry in enumerate(raw, start=1):
+        for number, entry in enumerate(channels_raw, start=1):
             if not isinstance(entry, dict):
                 raise ValueError(f"opto channel {number} must be a table, got {entry!r}")
             pin = str(entry.get("pin", "")).upper()
@@ -111,11 +114,13 @@ class OptoPlugin(SerialPlugin):
                     pulse_ms=max(0.0, float(entry.get("pulse_ms", 10.0))),
                 )
             )
+        stimulation_power = int(options.get("stimulation_power", 255))
         return cls(
             device=str(options.get("device") or DEFAULT_DEVICE),
             baud=int(options.get("baud", DEFAULT_BAUD)),
             auto_flash=bool(options.get("auto_flash", False)),
             channels=channels,
+            stimulation_power=stimulation_power,
         )
 
     # ------------------------------------------------------------ link
@@ -167,7 +172,11 @@ class OptoPlugin(SerialPlugin):
         return None
 
     def status(self) -> dict:
-        return {**super().status(), "channels": [asdict(c) for c in self.channels]}
+        return {
+            **super().status(),
+            "channels": [asdict(c) for c in self.channels],
+            "stimulation_power": self.stimulation_power
+        }
 
     def snapshot_options(self, params: dict | None) -> dict | None:
             options = {"stimulation_power": self.stimulation_power}
