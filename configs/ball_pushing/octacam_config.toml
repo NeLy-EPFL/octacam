@@ -42,7 +42,7 @@ pairs = [
   { corridor = 5, control = 6, channel = 3 },
 ]
 direction = "up"        # away from the start chambers (the flies start at the bottom)
-push_px = 10.0
+push_px = 40.0
 min_on_s = 1.0          # a push lights the pair at least this long, and while the ball moves
 refractory_s = 0.0
 enabled = true
