@@ -18,7 +18,7 @@ from octacam.config import (
     TransferConfig,
     compose_save_dir,
     duration_to_seconds,
-    increment_trailing_number,
+    increment_take_number,
     load_config_dir,
     normalize_dir,
     parse_config,
@@ -99,12 +99,47 @@ def test_normalize_dir():
     assert normalize_dir("a\\b").endswith("/a/b")
 
 
-def test_increment_trailing_number():
-    assert increment_trailing_number("/data/001-bhv") == "/data/002-bhv"
-    assert increment_trailing_number("/d/240101_/Fly1/009") == "/d/240101_/Fly1/010"
-    assert increment_trailing_number("/data/run007/trial003") == "/data/run007/trial004"
-    assert increment_trailing_number("/data/999") == "/data/1000"
-    assert increment_trailing_number("/data/no-number") == "/data/no-number"
+def test_increment_take_number():
+    assert increment_take_number("/data/001-bhv") == "/data/002-bhv"
+    assert increment_take_number("/d/240101_/Fly1/009") == "/d/240101_/Fly1/010"
+    assert increment_take_number("/data/run007/trial003") == "/data/run007/trial004"
+    assert increment_take_number("/data/001_30deg") == "/data/002_30deg"
+    assert increment_take_number("/data/999") == "/data/1000"
+    assert increment_take_number("/data/1000") == "/data/1001"
+    assert increment_take_number("Fly10/12") == "Fly10/13"
+    assert increment_take_number("Fly1/trial2") == "Fly1/trial3"
+    # The number next to a unit or a genotype is a condition, not the take.
+    assert increment_take_number("Fly1/001_250uM") == "Fly1/002_250uM"
+    assert increment_take_number("Fly1/100Hz_004") == "Fly1/100Hz_005"
+    assert increment_take_number("Fly1/001-w1118") == "Fly1/002-w1118"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/data/no-number",
+        "261110/Fly1/anti-reflectionV1",
+        "PAMs-3456/Fly1",
+        "exp007/Fly1",
+        "data/261226",
+        "/home/u123/data",
+        "261226/Fly1/250uM",
+    ],
+)
+def test_a_date_fly_or_genotype_is_never_counted_up(path):
+    assert increment_take_number(path) == path
+
+
+def test_next_take_of_a_name_without_a_number():
+    # On the rig, "261110/Fly1/anti-reflectionV1" was followed by "261111/...".
+    settings = RecordingSettings(
+        record_directory="/data", relative_directory="261110/Fly1/anti-reflectionV1"
+    )
+    second = settings.next_take()
+    assert second.relative_directory == "261110/Fly1/anti-reflectionV1_002"
+    assert second.save_dir == "/data/261110/Fly1/anti-reflectionV1_002"
+    third = second.next_take()
+    assert third.relative_directory == "261110/Fly1/anti-reflectionV1_003"
 
 
 def test_duplicate_serial_skipped(tmp_path):

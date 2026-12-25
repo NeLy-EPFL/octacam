@@ -18,6 +18,22 @@ export function splitRecording(relative) {
   return { experiment, fly, take };
 }
 
+// Where a take name keeps its number, as [start, end], or null: the same rule as
+// config.py `increment_take_number` (a longer number is a date, one with a unit
+// such as 250uM a condition).
+export function takeNumber(take) {
+  const patterns = [
+    /^()(\d{3})(?![0-9A-Za-z])/,
+    /^(.*(?<!\d))(\d{3})(?![0-9A-Za-z])/,
+    /^((?:take|trial|run|rec)?[ _-]?)(\d{1,4})$/i,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(take);
+    if (match) return [match[1].length, match[1].length + match[2].length];
+  }
+  return null;
+}
+
 // The next fly: its number +1 (Fly2 -> Fly3, else "<fly>2"), the take's number
 // back to 1 at the same width (005 -> 001). The fly's number is the one right
 // after "Fly", else a number standing alone between "_"/"-" (a line name keeps
@@ -35,8 +51,15 @@ export function nextFly({ experiment, fly, take }) {
       ? alone
       : /()(\d+)/;
   const nextFlyName = /\d/.test(fly) ? bump(fly, flyNumber, (n) => n + 1) : `${fly}2`;
-  const firstTake = /\d/.test(take) ? bump(take, /()(\d+)(?!.*\d)/, () => 1) : take;
-  return { experiment, fly: nextFlyName, take: firstTake };
+  const number = takeNumber(take);
+  if (!number) return { experiment, fly: nextFlyName, take };
+  const [start, end] = number;
+  const first = "1".padStart(end - start, "0");
+  return {
+    experiment,
+    fly: nextFlyName,
+    take: take.slice(0, start) + first + take.slice(end),
+  };
 }
 
 function trimNum(v) {

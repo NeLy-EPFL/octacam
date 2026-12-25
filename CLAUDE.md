@@ -507,7 +507,7 @@ per field; the queue and session counts are floored); the live
 refuse never blocks another edit, and `PUT /api/settings` passes its body
 straight to it (422 naming the field). Save-path rules are config.py functions
 (`resolve_save_path`, `compose_save_dir`, `normalize_dir`,
-`increment_trailing_number`) and `RecordingSettings.with_save_dir` (an explicit
+`increment_take_number`) and `RecordingSettings.with_save_dir` (an explicit
 dir, as with `--output`, clears the base/relative split), `next_take` and
 `relative_save_dir`; every single-path-segment name check is `config.safe_segment`.
 

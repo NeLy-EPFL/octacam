@@ -259,7 +259,13 @@ class OctacamConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 _DURATION_UNIT_SECONDS = {"seconds": 1.0, "minutes": 60.0, "hours": 3600.0}
-_TRAILING_NUMBER_RE = re.compile(r"\d{3}")
+# Where a take name keeps its number, first match wins. A longer number is a date
+# and one with a unit (250uM) is a condition. record.js `takeNumber` is the same rule.
+_TAKE_NUMBER_RES = (
+    re.compile(r"^(\d{3})(?![0-9A-Za-z])"),
+    re.compile(r"(?<!\d)(\d{3})(?![0-9A-Za-z])(?!.*(?<!\d)\d{3}(?![0-9A-Za-z]))"),
+    re.compile(r"^(?:take|trial|run|rec)?[ _-]?(\d{1,4})$", re.IGNORECASE),
+)
 
 
 def duration_to_seconds(duration: float, unit: str, fps: float) -> float:
@@ -292,13 +298,18 @@ def compose_save_dir(base: str, relative: str) -> str:
     return normalize_dir(os.path.join(base, relative) if relative else base)
 
 
-def increment_trailing_number(text: str) -> str:
-    """Increment the last 3-digit group: 001-bhv -> 002-bhv (else unchanged)."""
-    matches = list(_TRAILING_NUMBER_RE.finditer(text))
-    if not matches:
-        return text
-    last = matches[-1]
-    return f"{text[: last.start()]}{int(last.group()) + 1:03d}{text[last.end() :]}"
+def increment_take_number(path: str) -> str:
+    """Count up the take number in the last component of `path` (001-bhv ->
+    002-bhv, trial2 -> trial3). Without one, `path` is returned unchanged: the
+    date, the fly and the experiment are labels, never counters.
+    """
+    head, sep, take = path.rstrip("/").rpartition("/")
+    for pattern in _TAKE_NUMBER_RES:
+        if match := pattern.search(take):
+            start, end = match.span(1)
+            number = str(int(match[1]) + 1).zfill(end - start)
+            return f"{head}{sep}{take[:start]}{number}{take[end:]}"
+    return path
 
 
 def resolve_dir_template(template: str) -> str:
@@ -460,16 +471,19 @@ class RecordingSettings:
         )
 
     def next_take(self) -> RecordingSettings:
-        """The next recording's folder: the relative part's trailing number
-        bumped, else save_dir's.
+        """The next recording's folder: the take number of the relative part
+        counted up, or `_002` appended to a take name without one. Without a
+        relative part, save_dir's own take number, if it has one.
         """
-        if not self.relative_directory.strip():
+        relative = self.relative_directory
+        if not relative.strip():
             return dataclasses.replace(
-                self, save_dir=increment_trailing_number(self.save_dir)
+                self, save_dir=increment_take_number(self.save_dir)
             )
-        new = dataclasses.replace(
-            self, relative_directory=increment_trailing_number(self.relative_directory)
-        )
+        following = increment_take_number(relative)
+        if following == relative:
+            following = f"{relative.rstrip('/ ')}_002"
+        new = dataclasses.replace(self, relative_directory=following)
         new.save_dir = new._composed_save_dir()
         return new
 

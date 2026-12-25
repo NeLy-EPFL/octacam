@@ -2227,6 +2227,9 @@ def test_next_fly_logic(page):
             return [
                 m.nextFly({experiment: 'E', fly: 'Fly9', take: '012'}),
                 m.nextFly({experiment: 'E', fly: 'fly', take: 'take3'}),
+                m.nextFly({experiment: 'E', fly: 'Fly1', take: '003-w1118'}),
+                m.nextFly({experiment: 'E', fly: 'Fly1', take: '002_250uM'}),
+                m.nextFly({experiment: 'E', fly: 'Fly1', take: 'opto_V2'}),
                 m.splitRecording('E/Fly1/001'),
                 m.splitRecording('a/b/Fly1/001'),
             ];
@@ -2235,6 +2238,10 @@ def test_next_fly_logic(page):
     assert result == [
         {"experiment": "E", "fly": "Fly10", "take": "001"},
         {"experiment": "E", "fly": "fly2", "take": "take1"},
+        # The number of a line, a dose or a version is not the take's.
+        {"experiment": "E", "fly": "Fly2", "take": "001-w1118"},
+        {"experiment": "E", "fly": "Fly2", "take": "001_250uM"},
+        {"experiment": "E", "fly": "Fly2", "take": "opto_V2"},
         {"experiment": "E", "fly": "Fly1", "take": "001"},
         # Deeper: the raw field (Tommy's review: the 2P walk expects
         # <day>/<fly>/<take>, so the Experiment field holds one folder).
