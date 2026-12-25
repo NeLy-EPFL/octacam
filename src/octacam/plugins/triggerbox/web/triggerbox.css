@@ -143,7 +143,7 @@
   stroke-dasharray: 3 3;
 }
 .tb-axis { stroke: var(--border); stroke-width: 1; }
-/* Row labels sit above their bar; a card-coloured stroke halo (paint-order:
+/* Row labels sit above their bar; a card-colored stroke halo (paint-order:
    stroke) knocks out any gridline/guide that would otherwise run through them. */
 .tb-rowlabel {
   fill: var(--text);

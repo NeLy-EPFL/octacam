@@ -181,6 +181,9 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- **`process` re-encodes with `-preset slow`** (was `veryslow`), in the default and
+  the example configs: the same quality in less than half the time, for files 1 to
+  2.5% larger. A rig whose config names `veryslow` keeps it until edited.
 - **Breaking: the triggerbox firmware speaks protocol v4** (dim outputs): a
   board on v2 firmware, or on the v3 opto firmware of the unmerged
   closed-loop branch, is not driven until it is reflashed.
@@ -282,6 +285,12 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- **The take counter no longer changes the date, the fly or the genotype.** It
+  raised the last three digits anywhere in the folder name, so a take without a
+  number (`261110/Fly1/anti-reflectionV1`) was followed by one filed under the
+  next day (`261111/...`). It now counts only in the take's own name (`001-bhv`,
+  `001_250uM`, `trial2`), and a name without a number gets `_002`, `_003`, ...
+  **Next fly** resets the same number.
 - **A full disk at the end of a take no longer erases its summary.** The
   final summary overwrote the provisional one in place, so a write that failed
   (a disk filled by a long raw take) left an empty file, and a raw take lost

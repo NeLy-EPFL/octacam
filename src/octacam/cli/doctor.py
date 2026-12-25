@@ -454,7 +454,7 @@ def _doctor_encoding(report: _Report) -> None:
         report.add(
             "info",
             f"system ffmpeg on PATH: {sysver or system} (unused; the resolved "
-            "binary takes precedence \N{EM DASH} colour-range flags can differ by "
+            "binary takes precedence \N{EM DASH} color-range flags can differ by "
             "version)",
         )
     report.add("info", f"default record params:    {DEFAULT_FFMPEG_PARAMS}")

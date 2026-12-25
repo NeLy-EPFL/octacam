@@ -356,7 +356,7 @@ body {
 
 /* Drag handle that resizes the sidebar by driving --sidebar-width (which both
    the sidebar and the connection banner read). A 6px gutter to match the
-   tiles' resize zones; turns accent-coloured on hover/drag to hint grabbing. */
+   tiles' resize zones; turns accent-colored on hover/drag to hint grabbing. */
 #sidebar-resizer {
   flex: none;
   width: var(--resizer-width);

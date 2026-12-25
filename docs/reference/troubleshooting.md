@@ -110,7 +110,7 @@ Disable*).
 ## Colour looks wrong after transcoding
 
 octacam resolves an ffmpeg binary (bundled `imageio-ffmpeg` by default), and
-colour-range flags can differ between ffmpeg versions. `octacam doctor` reports
+color-range flags can differ between ffmpeg versions. `octacam doctor` reports
 which ffmpeg is in use and whether a different system ffmpeg is on `PATH`. To
 force a specific binary, set `OCTACAM_FFMPEG=/path/to/ffmpeg`.
 
