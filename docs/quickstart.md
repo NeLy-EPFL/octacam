@@ -51,6 +51,14 @@ configs/my_rig/
 └── …
 ```
 
+To make one for a new rig, let octacam detect the attached cameras and ask
+for the recording and transfer settings, then check the result:
+
+```bash
+octacam config configs/my_rig    # scaffold: detect cameras, save their parameters
+octacam doctor configs/my_rig    # validate it against the attached cameras
+```
+
 See [configs/](https://github.com/NeLy-EPFL/octacam/tree/main/configs) for
 real examples, and the [Configuration reference](guide/configuration.md) for
 every key.
