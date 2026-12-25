@@ -98,11 +98,12 @@ save_timestamps = false
 ## `[transcode]`
 
 Encoder args `octacam process` uses to re-encode recordings to archival mp4.
-Usually a slower, higher-quality preset than the record-time params.
+Usually a slower preset than the record-time params. `slow` is a good choice:
+`veryslow` takes more than twice as long for files about 2% smaller.
 
 ```toml
 [transcode]
-ffmpeg_params = "-c:v libx264 -preset veryslow -crf 20 -pix_fmt yuv420p"
+ffmpeg_params = "-c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p"
 ```
 
 ## `[transfer]`

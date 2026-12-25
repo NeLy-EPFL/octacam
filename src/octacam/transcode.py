@@ -24,8 +24,10 @@ from octacam.ffmpeg import (
 from octacam.files import flock_held, partial_glob, partial_path
 
 # The offline pass re-encodes harder than capture (writer.DEFAULT_FFMPEG_PARAMS).
+# On rig recordings `veryslow` takes 2.3 to 2.8 times the CPU time of `slow` for
+# files 1 to 2.5% smaller at the same PSNR.
 DEFAULT_TRANSCODE_FFMPEG_PARAMS = (
-    f"-c:v libx264 -preset veryslow -crf 20 -pix_fmt {DEFAULT_PIX_FMT}"
+    f"-c:v libx264 -preset slow -crf 20 -pix_fmt {DEFAULT_PIX_FMT}"
 )
 
 # Recorded pixel format -> (ffmpeg rawvideo pixel format, bytes per pixel).

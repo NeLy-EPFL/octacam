@@ -23,7 +23,7 @@ save_transformed = true
 save_timestamps = false
 
 [transcode]
-ffmpeg_params = "-c:v libx264 -preset veryslow -crf 20 -pix_fmt yuv420p"
+ffmpeg_params = "-c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p"
 
 # Pin a camera's name and grid placement (optional). Sensor parameters
 # (exposure/gain/ROI, ...) live in <serial>.txt, set from the GUI.

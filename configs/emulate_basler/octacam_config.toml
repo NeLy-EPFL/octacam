@@ -13,7 +13,7 @@ save_transformed = true # whether to save the transformed video (flips/rotations
 save_timestamps = false # whether to save the timestamp CSV.
 
 [transcode]
-ffmpeg_params = "-c:v libx264 -preset veryslow -crf 20 -pix_fmt yuv420p"
+ffmpeg_params = "-c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p"
 
 [[visualization]]
 name = "grid.mp4"
