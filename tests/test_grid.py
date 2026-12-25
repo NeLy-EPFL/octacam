@@ -228,6 +228,33 @@ def test_grid_letterboxes_non_uniform_sizes(tmp_path):
     assert a.min() > 60 and a.max() < 140, (int(a.min()), int(a.max()))
 
 
+def test_a_short_video_turns_black_instead_of_ending_the_grid(tmp_path, caplog):
+    # A camera that died mid-take must not cut the others' part of the grid.
+    for name, frames in (("a", 30), ("b", 10)):
+        source = f"color=white:size={W}x{H}:rate=10,format=gray"
+        subprocess.run(
+            [find_ffmpeg(), "-loglevel", "error", "-f", "lavfi", "-i", source]
+            + ["-frames:v", str(frames), "-c:v", "libx264", "-crf", "10"]
+            + [str(tmp_path / f"{name}.mp4")],
+            check=True,
+        )
+    with caplog.at_level(logging.WARNING, logger="octacam"):
+        out = build_grid_video(tmp_path, layout=[["b", "a"]])
+    assert out is not None
+    assert "b.mp4 ends 2.0 s before the longest video" in caplog.text
+    raw = subprocess.run(
+        [find_ffmpeg(), "-loglevel", "error", "-i", str(out)]
+        + ["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    grid = np.frombuffer(raw, dtype=np.uint8).reshape(-1, H, 2 * W)
+    assert len(grid) == 30
+    assert grid[5, :, :W].min() > 200  # b still runs
+    assert grid[20, :, :W].max() < 20  # b is over: black
+    assert grid[20, :, W:].min() > 200  # a runs on
+
+
 def test_fps_value_handles_degenerate_zero_denominator():
     # ffprobe emits "0/0" for a stream with no defined frame rate; it must not
     # raise ZeroDivisionError (it is called outside _probe_video's try/except).
