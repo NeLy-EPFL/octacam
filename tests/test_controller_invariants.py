@@ -10,7 +10,7 @@ long a plugin's arm takes, a stop issued meanwhile never overtakes it.
 import threading
 
 import pytest
-from helpers import wait_until
+from helpers import becomes_true, wait_until
 
 from octacam.cameras import CameraSystem
 from octacam.cameras.fake import FakeBackend
@@ -133,7 +133,7 @@ def test_a_stop_during_a_blocking_arm_waits_for_the_arm(system, tmp_path, abort)
         _call_promptly(lambda: controller.stop_recording(abort=abort))
         # A teardown that did not wait for the arm would reach the stop hook
         # within a few grab timeouts (0.1 s each).
-        assert not wait_until(lambda: len(plugin.calls) > 1, timeout=1.0)
+        assert not becomes_true(lambda: len(plugin.calls) > 1, timeout=1.0)
         plugin.release.set()
         # The stop took effect: the 60 s take ends as soon as the arm returns.
         assert wait_until(lambda: len(plugin.calls) == 3, timeout=10)

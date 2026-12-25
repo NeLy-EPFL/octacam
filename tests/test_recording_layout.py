@@ -207,6 +207,8 @@ def test_timestamps_are_written_whole_into_the_subfolder(tmp_path):
     with np.load(path) as data:
         assert data["cam0_timestamp_ns"].tolist() == [0, 1, 2]
     assert [p.name for p in path.parent.iterdir()] == ["timestamps.npz"]
+
+
 @pytest.mark.parametrize(
     "summary, provisional",
     [

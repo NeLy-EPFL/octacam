@@ -7,7 +7,7 @@ from octacam.cameras.take import CameraStats
 from octacam.transform import DisplayTransform
 
 
-def wait_until(
+def becomes_true(
     predicate: Callable[[], object], timeout: float = 5.0, interval: float = 0.005
 ) -> bool:
     """Poll `predicate` until it is truthy; False if `timeout` seconds pass first."""
@@ -16,6 +16,15 @@ def wait_until(
         if time.monotonic() >= deadline:
             return False
         time.sleep(interval)
+    return True
+
+
+def wait_until(
+    predicate: Callable[[], object], timeout: float = 5.0, interval: float = 0.005
+) -> bool:
+    """Poll `predicate` until it is truthy; fail the test if it never is."""
+    if not becomes_true(predicate, timeout, interval):
+        raise AssertionError(f"still not true after {timeout:g} s")
     return True
 
 

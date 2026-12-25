@@ -731,7 +731,7 @@ def _wait_for_take(client):
 
     def done():
         states.append(client.get("/api/state").json())
-        return states[-1]["state"] == "preview" and states[-1]["cameras"][0]["frames"]
+        return states[-1]["state"] == "preview"
 
     wait_until(done, timeout=25, interval=0.2)
     return states[-1]

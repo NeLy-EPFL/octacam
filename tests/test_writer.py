@@ -439,9 +439,12 @@ def test_a_failed_sink_only_ever_refuses():
 
 
 _CTRL_C_CHILD = """
-import os, sys, time
+import signal, sys, time
 import numpy as np
 from octacam.writer import FfmpegVideoWriter
+
+# Inherited as ignored when the test run was started in the background.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 writer = FfmpegVideoWriter()
 assert writer.open(sys.argv[1], 30.0, (64, 48))

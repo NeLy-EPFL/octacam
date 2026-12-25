@@ -15,7 +15,7 @@ import pytest
 import serial
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from helpers import wait_until
+from helpers import becomes_true, wait_until
 
 from octacam.cameras.base import Camera
 from octacam.cameras.fake import FakeBackend
@@ -905,7 +905,7 @@ def test_arm_recovery_success_rearms_and_clears_error(monkeypatch):
     # Ack only the SECOND arm (after the USB-reset recovery), simulating a board
     # that comes back to life once its link is reset.
     def ack():
-        if wait_until(lambda: len(link.snapshot()) >= 2, timeout=2.0, interval=0.001):
+        if becomes_true(lambda: len(link.snapshot()) >= 2, timeout=2.0, interval=0.001):
             link._feed(b"R\n")
 
     t = threading.Thread(target=ack)

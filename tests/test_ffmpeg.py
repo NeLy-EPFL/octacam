@@ -20,6 +20,11 @@ from octacam.ffmpeg import (
 from octacam.transcode import transcode_file
 
 
+@pytest.fixture(autouse=True)
+def no_nvenc_probe():
+    """Overrides the suite's stub: this module tests the real probe (on fake runs)."""
+
+
 def test_rawvideo_input_args_carry_the_geometry():
     args = rawvideo_input_args(64, 48, 30.0)
     assert args[args.index("-video_size") + 1] == "64x48"
