@@ -162,3 +162,11 @@ def test_record_fails_when_a_camera_records_nothing(tmp_path, monkeypatch):
     assert any(
         "FAKE-1 did not start recording" in w for w in summary["sync"]["warnings"]
     )
+
+
+@pytest.mark.parametrize("option", ["--fps", "--duration"])
+def test_a_rate_or_duration_that_is_not_positive_is_a_usage_error(tmp_path, option):
+    # --fps 0 recorded "at 0 fps", and every encoder refused the rate.
+    result = runner.invoke(app, ["record", str(tmp_path), option, "0"])
+    assert result.exit_code == 2
+    assert "must be greater than 0" in result.output

@@ -511,6 +511,7 @@ def _doctor_config(report: _Report, config_dir: Path):
     import tomllib
 
     from octacam.config import (
+        captured_warnings,
         find_config_file,
         load_config_dir,
         resolve_dir_template,
@@ -531,12 +532,16 @@ def _doctor_config(report: _Report, config_dir: Path):
     except (OSError, tomllib.TOMLDecodeError) as e:
         report.add("error", f"{cfg_file.name} could not be parsed: {e}")
         return None
-    cfg = load_config_dir(config_dir)
+    with captured_warnings() as warnings:
+        cfg = load_config_dir(config_dir)
     report.add(
         "ok",
         f"{cfg_file.name} loaded (backend={cfg.backend}, "
         f"{len(cfg.cameras)} camera(s) declared)",
     )
+    # Each key or value the config ignores (a typo runs the rig on a default).
+    for warning in warnings:
+        report.add("warn", warning)
     report.add(
         "info",
         f"next recording \N{RIGHTWARDS ARROW} {resolve_save_path(cfg.record).save_dir}",

@@ -3108,3 +3108,16 @@ def test_delete_after_transfer_counts_a_plugin_s_own_copy(
     result = runner.invoke(app, ["process", "--no-transcode", str(folder)])
     assert result.exit_code == 0, result.output
     assert folder.exists() is not copied
+
+
+def test_doctor_reports_what_the_config_ignores(emulated_rig, tmp_path):
+    # A misspelled key or a bad value runs the rig on a default: doctor lists
+    # each one as a warning, so `--check` fails, instead of "All checks passed".
+    (tmp_path / "octacam_config.toml").write_text("[record]\nfsp = 200\nduration = 0\n")
+    result = runner.invoke(app, ["doctor", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert 'unknown key "fsp" in [record] (did you mean "fps"?)' in result.output
+    assert 'invalid "duration" in [record]' in result.output
+    assert "All checks passed" not in result.output
+    strict = runner.invoke(app, ["doctor", str(tmp_path), "--check"])
+    assert strict.exit_code == 1, strict.output

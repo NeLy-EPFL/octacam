@@ -287,6 +287,18 @@ Releases are tagged `vX.Y.Z`; install a specific one with
   (a disk filled by a long raw take) left an empty file, and a raw take lost
   the geometry `octacam process` needs. The summary and `timestamps.npz` are
   now written to a temp and renamed into place.
+- **A misspelled config key is no longer silent.** octacam ignored an unknown
+  key without a word, so `fsp = 200` recorded at the default 100 fps. Each
+  unknown key is now warned about with the key it probably meant (keys older
+  versions read stay quiet), an invalid value's warning says why, and
+  `octacam doctor <config_dir>` lists them all as warnings instead of "All
+  checks passed".
+- **A rate or duration of 0 or below is refused**: from the config (warned
+  about, the default applies), from `--set` (an error) and from `--fps` /
+  `--duration` (a usage error). `fps = 0` recorded "at 0 fps" and every
+  encoder failed.
+- **A `[[visualization]]` layout may name an unnamed camera by its serial**,
+  as it records, without a false "unknown camera" warning.
 - **No more false "started N pulse(s) late" on external-trigger rigs.** The
   start check compared when each camera's first frames reached the host, and
   six acA1920s on one USB bus deliver a pulse up to 2.4 periods apart: every

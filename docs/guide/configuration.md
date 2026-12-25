@@ -16,7 +16,9 @@ subfolder is a snapshot of the setup it was recorded with, and
 Everything below is optional and has a sensible default — an empty or missing
 `octacam_config.toml` uses all detected cameras with defaults. octacam parses the
 file **leniently**: a malformed value is warned about and falls back to its
-default rather than crashing the rig.
+default rather than crashing the rig, and a key octacam does not know (often a
+typo) is warned about with the key it probably meant. `octacam doctor
+<config_dir>` lists every such warning, so check a new or edited config with it.
 
 See [configs/](https://github.com/NeLy-EPFL/octacam/tree/main/configs) for
 complete, working examples.
@@ -81,8 +83,8 @@ save_timestamps = false
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `fps` | `100.0` | Frame rate. |
-| `duration` | `5.0` | Recording length, in `duration_unit`. |
+| `fps` | `100.0` | Frame rate (above 0). |
+| `duration` | `5.0` | Recording length, in `duration_unit` (above 0). |
 | `duration_unit` | `"seconds"` | `frames` \| `seconds` \| `minutes` \| `hours`. |
 | `trigger_source` | `"software"` | `software`, `managed` (octacam drives the hardware trigger), or an `external` hardware trigger. |
 | `preview_trigger_source` | `"auto"` | How preview is triggered so it approximates the recording: `auto` (mirror `trigger_source`), `software`, or `free_running`. |

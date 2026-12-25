@@ -716,9 +716,85 @@ def test_apply_overrides_reads_values_as_toml_typed_by_their_key():
     assert apply_overrides(config, ["record.fps=none"]).record.fps == 100.0
     for bad, says in [
         ("record.fps=fast", "record.fps"),
+        ("record.fps=0", "record.fps"),
+        ("record.duration=-1", "record.duration"),
         ("record.fsp=1", "did you mean 'record.fps'"),
         ("record=1", "is a table"),
         ("backend=nikon", "backend"),
     ]:
         with pytest.raises(ConfigError, match=says):
             apply_overrides(config, [bad])
+
+
+def test_a_misspelled_key_is_named_with_the_key_it_meant(tmp_path, caplog):
+    # An unknown key leaves its setting at the default: say so, once per key.
+    (tmp_path / "octacam_config.toml").write_text(
+        "backend = 'fake'\nbakend = 'fake'\n"
+        "[record]\nfsp = 200\n"
+        "[[cameras]]\nserial_number = '1'\nrotation = 90\n"
+        "[[visualization]]\nlayout = [['1']]\nmax_witdh = 640\n"
+        "[[plugins]]\nname = 'triggerbox'\noption = {}\n"
+        "[users.TL]\nname = 'T'\ntransfer_dir = '/x'\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="octacam"):
+        config = load_config_dir(tmp_path)
+    assert config.record.fps == 100.0
+    assert caplog.messages == [
+        'Ignoring unknown key "bakend" in octacam config (did you mean "backend"?)',
+        'Ignoring unknown key "fsp" in [record] (did you mean "fps"?)',
+        (
+            'Ignoring unknown key "max_witdh" in "visualization" entry 1 '
+            '(did you mean "max_width"?)'
+        ),
+        (
+            'Ignoring unknown key "option" in plugin "triggerbox" '
+            '(did you mean "options"?)'
+        ),
+        (
+            'Ignoring unknown key "transfer_dir" in [users.TL] '
+            '(did you mean "transfer_directory"?)'
+        ),
+        (
+            'Ignoring unknown key "rotation" in "cameras" entry 1 '
+            '(did you mean "rotation_deg"?)'
+        ),
+    ]
+
+
+def test_keys_an_older_octacam_read_are_ignored_quietly(tmp_path, caplog):
+    # Old rig configs and recordings' snapshots carry them; they are no typo.
+    (tmp_path / "octacam_config.toml").write_text(
+        "[record]\nexperimenter = 'TL'\n"
+        "[gui]\nfps_default = 100.0\n"
+        "[transcode]\ncrf = 18\n"
+        "[transfer.twophoton]\nsource = '/share'\n"
+        "[nas]\npath = '/nas'\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="octacam"):
+        load_config_dir(tmp_path)
+    assert caplog.messages == []
+
+
+def test_a_rate_or_duration_that_is_not_positive_falls_back(tmp_path, caplog):
+    # fps = 0 recorded "at 0 fps" and failed every encoder.
+    (tmp_path / "octacam_config.toml").write_text(
+        "[record]\nfps = 0\nduration = -5\n[gui]\ndisplay_refresh_interval_ms = 0\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="octacam"):
+        config = load_config_dir(tmp_path)
+    assert (config.record.fps, config.record.duration) == (100.0, 5.0)
+    assert config.gui.display_refresh_interval_ms == 33
+    assert 'Ignoring invalid "fps" in [record] (Input should be greater than 0)' in (
+        caplog.text
+    )
+
+
+def test_doctor_collects_the_config_warnings_instead_of_logging_them(tmp_path, caplog):
+    from octacam.config import captured_warnings
+
+    (tmp_path / "octacam_config.toml").write_text("[record]\nfsp = 1\n")
+    with caplog.at_level(logging.WARNING, logger="octacam"), captured_warnings() as w:
+        load_config_dir(tmp_path)
+        logging.getLogger("octacam").warning("not the config's")
+    assert w == ['Ignoring unknown key "fsp" in [record] (did you mean "fps"?)']
+    assert caplog.messages == ["not the config's"]

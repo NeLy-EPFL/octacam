@@ -58,6 +58,13 @@ User = Annotated[
 ]
 
 
+def positive(value: float | None) -> float | None:
+    """Typer callback: refuse a rate or duration that is not above 0."""
+    if value is not None and value <= 0:
+        raise typer.BadParameter("must be greater than 0")
+    return value
+
+
 def check_user(config, user: str | None) -> None:
     """Exit naming the rig's users when *user* is not one of them."""
     if user and user not in config.users:
