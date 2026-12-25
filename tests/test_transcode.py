@@ -1106,3 +1106,48 @@ def test_process_nested_recording_end_to_end_keeps_its_metadata(tmp_path):
     assert not (tmp_path / "cam0.raw").exists()
     assert (tmp_path / RECORDING_INFO_DIRNAME / "recording_summary.json").exists()
     assert not (tmp_path / RECORDING_INFO_DIRNAME / "cam0.mp4").exists()
+
+
+def _interrupted(folder, cameras):
+    """The summary a take writes at its start, still on disk: octacam died."""
+    info = folder / RECORDING_INFO_DIRNAME
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "recording_summary.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 4,
+                "aborted": True,
+                "provisional": True,
+                "fps_target": 10.0,
+                "cameras": cameras,
+            }
+        )
+    )
+
+
+def test_an_interrupted_take_transcodes_what_reached_the_disk(tmp_path, caplog):
+    from octacam.process import transcode_jobs
+
+    # Its provisional summary counts no frame, yet the videos hold frames.
+    _write_raw(tmp_path / "cam0.raw", np.concatenate([_frame(16, 12)] * 3))
+    _make_mkv(tmp_path / "cam1.mkv", _frame(16, 12))
+    (tmp_path / "cam2.raw").write_bytes(b"")
+    (tmp_path / "cam3.mkv").write_bytes(b"\x00" * 64)  # header-only
+    _interrupted(
+        tmp_path,
+        [
+            {"file": f"cam{i}.{ext}", "frames": 0, "width": 16, "height": 12}
+            for i, ext in enumerate(["raw", "mkv", "raw", "mkv"])
+        ],
+    )
+    jobs = transcode_jobs([tmp_path], recursive=False)
+    assert sorted(j.input_path.name for j in jobs) == ["cam0.raw", "cam1.mkv"]
+    assert all(j.frames is None for j in jobs)  # sized from the file
+    assert any("provisional" in m for m in caplog.messages)
+    result = _run(str(tmp_path), "--no-grid", "--no-transfer")
+    assert result.exit_code == 0, result.output
+    import cv2
+
+    capture = cv2.VideoCapture(str(tmp_path / "cam0.mp4"))
+    assert capture.get(cv2.CAP_PROP_FRAME_COUNT) == 3
+    capture.release()

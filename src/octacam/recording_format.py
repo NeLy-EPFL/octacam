@@ -128,6 +128,25 @@ def read_summary(folder: str | Path) -> dict:
     return summary
 
 
+def is_provisional(summary: dict) -> bool:
+    """Whether *summary* is the one written at a take's start, which only the
+    teardown replaces: octacam died during the take (a hard kill, a crash, a
+    power cut), so it counts no frame though the videos hold them. Before the
+    `provisional` key, such a summary was aborted with no `completed` verdict
+    and no frame on any camera.
+    """
+    marked = summary.get("provisional")
+    if marked is not None:
+        return bool(marked)
+    cameras = summary.get("cameras") or []
+    return (
+        bool(summary.get("aborted"))
+        and summary.get("completed") is None
+        and bool(cameras)
+        and all(c.get("frames") == 0 for c in cameras if isinstance(c, dict))
+    )
+
+
 def write_summary(folder: str | Path, summary: dict) -> Path:
     """Write *summary* into *folder*'s `octacam_recording` subfolder (writers
     always use it); return its path.
@@ -239,8 +258,13 @@ def build_recording_summary(
     first_frame_wall_ns: int = 0,
     ended_by: str | None = None,
     duration_limit_s: float | None = None,
+    provisional: bool = False,
 ) -> dict:
     """The recording_summary.json payload, from each camera's stats (no I/O).
+
+    `provisional` marks the summary written at the start, which the teardown
+    replaces: one still on disk means octacam died during the take
+    (`is_provisional`).
 
     `transform_applied` is true only when the transform was baked into the
     video (display form and a non-identity transform).
@@ -308,6 +332,7 @@ def build_recording_summary(
         "start_time": start_iso,
         "start_time_ns": start_wall_ns or None,
         "aborted": aborted,
+        "provisional": provisional,
         # Ran to its end, not stopped: octacam check tells an early stop from
         # cameras that disagree by it.
         "completed": completed,

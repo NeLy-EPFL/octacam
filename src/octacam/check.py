@@ -32,6 +32,7 @@ from octacam.recording_format import (
     RECORDING_SUMMARY_FILENAME,
     TIMESTAMPS_FILENAME,
     find_recordings,
+    is_provisional,
     read_summary,
     recording_folder,
     recording_info_dir,
@@ -196,6 +197,13 @@ def _check_summary(folder: Path, summary: dict, fps: float | None) -> RecordingC
     schema = summary.get("schema_version")
     fps = fps or summary.get("fps_target")
     result = RecordingCheck(folder, schema, fps, [])
+    if is_provisional(summary):
+        # Only the teardown replaces it: nothing below has data to check.
+        result.problems.append(
+            "interrupted: octacam stopped during the take, so its frames were "
+            "never counted (the summary is the one written at its start); "
+            "`octacam process` still transcodes what reached the disk"
+        )
     # Beside the summary that was read, not an older flat take's.
     npz_path = recording_info_dir(folder) / TIMESTAMPS_FILENAME
     arrays: dict[str, np.ndarray] = {}
