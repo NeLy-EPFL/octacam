@@ -5,10 +5,11 @@ SDK releases the GIL on its blocking calls, so N cameras take about one camera's
 time) and owns the shared software-trigger timer.
 """
 
+import contextlib
 import logging
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +30,15 @@ if TYPE_CHECKING:
     from octacam.config import CameraConfig, OctacamConfig
 
 log = logging.getLogger("octacam")
+
+
+@contextlib.contextmanager
+def _naming(camera: Camera) -> Generator[None]:
+    """A camera's failure, saying which camera."""
+    try:
+        yield
+    except BackendError as e:
+        raise BackendError(f"camera {camera.name} does not respond ({e})") from e
 
 
 class CameraSystem:
@@ -298,14 +308,25 @@ class CameraSystem:
                         e,
                     )
 
-    def start_preview(self, mode: str = "software", fps: float | None = None) -> None:
-        """Start preview on every camera (modes: `Camera.start_preview`)."""
+    def start_preview(
+        self, mode: str = "software", fps: float | None = None
+    ) -> dict[str, str]:
+        """Start preview on every camera (modes: `Camera.start_preview`); returns
+        the cameras that could not, each with its reason. Raises when none could.
+        """
         self.stop()
-        for _camera, _result, exc in self._run_parallel(
+        failed: dict[str, str] = {}
+        error: Exception | None = None
+        for camera, _result, exc in self._run_parallel(
             lambda camera: camera.start_preview(mode, fps)
         ):
             if exc is not None:
-                raise exc
+                log.error("Camera %s cannot preview: %s", camera.name, exc)
+                failed[camera.name] = str(exc)
+                error = error or exc
+        if error is not None and len(failed) == len(self.cameras):
+            raise error
+        return failed
 
     def start_record(
         self,
@@ -377,11 +398,13 @@ class CameraSystem:
 
     def enable_frame_trigger(self) -> None:
         for camera in self.cameras:
-            camera.enable_frame_trigger()
+            with _naming(camera):
+                camera.enable_frame_trigger()
 
     def set_trigger_source(self, use_software_trigger: bool) -> None:
         for camera in self.cameras:
-            camera.set_trigger_source(use_software_trigger)
+            with _naming(camera):
+                camera.set_trigger_source(use_software_trigger)
 
     def prime_software_trigger(
         self, pulses: int, fps: float, timeout_s: float = 1.0

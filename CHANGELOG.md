@@ -11,6 +11,8 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Added
 
+- **A warning during the take when the disk will be full before its end**, from what
+  the take has used so far.
 - **A plugin tab can hold a recording start**: an optional async
   `confirmStart()` on the tab runs when Start is pressed, and returning false
   cancels the start (for a reminder the operator must acknowledge, such as
@@ -285,6 +287,22 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- **A camera or trigger board that dies during a take is reported at once, and its
+  video is no longer padded to full length.** The operator gets an error after 1 s
+  without frames. At the end of a train at most 1 s (or 10 pulses) is still filled;
+  a camera that ended earlier keeps its short video, and the take is not in sync.
+- **A dead video writer, or more than 5% repeated frames, fails the take's sync
+  check** (and so `octacam check`). A dead writer is reported when it happens.
+- **A take never waits forever for a camera.** With a software or board trigger it
+  records the cameras that answer and ends with its train.
+- **A camera that is unplugged before Start is named in the error**, and the other
+  cameras keep their preview. An unplugged camera no longer takes a whole CPU, which
+  made the other cameras miss pulses.
+- A hanging encoder or network folder no longer blocks Stop or shutting down; a
+  finished take that is being written can no longer be marked as aborted.
+- The grid lasts as long as the longest video; a camera that ended early turns black.
+- A take recorded into an existing folder no longer keeps the old timestamps, and a
+  summary that cannot be written (a full disk) is reported.
 - **The take counter no longer changes the date, the fly or the genotype.** It
   raised the last three digits anywhere in the folder name, so a take without a
   number (`261110/Fly1/anti-reflectionV1`) was followed by one filed under the

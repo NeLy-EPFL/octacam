@@ -5,7 +5,7 @@ and the Record tab's "Ready?" checks.
 from __future__ import annotations
 
 import dataclasses
-import shutil
+import os
 import threading
 import time
 from pathlib import Path
@@ -15,6 +15,7 @@ from pydantic import Field, field_validator
 
 from octacam import users as users_mod
 from octacam.config import USER_INITIALS_RE
+from octacam.disk_space import free_bytes, nearest_existing
 from octacam.web.state import AppState, StrictModel
 
 
@@ -301,9 +302,11 @@ def _ready_checks(state: AppState) -> list[dict]:
         )
 
     record_dir = Path(settings.record_directory or settings.save_dir)
-    probe = record_dir if record_dir.exists() else record_dir.parent
     try:
-        free_gb = shutil.disk_usage(probe).free / 1e9
+        probe = nearest_existing(record_dir)
+        if probe is None or not os.access(probe, os.W_OK):
+            raise OSError("cannot be created or written")
+        free_gb = free_bytes(record_dir) / 1e9
         checks.append(
             _check(
                 "ok" if free_gb >= 50 else "warn",

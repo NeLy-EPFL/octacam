@@ -23,6 +23,7 @@ from octacam import config_writer, session_cache
 from octacam.cameras import CameraSystem
 from octacam.cameras.take import CameraStats, CameraTake
 from octacam.config import RecordingSettings
+from octacam.disk_space import FreeSpace
 from octacam.plugins.base import PluginManager
 from octacam.pulses import PulseClock
 from octacam.recording_format import (
@@ -62,6 +63,23 @@ PRIME_SETTLE_PERIODS = 4
 # A counted train is over this long after its last pulse was due (a GS3
 # delivers ~10-30 ms after its pulse); the take then stops on the train's end.
 TRAIN_END_MARGIN_S = 0.3
+
+# While recording, a camera that delivered nothing for this long (and for this many
+# periods) is reported.
+SILENT_AFTER_S = 1.0
+SILENT_AFTER_PERIODS = 10
+# The take's disk use is measured over at least this long, and this much is kept free
+# for its summary and timestamps.
+DISK_RATE_AFTER_S = 10.0
+DISK_RESERVE_BYTES = 1_000_000_000
+# Repeated frames in a video, in number and as a share of it, past which the take is
+# not in sync: single missed pulses are harmless, a bad trigger cable is not.
+MAX_FILLED = 10
+MAX_FILLED_SHARE = 0.05
+# Cameras on an external trigger stop at slightly different moments. A larger
+# difference (in pulses and in time) means that one stopped early.
+MAX_END_SPREAD_PULSES = 10
+MAX_END_SPREAD_NS = 500_000_000
 
 
 def capture_frame_count(settings: RecordingSettings) -> int | None:
@@ -299,6 +317,13 @@ def check_sync(
                     f"Camera {name} missed {len(missed)} trigger pulse(s) "
                     f"({shown}{more}); each was filled with the previous frame"
                 )
+                share = len(missed) / camera.frames
+                if len(missed) > MAX_FILLED and share > MAX_FILLED_SHARE:
+                    ok = False
+                    warnings.append(
+                        f"Camera {name}: {share:.0%} of its video is repeated "
+                        "frames; check its trigger cable and exposure time"
+                    )
             else:
                 ok = False
                 warnings.append(
@@ -307,7 +332,13 @@ def check_sync(
                     "filled \N{EM DASH} map frames to pulses with pulse_index in "
                     f"{TIMESTAMPS_FILENAME}"
                 )
-        if camera.writer_dropped:
+        if camera.writer_failed:
+            ok = False
+            warnings.append(
+                f"Camera {name}: its video writer failed, so its video is "
+                "incomplete or missing"
+            )
+        elif camera.writer_dropped:
             warnings.append(
                 f"Camera {name}: {camera.writer_dropped} frame(s) arrived while "
                 "the writer queue was full and were filled with the previous "
@@ -365,6 +396,19 @@ def check_sync(
                 f"pulse ({clock.count} expected)"
             )
     period = clock.period_ns
+    if completed and not clock.fill and len(cams) > 1:
+        ends = {c.name: c.pulse_index[-1] for c in cams if c.pulse_index}
+        last = max(ends.values(), default=0)
+        spread = MAX_END_SPREAD_PULSES
+        if period:
+            spread = max(spread, MAX_END_SPREAD_NS // period)
+        early = [name for name, end in ends.items() if last - end > spread]
+        if early:
+            ok = False
+            warnings.append(
+                f"Camera(s) {', '.join(early)} stopped before the others: their "
+                "videos end early"
+            )
     if clock.source == "software":
         # Frame 0 answers trigger 0 in every camera by construction; a camera
         # that merely delivers later must not read as late.
@@ -509,6 +553,7 @@ class Take:
         config_dir: Path | None,
         session_id: str,
         record_kind: str,
+        free_space: FreeSpace,
     ):
         """A recording of `system` with `settings`. `event(level, message)`
         tells the operator; `config_dir`, `session_id` and `record_kind`
@@ -553,11 +598,17 @@ class Take:
         self._config_dir = config_dir
         self._session_id = session_id
         self._record_kind = record_kind
+        self._free_space = free_space
+        self._free_at_start: int | None = None
         self._stop = threading.Event()
         self._finish = threading.Event()
 
     def stop(self, abort: bool) -> None:
-        """End the take early; the last call says whether it was aborted."""
+        """End the take early; the last call says whether it was aborted. Once it
+        ran to its end, there is nothing left to abort.
+        """
+        if self.completed:
+            return
         self.aborted = abort
         self._stop.set()
 
@@ -625,6 +676,11 @@ class Take:
         a raw take keeps its geometry and stays transcodable if the process dies
         before the teardown rewrites it.
         """
+        # A folder recorded into again must not keep the old take's timestamps, which
+        # `octacam check` trusts over the summary.
+        info_dir = Path(self.settings.save_dir) / RECORDING_INFO_DIRNAME
+        with contextlib.suppress(OSError):
+            (info_dir / TIMESTAMPS_FILENAME).unlink(missing_ok=True)
         self._write_config_snapshot(camera_params)
         self._write_summary(
             [take.stats() for take in self.camera_takes], aborted=True, provisional=True
@@ -721,14 +777,18 @@ class Take:
         """Wait until every started camera has delivered a counted frame; False
         once stopped.
 
-        Under the software trigger, give up after STARTED_FAIL_AFTER_S and record
-        with what started, so one stalled camera cannot hang the take; under a
-        hardware trigger (managed or external) the first pulse may come
-        arbitrarily late, so wait until stopped. Both thresholds count from the
-        end of the start sequence: no counted frame comes before it, and at a low
-        fps priming alone outlasts them.
+        When octacam starts the train itself (software or managed), give up after
+        STARTED_FAIL_AFTER_S, or when the train is over, and record with what
+        started, so one dead camera cannot hang the take. An external trigger, and
+        a board that waits for ThorImage (a plugin's ceiling), may come arbitrarily
+        late, so wait until stopped. Both thresholds count from the end of the
+        start sequence: no counted frame comes before it, and at a low fps priming
+        alone outlasts them.
         """
-        hardware = self.settings.trigger_source != "software"
+        source = self.settings.trigger_source
+        driven = source == "software" or (source == "managed" and not self.ceiling)
+        period_s = self.clock.period_ns / 1e9
+        fail_after = max(STARTED_FAIL_AFTER_S, 3 * period_s)
         expected = len(self.recording)
         # Only a stop ends this wait: a plugin's finish before the first frame
         # (an external take whose trigger never came) leaves it to the operator.
@@ -745,56 +805,75 @@ class Take:
                 armed_at = now
             elapsed = now - armed_at if armed_at is not None else 0.0
             if not warned and elapsed > STARTED_WARN_AFTER_S:
-                if hardware:
+                if driven:
+                    self._event(
+                        "warning",
+                        f"No frame from {self._not_started()} within "
+                        f"{STARTED_WARN_AFTER_S:g} s; still waiting",
+                    )
+                else:
                     self._event(
                         "info",
                         "Waiting for the external trigger; recording will begin "
                         "on the first frame",
                     )
-                else:
-                    self._event(
-                        "warning",
-                        "Not all cameras delivered a frame within "
-                        f"{STARTED_WARN_AFTER_S:g} s; still waiting",
-                    )
                 warned = True
-            if not hardware and elapsed > STARTED_FAIL_AFTER_S:
+            over = self._train_over(now)
+            if driven and (elapsed > fail_after or over):
                 self._event(
                     "error",
-                    f"Only {self._count_started()}/{expected} cameras delivered a "
-                    f"frame within {STARTED_FAIL_AFTER_S:g} s; starting the "
-                    "countdown anyway",
+                    f"No frame from {self._not_started()} "
+                    + ("in the whole take" if over else f"within {fail_after:g} s")
+                    + (
+                        "; recording the other cameras"
+                        if self._count_started()
+                        else ": is the trigger connected?"
+                    ),
                 )
                 break
             self._stop.wait(STARTED_POLL_INTERVAL_S)
         return not self._stop.is_set()
+
+    def _train_over(self, now: float) -> bool:
+        return self.train_end is not None and now >= self.train_end
+
+    def _not_started(self) -> str:
+        return ", ".join(
+            take.name
+            for take in self.camera_takes
+            if take.name in self.recording and not take.started
+        )
 
     def _count_started(self) -> int:
         return sum(1 for take in self.camera_takes if take.started)
 
     def begin_countdown(self) -> None:
         """Fire the first-frame hooks (flywheel motion), never before the arm, and
-        set the deadline.
+        set the deadline. A train already over gets no hook: nothing may start
+        moving after the take.
         """
         self.hooks_done.wait(self.hooks_timeout_s)
-        self.plugins.on_first_frame(self.plugin_params)
+        if not self._train_over(time.monotonic()):
+            self.plugins.on_first_frame(self.plugin_params)
         # An externally triggered take starts on its first frame, which may come
         # long after Start (octacam armed before the 2P acquisition starts).
         self.first_frame_wall_ns = time.time_ns()
         self.countdown_started = time.monotonic()
         duration_s = self.ceiling[1] if self.ceiling else self.settings.duration_s
         self.deadline = self.countdown_started + duration_s + STOP_GRACE_S
+        self._free_at_start = self._free_space.get(self.settings.save_dir)
 
     def countdown(self) -> None:
         """Run until stopped or the take is over, telling the operator of missed
-        pulses meanwhile. A counted train ends on its pulse count: once every
-        camera has its last pulse, or once the train is over (a camera that
-        missed its last pulses cannot know it before then); the deadline is only
-        the backstop.
+        pulses, silent cameras and dead writers meanwhile. A counted train ends on
+        its pulse count: once every camera has its last pulse, or once the train is
+        over (a camera that missed its last pulses cannot know it before then); the
+        deadline is only the backstop.
         """
         deadline = self.deadline
         assert deadline is not None
         reported: dict[str, int] = {}
+        told: set[tuple[str, str]] = set()
         takes = self.camera_takes
         while not self._stop.is_set() and not self._finish.is_set():
             if takes and all(take.tracker.complete for take in takes):
@@ -806,6 +885,7 @@ class Take:
             if remaining <= 0:
                 break
             self._report_missed_pulses(reported)
+            self._report_trouble(told)
             self._stop.wait(min(remaining, 0.2))
 
     def _report_missed_pulses(self, reported: dict[str, int]) -> None:
@@ -831,6 +911,94 @@ class Take:
                         else ""
                     ),
                 )
+
+    def _report_trouble(self, told: set[tuple[str, str]]) -> None:
+        """Tell the operator, while there is still time to act, that a camera went
+        silent or that a video is no longer being saved (`told`: what was said).
+        """
+
+        def tell(kind: str, name: str, level: str, message: str) -> None:
+            if (kind, name) not in told:
+                told.add((kind, name))
+                self._event(level, message)
+
+        takes = [take for take in self.camera_takes if take.started]
+        for take in takes:
+            if take.writer.failed:
+                tell(
+                    "writer",
+                    take.name,
+                    "error",
+                    f"The video of camera {take.name} is no longer being saved: its "
+                    "writer failed (see the log)",
+                )
+            elif take.skipping:
+                tell(
+                    "skipping",
+                    take.name,
+                    "error",
+                    f"Camera {take.name}: its frames come faster than they can be "
+                    "encoded or written, and some are lost",
+                )
+            if take.error:
+                tell(
+                    "loop",
+                    take.name,
+                    "error",
+                    f"Camera {take.name} stopped recording: {take.error}",
+                )
+        now = time.monotonic()
+        if ("disk", "") not in told and (message := self._disk_trouble(now)):
+            tell("disk", "", "error", message)
+        limit = max(SILENT_AFTER_S, SILENT_AFTER_PERIODS * self.clock.period_ns / 1e9)
+        running = [t for t in takes if not t.tracker.complete and not t.error]
+        silent = [t for t in running if now - t.last_frame_at > limit]
+        for take in running:
+            if take not in silent and ("silent", take.name) in told:
+                told.discard(("silent", take.name))
+                self._event("info", f"Camera {take.name} delivers frames again")
+        if silent and len(silent) == len(running):
+            # An external source, or ThorImage behind a plugin's ceiling, may pause
+            # or end whenever it likes.
+            if self.clock.fill and not self.ceiling and ("trigger", "") not in told:
+                told.update(("silent", take.name) for take in silent)
+                tell(
+                    "trigger",
+                    "",
+                    "error",
+                    f"No camera delivered a frame for {limit:g} s: the trigger "
+                    "stopped. Is the board still connected?",
+                )
+            return
+        for take in silent:
+            tell(
+                "silent",
+                take.name,
+                "error",
+                f"Camera {take.name} delivered no frame for {limit:g} s. Is it still "
+                "connected?",
+            )
+
+    def _disk_trouble(self, now: float) -> str | None:
+        """Why the disk will not hold the rest of the take, from what the take has
+        used so far; None while it will (or it is too early to tell).
+        """
+        began, at_start = self.countdown_started, self._free_at_start
+        free = self._free_space.get(self.settings.save_dir)
+        if began is None or self.deadline is None or at_start is None or free is None:
+            return None
+        elapsed = now - began
+        used = at_start - free
+        if elapsed < DISK_RATE_AFTER_S or used <= 0:
+            return None
+        lasts = max(0, free - DISK_RESERVE_BYTES) * elapsed / used
+        left = self.deadline - now
+        if lasts >= left:
+            return None
+        return (
+            f"The disk will be full in about {lasts / 60:.0f} min, before this take "
+            f"ends ({left / 60:.0f} min left, {free / 1e9:.0f} GB free)"
+        )
 
     def end_capture(self) -> None:
         """Note whether the take ran to its end, then wait out the start sequence:
@@ -995,6 +1163,7 @@ class Take:
             log.info("Wrote recording summary: %s", write_summary(folder, summary))
         except Exception:
             log.exception("Failed to write the recording summary in %s", folder)
+            self._event("error", f"Could not write the recording summary in {folder}")
 
     def _write_timestamps(self, stats: list[CameraStats]) -> None:
         """Write every camera's per-frame series into `timestamps.npz`."""
@@ -1004,6 +1173,7 @@ class Take:
             log.info("Wrote frame timestamps: %s", write_timestamps(folder, arrays))
         except Exception:
             log.exception("Failed to write the frame timestamps in %s", folder)
+            self._event("error", f"Could not write the frame timestamps in {folder}")
 
     def _note_in_session_cache(self) -> None:
         """Note the recording's folder in the session cache (`octacam process

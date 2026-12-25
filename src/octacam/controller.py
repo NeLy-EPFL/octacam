@@ -20,7 +20,6 @@ import contextlib
 import dataclasses
 import logging
 import os
-import shutil
 import threading
 import time
 from collections import deque
@@ -29,6 +28,7 @@ from pathlib import Path
 from octacam import session_cache
 from octacam.cameras import CameraSystem
 from octacam.config import RecordingSettings, normalize_dir, safe_segment
+from octacam.disk_space import FreeSpace, free_bytes, nearest_existing
 from octacam.plugins.base import PluginManager
 from octacam.recording_format import RECORDING_INFO_DIRNAME
 from octacam.take import (
@@ -125,6 +125,7 @@ class RecordingController:
         # recordings can still tell them apart.
         self._recording_seq = 0
         self._listeners: list = []
+        self._free_space = FreeSpace()
         self.events: deque = deque(maxlen=100)
         self._last_diagnostic: dict | None = None
         self._diag_thread: threading.Thread | None = None
@@ -297,13 +298,12 @@ class RecordingController:
 
     def validate_save_dir(self, path_str: str) -> dict:
         resolved = Path(normalize_dir(path_str))
-        parent = next((p for p in [resolved, *resolved.parents] if p.exists()), None)
-        free_bytes = shutil.disk_usage(parent).free if parent else 0
+        parent = nearest_existing(resolved)
         return {
             "resolved": str(resolved),
             "exists": resolved.exists(),
             "creatable": parent is not None and os.access(parent, os.W_OK),
-            "free_bytes": free_bytes,
+            "free_bytes": free_bytes(resolved),
         }
 
     def browse_directory(self, path_str: str = "") -> dict:
@@ -512,7 +512,8 @@ class RecordingController:
         fps = self._settings.fps
         self.camera_system.stop_software_trigger()
         self.camera_system.set_software_trigger_frequency(fps)
-        self.camera_system.start_preview(mode, fps)
+        for name, reason in self.camera_system.start_preview(mode, fps).items():
+            self._event("error", f"Camera {name} cannot preview: {reason}")
         if mode == "software":
             self.camera_system.start_software_trigger()
         self._set_state("preview")
@@ -636,6 +637,7 @@ class RecordingController:
                 config_dir=self.config_dir,
                 session_id=self._session_id,
                 record_kind=self._record_kind,
+                free_space=self._free_space,
             )
             # Under the lock only in the rare race where the export was skipped.
             if pre_params is None:
@@ -644,7 +646,7 @@ class RecordingController:
                 )
             error = take.start_cameras()
             if error is not None:
-                resume_mode = self._resume_preview()
+                resume_mode = self._try_resume_preview("after the failed start")
             else:
                 take.write_start_files(pre_params)
                 self._set_state("waiting")
@@ -697,15 +699,7 @@ class RecordingController:
                 aborted = take.aborted
                 if not aborted:
                     self._settings = self._settings.next_take()
-                # A camera dropped mid-recording can make the re-arm raise: go
-                # idle rather than stay "finishing", and still disarm below.
-                try:
-                    resume_mode = self._resume_preview()
-                except Exception:
-                    log.exception("Preview re-arm failed after recording; going idle")
-                    self._event("error", "Preview could not resume after the recording")
-                    self._set_state("idle")
-                    resume_mode = None
+                resume_mode = self._try_resume_preview("after the recording")
             take.hooks_done.wait(take.hooks_timeout_s)
             self.plugins.on_recording_stop(aborted)
             # After the recording's cancel, so the record arm is torn down first.
@@ -725,6 +719,18 @@ class RecordingController:
             return self._arm_preview_locked()
         self._set_state("idle")
         return None
+
+    def _try_resume_preview(self, when: str) -> str | None:
+        """`_resume_preview`, but idle when no camera can preview (they were lost
+        during the take): the controller must never stay in the state before.
+        """
+        try:
+            return self._resume_preview()
+        except Exception:
+            log.exception("Preview re-arm failed %s; going idle", when)
+            self._event("error", f"Preview could not resume {when}")
+            self._set_state("idle")
+            return None
 
     def stop_recording(self, abort: bool = False) -> None:
         """Finish (or abort) the current recording early."""
@@ -898,16 +904,6 @@ class RecordingController:
         failed = (
             {t.serial for t in take.camera_takes if t.writer.failed} if take else set()
         )
-        try:
-            free_bytes = shutil.disk_usage(
-                next(
-                    p
-                    for p in [Path(settings.save_dir), *Path(settings.save_dir).parents]
-                    if p.exists()
-                )
-            ).free
-        except StopIteration, OSError:
-            free_bytes = 0
         return {
             "state": self._state,
             "ready": self._ready,
@@ -920,7 +916,7 @@ class RecordingController:
             "recording_id": recording_id,
             "recordings_made": self._recordings_made,
             "save_dir": settings.save_dir,
-            "disk_free_bytes": free_bytes,
+            "disk_free_bytes": self._free_space.get(settings.save_dir) or 0,
             "settings": dataclasses.asdict(settings),
             "cameras": [
                 _camera_status(camera, camera.serial_number in failed)

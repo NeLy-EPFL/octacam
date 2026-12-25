@@ -33,6 +33,12 @@ GRAB_TIMEOUT_MS = 100
 PRIME_STRAGGLER_NS = 50_000_000
 PRIME_STRAGGLER_PERIODS = 2.5
 
+# How many pulses missing at the end of a completed train are padded, in periods
+# and in time (the larger). More are no missed pulses: the camera or the trigger
+# went away, and its video ends where it did.
+MAX_TAIL_FILL_PULSES = 10
+MAX_TAIL_FILL_NS = 1_000_000_000
+
 
 @dataclass
 class CameraStats:
@@ -101,12 +107,50 @@ class CameraStats:
         return (len(timestamps) - 1) * 1e9 / span_ns if span_ns > 0 else 0.0
 
 
+class FetchBackoff:
+    """Slows down a grab loop whose fetches fail at once, as an unplugged camera's
+    do: spinning on them takes a whole CPU and makes the other cameras miss pulses.
+    """
+
+    # A fetch that waited at all took longer than this.
+    INSTANT_S = 0.002
+    # A healthy camera can fail a few in a row (incomplete frames).
+    TOLERATED = 20
+    PAUSE_S = 0.05
+
+    def __init__(self, serial: str, stop: threading.Event):
+        self._serial = serial
+        self._stop = stop
+        self._failures = 0
+        self._started = 0.0
+
+    def before(self) -> None:
+        self._started = time.monotonic()
+
+    def after(self, delivered: bool) -> None:
+        if delivered or time.monotonic() - self._started > self.INSTANT_S:
+            self._failures = 0
+            return
+        self._failures += 1
+        if self._failures == self.TOLERATED:
+            log.error("Camera %s: every fetch fails; is it unplugged?", self._serial)
+        if self._failures >= self.TOLERATED:
+            self._stop.wait(self.PAUSE_S)
+
+
+def max_tail_fill(period_ns: int) -> int:
+    """The most pulses missing at the end of a completed train that are padded."""
+    in_time = MAX_TAIL_FILL_NS // period_ns if period_ns else 0
+    return max(MAX_TAIL_FILL_PULSES, int(in_time))
+
+
 class CameraTake:
     """One camera's recording: its record grab thread, its writer and its pulse
     accounting.
 
     Its thread is the only writer of its state. Live while it runs: `started`,
-    `primed_frames`, `dropped_count`, `frames` and `tracker`; the
+    `primed_frames`, `dropped_count`, `last_frame_at`, `error`, `frames` and
+    `tracker`; the
     rest through `stats`, final once the take is joined.
     """
 
@@ -132,7 +176,11 @@ class CameraTake:
         self.writer = video_format.create_writer(max(1, queue_size))
         self.started = False  # delivered a counted frame
         self.primed_frames = 0
-        self.dropped_count = 0  # fills so far
+        # Pulses without their own video frame so far (filled, or skipped once the
+        # writer could not keep up).
+        self.dropped_count = 0
+        self.last_frame_at = 0.0  # monotonic, when the last counted frame came
+        self.error: str | None = None  # what ended the record loop early
         self.frame_size: tuple[int, int] | None = None
         self._backend = camera.backend
         self._display = camera.frame_for_display
@@ -268,20 +316,33 @@ class CameraTake:
             writer_failed=self.writer.failed,
         )
 
+    @property
+    def skipping(self) -> bool:
+        """The writer cannot keep up, and frames are lost rather than filled."""
+        return bool(self._writer_skipped)
+
     # ---------------------------------------------------------- record loop
 
     def _run(self) -> None:
         backend = self._backend
         retrieve = backend.retrieve if self._software else backend.retrieve_external
-        while not self._stop.is_set() and backend.is_grabbing():
-            # Stop on the pulse count, so every camera ends on the same pulse.
-            if self.tracker.complete:
-                break
-            frame = retrieve(GRAB_TIMEOUT_MS, _always)
-            # Record always requests the array; a frame without one is defensive.
-            if frame is not None and frame[0] is not None:
-                self._on_frame(frame[0], frame[1])
-        self._finish()
+        backoff = FetchBackoff(self.serial, self._stop)
+        try:
+            while not self._stop.is_set() and backend.is_grabbing():
+                # Stop on the pulse count, so every camera ends on the same pulse.
+                if self.tracker.complete:
+                    break
+                backoff.before()
+                frame = retrieve(GRAB_TIMEOUT_MS, _always)
+                backoff.after(frame is not None)
+                # Record always requests the array; a frame without one is defensive.
+                if frame is not None and frame[0] is not None:
+                    self._on_frame(frame[0], frame[1])
+        except Exception as e:
+            log.exception("Camera %s: its record loop failed", self.serial)
+            self.error = str(e) or type(e).__name__
+        finally:
+            self._finish()
 
     def _on_frame(self, array: np.ndarray, timestamp: int) -> None:
         """Discard a priming or stray frame, else record it."""
@@ -353,8 +414,10 @@ class CameraTake:
                 arrival=arrival,
                 unstamped=not timestamp,
             )
+        self._display.note_delivery()
         if self._display.push(array):
             self._display.refresh_fps(self._timestamp_ns)
+        self.last_frame_at = time.monotonic()
         self.started = True
 
     def _write(self, array: np.ndarray, pulse: int) -> WriteResult:
@@ -390,16 +453,21 @@ class CameraTake:
                     pulse,
                 )
             self._writer_skipped.append(pulse)
+            self.dropped_count += 1
         return result
 
     def _finish(self) -> None:
         """Stop the grab, pad a completed train and close the video."""
         self._stream_at_stop = self._read_stream_statistics()
-        self._backend.stop_grab()
+        try:
+            self._backend.stop_grab()
+        except Exception:  # a lost camera; its video must still be closed
+            log.exception("Camera %s: could not stop its grab", self.serial)
         tracker, clock, fill_to = self.tracker, self.clock, self._fill_to
         # A train that ran to its end: pad the last pulses this camera missed so
         # it ends with the others (given a frame to repeat). A stopped or aborted
-        # take (fill_to None) ends where it was.
+        # take (fill_to None) ends where it was, and so does a camera that went
+        # away (MAX_TAIL_FILL_PULSES): frozen frames would pass for a recording.
         if (
             clock.fill
             and fill_to is not None
@@ -409,6 +477,15 @@ class CameraTake:
         ):
             end = min(fill_to, clock.count)
             trailing = range(tracker.next_pulse, end)
+            if len(trailing) > max_tail_fill(clock.period_ns):
+                log.error(
+                    "Camera %s delivered nothing for the last %d pulses: its video "
+                    "ends at pulse %d",
+                    self.serial,
+                    len(trailing),
+                    tracker.next_pulse - 1,
+                )
+                trailing = range(0)
             self._fill(trailing, self._anchor)
             if trailing:
                 tracker.missed.extend(trailing)

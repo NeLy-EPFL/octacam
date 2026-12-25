@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -34,7 +35,10 @@ from octacam.ffmpeg import (
 log = logging.getLogger("octacam")
 
 _SENTINEL = None
-FINALIZE_TIMEOUT_S = 120  # max wait for ffmpeg to flush after stdin closes
+# How long a closing writer may go without writing a frame, and ffmpeg may flush after
+# stdin closes, before it is killed; then how long the kill may take to be noticed.
+FINALIZE_TIMEOUT_S = 120
+KILL_GRACE_S = 5
 
 # Capture: near-visually-lossless at a preset fast enough to keep up (on the rig,
 # 8 parallel ultrafast encoders sustain >1200 fps in total at 1080p).
@@ -196,16 +200,56 @@ class AsyncFrameWriter:
         if self._thread is None or frames is None:
             return
         self._running = False
+        thread = self._thread
+
+        def put(item: object) -> bool:
+            try:
+                frames.put(item, timeout=0.5)
+            except queue.Full:
+                return False
+            return True
+
+        def joined() -> bool:
+            thread.join(timeout=0.5)
+            return not thread.is_alive()
+
         if fill_after > 0:
-            frames.put((None, fill_after))  # blocking: a fill is never dropped
-        frames.put(_SENTINEL)  # queued frames are written first
-        self._thread.join()
+            self._wait(lambda: put((None, fill_after)))  # a fill is never dropped
+        self._wait(lambda: put(_SENTINEL))  # queued frames are written first
         self._thread = None
         self._queue = None
+        if not self._wait(joined):
+            log.error("A video writer hangs and was given up; its video is incomplete")
+            return
         try:
             self._close_sink()
         except Exception as e:
             log.error("Failed to finalize video: %s", e)
+
+    def _wait(self, step: Callable[[], bool]) -> bool:
+        """Repeat `step` (a short wait, True once over) while frames still reach the
+        sink. After FINALIZE_TIMEOUT_S without one the sink is killed, so that its
+        writer thread fails and drains the queue; False if even that did not help.
+        """
+        written, since, killed = self.frames_written, time.monotonic(), False
+        while not step():
+            now = time.monotonic()
+            if self.frames_written != written:
+                written, since = self.frames_written, now
+            elif killed and now - since > KILL_GRACE_S:
+                return False
+            elif not killed and now - since > FINALIZE_TIMEOUT_S:
+                log.error(
+                    "A video writer took no frame for %d s; killing it",
+                    FINALIZE_TIMEOUT_S,
+                )
+                self.failed = True
+                self._kill_sink()
+                killed, since = True, now
+        return True
+
+    def _kill_sink(self) -> None:
+        """Make a hanging frame write fail; a sink without a process cannot."""
 
     def _writer_loop(self, frames: queue.Queue) -> None:
         last = None
@@ -337,6 +381,11 @@ class FfmpegVideoWriter(AsyncFrameWriter):
             exc,
             ("\nffmpeg output:\n" + tail) if tail else "",
         )
+
+    def _kill_sink(self):
+        proc = self._proc
+        if proc is not None:
+            proc.kill()
 
     def _abort_sink(self):
         # Killed, not finalized: a graceful close would leave an empty video.

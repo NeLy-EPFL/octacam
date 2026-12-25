@@ -200,8 +200,9 @@ def _check_summary(folder: Path, summary: dict, fps: float | None) -> RecordingC
     if is_provisional(summary):
         # Only the teardown replaces it: nothing below has data to check.
         result.problems.append(
-            "interrupted: octacam stopped during the take, so its frames were "
-            "never counted (the summary is the one written at its start); "
+            "interrupted: the take has no final summary, only the one written at "
+            "its start (octacam stopped during the take, the disk was full, or it is "
+            "still being recorded), so its frames were never counted; "
             "`octacam process` still transcodes what reached the disk"
         )
     # Beside the summary that was read, not an older flat take's.

@@ -25,6 +25,7 @@ from octacam.cli._common import (
     serial_plugin,
     stderr_console,
 )
+from octacam.disk_space import nearest_existing
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -235,9 +236,13 @@ def _nvidia_gpus() -> list[str]:
 
 def _report_free_space(report: _Report, path: Path, label: str) -> None:
     """Report free space on the filesystem holding `path` (or its nearest parent)."""
-    probe = path
-    while not probe.exists() and probe != probe.parent:
-        probe = probe.parent
+    probe = nearest_existing(path)
+    if probe is None:
+        report.add("fail", f"{label}: {path} is on no mounted disk")
+        return
+    if not os.access(probe, os.W_OK):
+        report.add("fail", f"{label}: {probe} is not writable")
+        return
     try:
         usage = shutil.disk_usage(probe)
     except OSError as e:
