@@ -299,6 +299,12 @@ Releases are tagged `vX.Y.Z`; install a specific one with
   encoder failed.
 - **A `[[visualization]]` layout may name an unnamed camera by its serial**,
   as it records, without a false "unknown camera" warning.
+- **Ctrl-C during a recording no longer fails every video.** The terminal's
+  Ctrl-C reached the capture encoders too (same process group): each ffmpeg
+  finalized its file and exited 255 while octacam was still stopping the take,
+  so the frames it wrote meanwhile hit a closed pipe and every camera's
+  summary read `writer_failed`. The encoders now run in their own process
+  group and finish when octacam closes them.
 - **No more false "started N pulse(s) late" on external-trigger rigs.** The
   start check compared when each camera's first frames reached the host, and
   six acA1920s on one USB bus deliver a pulse up to 2.4 periods apart: every
