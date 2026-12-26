@@ -384,6 +384,9 @@ class RecordingSettings:
     transcode_ffmpeg_params: FfmpegArgs = DEFAULT_TRANSCODE_FFMPEG_PARAMS
     transfer_directory: str = ""
     transfer_checksum: bool = True
+    # Carried so that a `--set` at launch reaches the recording's config snapshot,
+    # which `octacam process` reads; the GUI has no control for it.
+    transfer_delete: bool = False
     # Who records (a `[users]` key; "" for none), noted in each summary.
     user: str = ""
 
@@ -416,6 +419,7 @@ class RecordingSettings:
             transcode_ffmpeg_params=config.transcode.ffmpeg_params,
             transfer_directory=transfer.directory if transfer else "",
             transfer_checksum=transfer.checksum if transfer else True,
+            transfer_delete=transfer.delete_after_transfer if transfer else False,
         )
 
     def record_config_values(self) -> dict:

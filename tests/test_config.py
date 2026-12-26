@@ -8,6 +8,7 @@ from typing import get_args
 import pytest
 
 from octacam.config import (
+    ConfigError,
     GuiConfig,
     OctacamConfig,
     RecordConfig,
@@ -369,6 +370,20 @@ def test_backend_names_match_the_registry():
     assert _BACKENDS == ("auto", *registry.BACKENDS)
 
 
+def test_a_config_that_is_not_utf8_is_a_config_error(tmp_path):
+    path = tmp_path / "octacam_config.toml"
+    path.write_bytes(b'[record]\nuser = "\xe9"\n')
+    with pytest.raises(ConfigError, match=str(path)):
+        parse_config(path)
+
+
+def test_transcode_jobs_is_at_least_one(tmp_path):
+    path = tmp_path / "octacam_config.toml"
+    assert parse_config(path).transcode.jobs == 2
+    path.write_text("[transcode]\njobs = 0\n")
+    assert parse_config(path).transcode.jobs == 1
+
+
 def test_transfer_checksum_defaults_true(tmp_path):
     (tmp_path / "octacam_config.toml").write_text(
         '[transfer]\ndirectory = "/mnt/store"\n'
@@ -571,7 +586,9 @@ def test_from_config_takes_the_config_as_it_loads(monkeypatch):
             save_timestamps=True,
         ),
         transcode=TranscodeConfig(ffmpeg_params="-c:v libx265"),
-        transfer=TransferConfig(directory="/store", checksum=False),
+        transfer=TransferConfig(
+            directory="/store", checksum=False, delete_after_transfer=True
+        ),
     )
     year = time.strftime("%Y", moment)
     assert dataclasses.asdict(RecordingSettings.from_config(config)) == {
@@ -592,6 +609,7 @@ def test_from_config_takes_the_config_as_it_loads(monkeypatch):
         "transcode_ffmpeg_params": "-c:v libx265",
         "transfer_directory": "/store",
         "transfer_checksum": False,
+        "transfer_delete": True,
         "user": "",  # chosen at launch, never from the config itself
     }
     # The fps override applies before a frame-count duration converts.

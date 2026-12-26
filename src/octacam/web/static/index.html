@@ -339,8 +339,8 @@
       </label>
       <label class="check" title="Save current sensor parameters in each camera's native format (Basler .pfs / FLIR .txt)">
         <input type="checkbox" id="save-sensor" checked> Sensor parameters</label>
-      <label class="check" title="Save the window layout and rotation/flip as a .toml file">
-        <input type="checkbox" id="save-display" checked> Display layout (.toml)</label>
+      <label class="check" title="Save the window layout and rotation/flip in octacam_config.toml. The file is written anew, without the comments in it">
+        <input type="checkbox" id="save-display" checked> Display layout (.toml; drops its comments)</label>
       <div id="save-error" class="modal-error"></div>
       <div class="modal-actions">
         <button type="button" id="save-cancel" class="btn">Cancel</button>

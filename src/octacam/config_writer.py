@@ -9,6 +9,7 @@ they were; every file is written atomically.
 import copy
 import dataclasses
 import datetime
+import re
 import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -66,6 +67,16 @@ def _toml_escape(value: str) -> str:
     return '"' + "".join(out) + '"'
 
 
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _toml_key(key: str) -> str:
+    """*key*, quoted unless TOML takes it bare: a name with a space, a dot or an
+    accent does not parse otherwise.
+    """
+    return key if _BARE_KEY.fullmatch(key) else _toml_escape(key)
+
+
 def _toml_value(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -83,7 +94,11 @@ def _toml_value(value: object) -> str:
     if isinstance(value, dict):
         # An inline table: arrays of tables inside a subtable (triggerbox's
         # `cameras`/`lights` under `[plugins.options]`).
-        inner = ", ".join(f"{k} = {_toml_value(v)}" for k, v in value.items())
+        inner = ", ".join(
+            f"{_toml_key(k)} = {_toml_value(v)}"
+            for k, v in value.items()
+            if v is not None
+        )
         return "{" + inner + "}"
     raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
 
@@ -92,7 +107,7 @@ def _emit_table(
     lines: list[str], header: str, table: dict, *, array: bool = False
 ) -> None:
     """Emit a `[header]` (or `[[header]]`) table: its keys first, then each
-    nested dict as a `[header.key]` subtable.
+    nested dict as a `[header.key]` subtable. *header* is quoted where it must be.
     """
     lines.append(f"[[{header}]]" if array else f"[{header}]")
     subtables = [(k, v) for k, v in table.items() if isinstance(v, dict)]
@@ -101,10 +116,10 @@ def _emit_table(
         if value is None:
             continue
         if not isinstance(value, dict):
-            lines.append(f"{key} = {_toml_value(value)}")
+            lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
     for key, value in subtables:
         if value:
-            _emit_table(lines, f"{header}.{key}", value)
+            _emit_table(lines, f"{header}.{_toml_key(key)}", value)
 
 
 def _dumps(data: dict) -> str:
@@ -136,7 +151,9 @@ def _dumps(data: dict) -> str:
         and not table_array(value)
     }
     if scalars:
-        blocks.append("\n".join(f"{k} = {_toml_value(v)}" for k, v in scalars.items()))
+        blocks.append(
+            "\n".join(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in scalars.items())
+        )
 
     for header in ("record", "transcode", "gui"):
         table = data.get(header)
@@ -162,10 +179,10 @@ def _dumps(data: dict) -> str:
         if header in known:
             continue
         if isinstance(table, dict):  # empty too: `[emptytable]` is a key
-            block(header, table)
+            block(_toml_key(header), table)
         elif table_array(table):
             for item in table:
-                block(header, item, array=True)
+                block(_toml_key(header), item, array=True)
 
     return "\n\n".join(blocks) + "\n" if blocks else ""
 
@@ -214,6 +231,7 @@ def with_process_params(
     transcode_ffmpeg_params: str,
     transfer_directory: str,
     transfer_checksum: bool,
+    transfer_delete: bool,
 ) -> dict:
     """Return a copy of `raw` with the live Process-section values as
     `[transcode].ffmpeg_params` and `[transfer]`.
@@ -237,15 +255,16 @@ def with_process_params(
         transcode["ffmpeg_params"] = transcode_ffmpeg_params
 
     transfer = doc.get("transfer")
-    has_transfer = isinstance(transfer, dict)
-    current_dir = transfer.get("directory", "") if has_transfer else ""
-    current_checksum = transfer.get("checksum", True) if has_transfer else True
-    if transfer_directory != current_dir or transfer_checksum != current_checksum:
-        if not has_transfer:
-            transfer = {}
-            doc["transfer"] = transfer
-        transfer["directory"] = transfer_directory
-        transfer["checksum"] = transfer_checksum
+    current = transfer if isinstance(transfer, dict) else {}
+    live: dict[str, Any] = {}
+    if transfer_directory != current.get("directory", "") or (
+        transfer_checksum != current.get("checksum", True)
+    ):
+        live |= {"directory": transfer_directory, "checksum": transfer_checksum}
+    if transfer_delete != current.get("delete_after_transfer", False):
+        live["delete_after_transfer"] = transfer_delete
+    if live:
+        doc["transfer"] = {**current, **live}
 
     return doc
 
@@ -379,9 +398,14 @@ def with_plugin_options(raw: dict, options_by_name: Mapping[str, dict]) -> dict:
 
 
 def write_config(config_dir: str | Path, doc: dict) -> Path:
-    """Serialize `doc` to `config_dir/octacam_config.toml` atomically."""
+    """Serialize `doc` to `config_dir/octacam_config.toml` atomically. Raises
+    ValueError, leaving the file as it is, when the result would not parse: the rig
+    would refuse to start with it.
+    """
     path = find_config_file(config_dir)
-    atomic_write_text(path, _dumps(doc))
+    text = _dumps(doc)
+    tomllib.loads(text)
+    atomic_write_text(path, text)
     return path
 
 
@@ -442,7 +466,7 @@ def load_raw_config(config_dir: str | Path) -> dict:
         return {}
     try:
         return tomllib.loads(path.read_text())
-    except tomllib.TOMLDecodeError:
+    except ValueError:  # not TOML, or not UTF-8
         return {}
 
 

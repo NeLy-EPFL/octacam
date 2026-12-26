@@ -7,7 +7,14 @@ from pathlib import Path
 import pytest
 
 from octacam import config_writer as cw
-from octacam.config import parse_config, parse_record_section
+from octacam.cli._common import with_sets
+from octacam.config import (
+    OctacamConfig,
+    RecordingSettings,
+    TransferConfig,
+    parse_config,
+    parse_record_section,
+)
 
 PRESETS = sorted(glob.glob("configs/*/octacam_config.toml"))
 
@@ -270,6 +277,7 @@ def test_with_process_params_overlays_and_preserves_other_sections():
         transcode_ffmpeg_params="-c:v ffv1",
         transfer_directory="~/other",
         transfer_checksum=False,
+        transfer_delete=False,
     )
     assert edited["transcode"]["ffmpeg_params"] == "-c:v ffv1"
     assert edited["transfer"] == {"directory": "~/other", "checksum": False}
@@ -293,9 +301,52 @@ def test_with_process_params_noop_when_values_match():
             transcode_ffmpeg_params="-c:v libx264 -crf 20",
             transfer_directory="~/store",
             transfer_checksum=True,
+            transfer_delete=False,
         )
         == raw
     )
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_a_launch_override_against_deleting_reaches_the_snapshot(live):
+    # `--set transfer.delete_after_transfer=...` holds for the recording: process
+    # reads its snapshot, and used to follow the rig config instead.
+    raw = {"transfer": {"directory": "~/store", "delete_after_transfer": not live}}
+    config = with_sets(
+        OctacamConfig(transfer=TransferConfig(**raw["transfer"])),
+        [f"transfer.delete_after_transfer={str(live).lower()}"],
+    )
+    settings = RecordingSettings.from_config(config)
+    edited = cw.with_process_params(
+        raw,
+        transcode_ffmpeg_params=settings.transcode_ffmpeg_params,
+        transfer_directory=settings.transfer_directory,
+        transfer_checksum=settings.transfer_checksum,
+        transfer_delete=settings.transfer_delete,
+    )
+    assert edited["transfer"] == {
+        "directory": "~/store",
+        "delete_after_transfer": live,
+    }
+
+
+def test_keys_that_need_quotes_survive_a_rewrite(tmp_path):
+    options = {"850 nm": 4, "left.light": {"\N{GREEK SMALL LETTER MU}s": [{"a b": 1}]}}
+    raw = {
+        "plugins": [{"name": "triggerbox", "options": options}],
+        "users": {"Thomas L": {"folder": "TL"}},
+        "a table": {"x": 1},
+    }
+    cw.write_config(tmp_path, raw)
+    assert tomllib.loads((tmp_path / "octacam_config.toml").read_text()) == raw
+
+
+def test_a_config_that_would_not_parse_never_replaces_the_file(tmp_path, monkeypatch):
+    cw.write_config(tmp_path, {"backend": "flir"})
+    monkeypatch.setattr(cw, "_dumps", lambda _doc: "left light = 3\n")
+    with pytest.raises(ValueError, match="Expected '='"):
+        cw.write_config(tmp_path, {})
+    assert (tmp_path / "octacam_config.toml").read_text() == 'backend = "flir"\n'
 
 
 def test_with_process_params_adds_sections_only_when_diverging():
@@ -310,6 +361,7 @@ def test_with_process_params_adds_sections_only_when_diverging():
             transcode_ffmpeg_params=DEFAULT_TRANSCODE_FFMPEG_PARAMS,
             transfer_directory="",
             transfer_checksum=True,
+            transfer_delete=False,
         )
         == base
     )
@@ -319,6 +371,7 @@ def test_with_process_params_adds_sections_only_when_diverging():
         transcode_ffmpeg_params="-c:v ffv1",
         transfer_directory="~/store",
         transfer_checksum=False,
+        transfer_delete=False,
     )
     assert added == {
         "transcode": {"ffmpeg_params": "-c:v ffv1"},

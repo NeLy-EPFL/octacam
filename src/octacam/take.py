@@ -1122,6 +1122,7 @@ class Take:
                 transcode_ffmpeg_params=settings.transcode_ffmpeg_params,
                 transfer_directory=settings.transfer_directory,
                 transfer_checksum=settings.transfer_checksum,
+                transfer_delete=settings.transfer_delete,
             )
             patched = config_writer.with_record_settings(
                 patched, settings.record_config_values()
