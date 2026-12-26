@@ -5,6 +5,7 @@ options, opening the rig, and the camera enumeration doctor and the wizard read.
 import functools
 import logging
 import os
+import shlex
 import socket
 import sys
 import traceback
@@ -261,11 +262,31 @@ def warn_if_transcoding() -> None:
             "their next file/folder boundary while these cameras are in use "
             "\N{EM DASH} "
             "detached and foreground alike \N{EM DASH} and resume when they are free. "
-            "A file "
-            "already being transcoded finishes first, so capture may be slowed "
-            "briefly. Use `octacam process --ignore-capture` to opt out.",
+            "Files already being transcoded finish first (an hour or more for a long "
+            "video), at the lowest CPU priority. Use `octacam process "
+            "--ignore-capture` to opt out.",
             count,
             " is" if count == 1 else "s are",
+        )
+
+
+def warn_of_interrupted_takes() -> None:
+    """Name (best-effort) the takes octacam died during whose videos wait to be
+    transcoded: no session's `process` hint lists them.
+    """
+    from octacam import session_cache
+
+    try:
+        folders = session_cache.interrupted_folders()
+    except Exception:
+        log.debug("Could not look for interrupted takes", exc_info=True)
+        return
+    for folder in folders:
+        log.warning(
+            "octacam died while recording %s, and what it recorded is not transcoded "
+            "yet. Run: octacam process %s",
+            folder,
+            shlex.quote(str(folder)),
         )
 
 

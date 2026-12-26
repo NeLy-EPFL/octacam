@@ -29,6 +29,7 @@ from octacam.cli._common import (
     resolve_config_arg,
     resolve_enabled,
     warn_if_transcoding,
+    warn_of_interrupted_takes,
     with_sets,
 )
 
@@ -225,6 +226,8 @@ def gui(
     config = with_sets(load_config_dir(config_dir), sets)
     check_user(config, user)
     warn_if_transcoding()
+    # On a thread: a recording's folder may be on a file server that hangs.
+    threading.Thread(target=warn_of_interrupted_takes, daemon=True).start()
 
     plugins = build_plugins(config, resolve_enabled(enabled_plugins, no_plugins))
 
