@@ -77,6 +77,10 @@ class TranscodeProgress:
 ProgressCallback = Callable[[TranscodeProgress], None]
 
 
+class DamagedCapture(RuntimeError):
+    """ffmpeg read a capture to its end, but not all of its frames."""
+
+
 def transcode_file(
     src: Path,
     output: Path,
@@ -142,7 +146,11 @@ def transcode_file(
             raw_output=raw_output,
         )
         if copied:  # ffmpeg counts no frame then
-            encoded = video_frames(tmp) or 0
+            encoded = video_frames(tmp)
+            if encoded is None and expected is not None:
+                raise RuntimeError(
+                    "its frames could not be counted (`-c:v copy` needs ffprobe)"
+                )
             if expected is not None and encoded != expected and not cut_short:
                 raise RuntimeError(f"it has {encoded} of {expected} frames")
         if file_stamp(src) != before:
@@ -349,7 +357,7 @@ def run_ffmpeg(
     if problems:
         message = f"ffmpeg could not read all of {src}: " + ", and ".join(problems)
         if not lenient:
-            raise RuntimeError(message)
+            raise DamagedCapture(message)
         log.warning("%s", message)
     return encoded
 

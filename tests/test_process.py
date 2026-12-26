@@ -20,6 +20,7 @@ from octacam.recording_format import (
     hold_summary,
     recording_summary_path,
 )
+from octacam.transcode import DamagedCapture
 
 START = time.time_ns() - 10 * 86400 * 10**9  # a take of ten days ago
 
@@ -282,6 +283,26 @@ def test_a_video_that_lacks_frames_never_replaces_its_capture(
     assert _run(folder, force=True) is None
     assert not folder.exists()
     assert (tmp_path / "dest/rec/cam0.mp4").read_bytes() == b"mp4:cam0"
+
+
+def test_a_damaged_capture_converted_by_hand_is_kept(tmp_path, monkeypatch, caplog):
+    # ffmpeg repeats frames for those it cannot read, so the hand-made video has as
+    # many as the take. The guide promises that the capture stays.
+    toml = _transfer(tmp_path, delete=True)
+    folder = _recording(tmp_path / "rec", toml=toml)
+
+    def damaged(src, *args, **kwargs):
+        raise DamagedCapture(f"ffmpeg could not read all of {src}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(process_mod, "transcode_file", damaged)
+        assert _run(folder) == "1 file(s) failed to transcode"
+    (folder / "cam0.mp4").write_bytes(b"whole")
+    assert _run(folder) is None
+    assert (folder / "cam0.mkv").exists()
+    assert "cam0.mkv is damaged" in caplog.text
+    assert _run(folder, force=True) is None  # it could be read after all
+    assert not folder.exists()
 
 
 def test_a_capture_the_summary_does_not_list_is_kept(tmp_path, caplog):

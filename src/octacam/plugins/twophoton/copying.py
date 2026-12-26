@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from octacam.plugins.twophoton.layout import (
+    COPY_NOTE_FILENAME,
     DELETING_SUFFIX,
     MATCH_FILENAME,
     PENDING_FILENAME,
@@ -89,17 +90,36 @@ def log_assembly_preview(folder: Path) -> None:
 
 def verify_stack(stack: Path, source_files: list[Path]) -> str | None:
     """Pixel-compare an assembled *stack* with the frames it was built from:
-    page i must equal source_files[i]. The problem, or None when identical.
+    page i must equal source_files[i]. The problem, or None when identical. When
+    only some of the frames are left (a delete cut short), each must be a page of the
+    stack, in this order.
     """
     import numpy as np
     import tifffile
 
     from octacam.plugins.twophoton.tiff import _read_single_page
 
+    def same(got: np.ndarray, want: np.ndarray) -> bool:
+        return (
+            got.shape == want.shape
+            and got.dtype == want.dtype
+            and np.array_equal(got, want)
+        )
+
     drop_cached(stack)
     try:
         with tifffile.TiffFile(stack) as tf:
             pages = tf.pages
+            if len(pages) > len(source_files):
+                left = (tf.asarray(key=i) for i in range(len(pages)))
+                for src in source_files:
+                    want = _read_single_page(src)
+                    if not any(same(got, want) for got in left):
+                        return (
+                            f"stack {stack.name}: {len(pages)} page(s), and "
+                            f"{src.name} is none of them"
+                        )
+                return None
             if len(pages) != len(source_files):
                 return (
                     f"stack {stack.name}: {len(pages)} page(s) for "
@@ -107,14 +127,8 @@ def verify_stack(stack: Path, source_files: list[Path]) -> str | None:
                 )
             bad = 0
             for i, src in enumerate(source_files):
-                got = tf.asarray(key=i)  # page i alone, never imread()
-                want = _read_single_page(src)
-                if (
-                    got.shape != want.shape
-                    or got.dtype != want.dtype
-                    or not np.array_equal(got, want)
-                ):
-                    bad += 1
+                # Page i alone, never imread().
+                bad += not same(tf.asarray(key=i), _read_single_page(src))
     except Exception as e:  # unreadable is not verified
         return f"stack {stack.name}: unreadable ({e})"
     if bad:
@@ -149,6 +163,8 @@ def stack_pages(stack: Path) -> int | None:
 
 # {relative path: [size, mtime_ns]} of a 2P folder's files (`listing`).
 Listing = dict[str, list[int]]
+# {share folder: its files as they were when its copy was compared, and that copy}.
+Verified = dict[Path, tuple[Listing, Path]]
 
 
 @dataclass
@@ -194,7 +210,7 @@ def copy_twophoton_folder(
         if folder.kind == "image" and mode.assemble:
             log_assembly_preview(src)
         return result
-    if _already_verified(dest, source, mode):
+    if already_verified(dest, source, mode):
         result.skipped = sorted(source)
     else:
         _copy_files(folder, dest, source, mode, result)
@@ -271,23 +287,37 @@ def _copy_files(
             return
         exclude.add(experiment_xml)
     kept: set[str] = set()  # frames a longer stack than theirs stands for
+    stacked: set[str] = set()
 
     def longer_stack(ch: ChannelPlan) -> bool:
-        """Whether *dest* has more frames of *ch* than the share still does."""
+        """Whether *dest* has more frames of *ch* than the share still does. It is
+        never replaced, and all is well when what is left is in it.
+        """
         stack = dest / ch.dest_name
         pages = stack_pages(stack)
         if pages is None or pages <= len(ch.source_files):
             return False
-        log.error(
-            "2P stacks: keeping %s, which holds %d frame(s): %s has only %d of them "
-            "left",
-            stack,
-            pages,
-            src,
-            len(ch.source_files),
-        )
-        result.failed.append(stack.name)
-        kept.update(f.name for f in ch.source_files)
+        names = {f.name for f in ch.source_files}
+        if problem := verify_stack(stack, ch.source_files):
+            log.error(
+                "2P stacks: keeping %s, which holds more frames than are left in %s, "
+                "but not those: %s",
+                stack,
+                src,
+                problem,
+            )
+            result.failed.append(stack.name)
+            kept.update(names)
+        else:
+            log.info(
+                "2P stacks: %s holds the %d frame(s) left in %s, and %d more",
+                stack,
+                len(names),
+                src,
+                pages - len(names),
+            )
+            result.skipped.append(stack.name)
+            stacked.update(names)
         return True
 
     for ch in plan.problems if plan else []:
@@ -303,7 +333,6 @@ def _copy_files(
                 exclude=frozenset(exclude),
             )
         )
-    stacked: set[str] = set()
     for ch in ready:
         stack = dest / ch.dest_name
         if longer_stack(ch):
@@ -442,7 +471,10 @@ def is_complete_copy(dest: Path, src: Path | None = None) -> bool:
     return all(copied.get(name) == stamp for name, stamp in listing(src).items())
 
 
-def _already_verified(dest: Path, source: Listing, mode: CopyMode) -> bool:
+def already_verified(dest: Path, source: Listing, mode: CopyMode) -> bool:
+    """Whether an earlier run copied and compared these very files (*source*) to
+    *dest*, as thoroughly as *mode* asks, and the copy is as it was.
+    """
     marker = read_json(dest / COMPLETE_MARKER)
     if not marker or marker.get("source") != source:
         return False
@@ -495,7 +527,7 @@ class Paired:
     """
 
     copied: int
-    verified: dict[Path, Listing]
+    verified: Verified
     failed: int
 
     @property
@@ -520,7 +552,7 @@ def finish_pairing(
     from octacam.plugins.twophoton.signals import describe_cut_off, episode_cut_off
 
     copied = failed = 0
-    verified: dict[Path, Listing] = {}
+    verified: Verified = {}
     for m in matches:
         dest_2p = dest / TWOPHOTON_DIRNAME / m.folder.path.name
         result = copy_twophoton_folder(m.folder, dest_2p, mode)
@@ -528,7 +560,7 @@ def finish_pairing(
         if not mode.dry_run and not result.failed:
             copied += 1
             if result.verified:
-                verified[m.folder.path] = result.verified
+                verified[m.folder.path] = (result.verified, dest_2p)
             log.info("2P transfer: %s -> %s (%s)", m.folder.path, dest_2p, m.confidence)
         xml = m.folder.path / EXPERIMENT_XML_FILENAME
         if m.folder.kind == "image" and xml.is_file() and not mode.dry_run:
@@ -559,10 +591,12 @@ def finish_pairing(
         record["complete"] = False
     if not mode.dry_run:
         path = sidecar(take, MATCH_FILENAME)
-        if _still_there(take) and write_json(path, record):
-            failed += copy_sidecar(take, path, dest, mode)
-        else:
+        if not _still_there(take) or not write_json(path, record):
             failed += 1  # nothing else says what the take was paired with
+        elif copy_sidecar(take, path, dest, mode):
+            failed += 1
+            record["complete"] = False  # without it there, these folders are nobody's
+            write_json(path, record)
         if not failed:
             clear_pending(take)
     return Paired(copied, verified, failed)
@@ -630,15 +664,13 @@ class SharedSources:
     ) -> None:
         self._left = Counter(m.folder.path for matches in batch for m in matches)
         self._keep = set(keep)
-        self._verified: dict[Path, Listing] = {}
+        self._verified: Verified = {}
 
-    def finish(
-        self, matches: list[TwoPhotonMatch], paired: Paired | None
-    ) -> dict[Path, Listing]:
+    def finish(self, matches: list[TwoPhotonMatch], paired: Paired | None) -> Verified:
         """Note that a take is done with its *matches*: *paired*, or None when its
         share data stays. Returns the folders to delete now (`remove_sources`).
         """
-        done: dict[Path, Listing] = {}
+        done: Verified = {}
         for path in [m.folder.path for m in matches]:
             self._left[path] -= 1
             if paired is None or not paired.complete or path not in paired.verified:
@@ -650,20 +682,21 @@ class SharedSources:
         return done
 
 
-def remove_sources(verified: dict[Path, Listing], root: Path | None) -> None:
-    """Delete share folders whose copies were compared by content (*verified*:
-    each one's files as they were then), only ones inside *root* (the user's 2P
+def remove_sources(verified: Verified, root: Path | None) -> None:
+    """Delete share folders whose copies were compared by content (*verified*: each
+    one's files as they were then, and the copy), only ones inside *root* (the user's 2P
     folder on the share; None deletes nothing): another person's data is never
     removed.
 
     A folder is listed again first, and stays when a file was added, changed or
     cannot be read. It is then renamed (`DELETING_SUFFIX`) before its files go: a
     file open on the 2P PC fails that as a whole, and a delete cut short later is
-    finished by a later run. A refused delete (the share's account has no delete
+    finished by a later run, which finds in it where the copy is
+    (`COPY_NOTE_FILENAME`). A refused delete (the share's account has no delete
     right: a `noperm` CIFS mount) is reported once for all.
     """
     denied: list[Path] = []
-    for path, compared in verified.items():
+    for path, (compared, copy) in verified.items():
         if not _inside(path, root):
             log.warning(
                 "Not removing 2P source %s: it is outside the user's share folder %s",
@@ -691,7 +724,8 @@ def remove_sources(verified: dict[Path, Listing], root: Path | None) -> None:
         doomed = path.with_name(path.name + DELETING_SUFFIX)
         try:
             path.rename(doomed)
-            shutil.rmtree(doomed)
+            write_json(doomed / COPY_NOTE_FILENAME, {"copy": str(copy)})
+            _delete(doomed)
             log.info("Removed 2P source %s (verified at the destination)", path)
         except PermissionError:
             denied.append(path)
@@ -711,24 +745,40 @@ def remove_sources(verified: dict[Path, Listing], root: Path | None) -> None:
         )
 
 
+def _delete(doomed: Path) -> None:
+    """Delete *doomed*, its note of where the copy is last."""
+    for path in sorted(doomed.iterdir(), key=lambda p: p.name == COPY_NOTE_FILENAME):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    doomed.rmdir()
+
+
 def finish_deletes(root: Path, copies_named: Callable[[str], list[Path]]) -> None:
     """Finish the deletes an earlier run could not (`DELETING_SUFFIX`) in the
-    experiment folders of *root*. One whose copy is not at the destination any more
-    (*copies_named* gives those of a name) gets its name back instead.
+    experiment folders of *root*, once more making sure of the copy: the one noted in
+    the folder, else one of its name at the destination (*copies_named*). Without it
+    the folder stays as it is.
     """
     for doomed in sorted(root.glob(f"*/*{DELETING_SUFFIX}")):
         name = doomed.name.removesuffix(DELETING_SUFFIX)
         try:
-            if not any(_holds_all(copy, doomed) for copy in copies_named(name)):
-                doomed.rename(doomed.with_name(name))
-                log.error(
-                    "2P: %s was being deleted, but its copy is not at the destination "
-                    "any more, or not whole: what is left of it is %s again",
+            note = read_json(doomed / COPY_NOTE_FILENAME) or {}
+            copies = [Path(note["copy"])] if note.get("copy") else []
+            for copy in copies[:]:  # its session may have got its number since
+                for fly in copy.parents[1:3]:
+                    copies += fly.glob(f"*/{TWOPHOTON_DIRNAME}/{name}")
+            if not any(_holds_all(c, doomed) for c in (*copies, *copies_named(name))):
+                log.warning(
+                    "2P: %s was being deleted, but its copy is gone or not whole%s. "
+                    "To copy what is left, rename it to %s; else delete it",
                     doomed,
+                    f" ({copies[0]})" if copies else "",
                     name,
                 )
                 continue
-            shutil.rmtree(doomed)
+            _delete(doomed)
             log.info("Removed the rest of 2P source %s", doomed)
         except OSError as e:
             log.warning("Could not remove the rest of 2P source %s: %s", doomed, e)
@@ -738,6 +788,9 @@ def _holds_all(copy: Path, doomed: Path) -> bool:
     """Whether *copy* holds what is left of *doomed*: a finished copy of those files,
     and none of its own is missing.
     """
+    left = listing(doomed)
+    if not left:  # only its note, or nothing
+        return copy.is_dir()
     marker = read_json(copy / COMPLETE_MARKER)
     if marker and is_complete_copy(copy, doomed):
         sizes = _copy_sizes(copy)
@@ -745,7 +798,7 @@ def _holds_all(copy: Path, doomed: Path) -> bool:
             return True
     from octacam.plugins.twophoton.verify import compare  # `verify --delete`'s check
 
-    return not compare(doomed, copy, listing(doomed))
+    return not compare(doomed, copy, left)
 
 
 def _inside(path: Path, root: Path | None) -> bool:

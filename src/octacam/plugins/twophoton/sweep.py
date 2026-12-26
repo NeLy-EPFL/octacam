@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import logging
+import os
 import time
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -18,13 +19,15 @@ from pathlib import Path
 from octacam import session_cache
 from octacam.plugins.twophoton.copying import (
     CopyMode,
-    Listing,
     SharedSources,
+    Verified,
+    already_verified,
     copy_twophoton_folder,
     finish_deletes,
     finish_pairing,
     holds_another,
     is_complete_copy,
+    listing,
     remove_sources,
     write_source_marker,
 )
@@ -213,23 +216,27 @@ def waiting_takes(
 
 
 def held_for(
-    waiting: Sequence[TakeInfo], folders: Iterable[TwoPhotonFolder]
+    waiting: Sequence[TakeInfo], folders: Iterable[TwoPhotonFolder], index: NasIndex
 ) -> dict[Path, TakeInfo]:
     """The share folders among *folders* that may be a *waiting* take's data, by
-    their time (`matching.started_with`), and whose.
+    their time (`matching.started_with`) on the 2P PC's clock, and whose.
     """
-    return {f.path: take for f in folders for take in waiting if started_with(take, f)}
+    takes = [(t, t.shifted(index.clock_offset_s(t.start_time))) for t in waiting]
+    return {f.path: t for f in folders for t, moved in takes if started_with(moved, f)}
 
 
 @contextlib.contextmanager
-def one_run_at_a_time() -> Iterator[None]:
+def one_run_at_a_time(dry_run: bool = False) -> Iterator[None]:
     """Wait for another run of this user that is copying 2P data: two would copy,
-    record and delete the same share folders.
+    record and delete the same share folders. A dry run never waits.
     """
+    if dry_run:
+        yield
+        return
     path = session_cache.cache_dir() / "twophoton.lock"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(path, "w")  # noqa: SIM115
+        handle = open(path, "a+")  # noqa: SIM115
     except OSError as e:
         log.debug("2P: no lock (%s)", e)
         yield
@@ -238,9 +245,16 @@ def one_run_at_a_time() -> Iterator[None]:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            log.info("2P: waiting for another octacam run to finish its 2P data")
+            handle.seek(0)
+            log.info(
+                "2P: waiting for another octacam run (process %s) that copies 2P data",
+                handle.read().strip() or "unknown",
+            )
             with contextlib.suppress(OSError):
                 fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.truncate(0)
+        handle.write(f"{os.getpid()}\n")
+        handle.flush()
         yield
 
 
@@ -335,6 +349,7 @@ def sweep(
     *,
     claimed_this_run: frozenset[Path] = frozenset(),
     waiting: Sequence[TakeInfo] = (),
+    unsure: set[Path] | None = None,
     delete_sources: bool = False,
 ) -> SweepResult:
     """Pair pending takes with share folders that have settled since, then copy
@@ -344,7 +359,8 @@ def sweep(
     as names repeat across experiments). A copy cut short is finished where it is.
     *folders* is this run's scan of *source_root*. With *delete_sources* (the
     rig deletes after transfer), each share folder whose copy was verified by
-    content is deleted, as a paired take's are.
+    content is deleted, as a paired take's are. One of *unsure* may be the data of a
+    take this run could not pair: it stays unless a pending take gets it.
     """
     result = SweepResult()
     if delete_sources and not mode.dry_run:
@@ -377,7 +393,8 @@ def sweep(
     candidates = [
         f for f in folders if f in unclaimed or (f.kind == "sync" and unclaimed)
     ]
-    taken = set(retrying)
+    unsure = set() if unsure is None else unsure
+    taken = {*retrying, *unsure}
     if pending and candidates:
         taken |= _pair_pending(
             source_root,
@@ -388,10 +405,11 @@ def sweep(
             result,
             index,
             waiting,
+            unsure,
             delete_sources,
         )
     unclaimed = [f for f in unclaimed if f.path.resolve() not in taken]
-    held = held_for(waiting, unclaimed)
+    held = held_for(waiting, unclaimed, index)
     for take in {t.folder: t for t in held.values()}.values():
         log.warning(
             "2P sweep: leaving %s on the share for %s, which is not processed yet. "
@@ -400,6 +418,10 @@ def sweep(
             take.folder,
         )
     ahead_s = index.clock_offset_s(time.time())
+    if delete_sources and not mode.dry_run:
+        paired = [f for f in folders if f.path.resolve() in claimed]
+        waits = [*waiting, *(p.take for p in pending_takes(source_root))]
+        remove_sources(_released(paired, index, waits, settings, mode), source_root)
     todo = [
         f
         for f in unclaimed
@@ -410,7 +432,7 @@ def sweep(
         return result
 
     names = fly_names(index) if settings.attribute_unclaimed_to_fly else {}
-    deletable: dict[Path, Listing] = {}
+    deletable: Verified = {}
     for folder in todo:
         experiment = folder.path.parent.name
         images = [
@@ -442,7 +464,7 @@ def sweep(
             index.note_copy(dest, experiment if flys else None)
             result.filed.add(folder.path.resolve())
             if delete_sources and copied.verified:
-                deletable[folder.path] = copied.verified
+                deletable[folder.path] = (copied.verified, dest)
     if deletable:
         remove_sources(deletable, source_root)
     elif delete_sources and mode.dry_run and todo:
@@ -459,6 +481,39 @@ def sweep(
         result.failed,
     )
     return result
+
+
+def _released(
+    paired: Iterable[TwoPhotonFolder],
+    index: NasIndex,
+    waiting: Sequence[TakeInfo],
+    settings: TwoPhotonSettings,
+    mode: CopyMode,
+) -> Verified:
+    """Those of the *paired* share folders that no take waits for any more: each was
+    kept when its take was processed, for one that has its data by now or was deleted.
+    Every copy of it must have been compared by content then.
+    """
+    held = held_for(waiting, paired, index)
+    ahead_s = index.clock_offset_s(time.time())
+    released: Verified = {}
+    for folder in paired:
+        try:
+            if folder.path in held or not is_settled(
+                folder, settings.settle_s, ahead_s=ahead_s
+            ):
+                continue
+            copies = [
+                p
+                for p in index.twophoton_dirs_named(folder.path.name)
+                if twophoton_identity(p) == twophoton_identity(folder.path)
+            ]
+            files = listing(folder.path) if copies else {}
+            if files and all(already_verified(p, files, mode) for p in copies):
+                released[folder.path] = (files, copies[0])
+        except OSError:
+            continue  # gone, deleted by this run, or not readable now
+    return released
 
 
 def _new_dest(
@@ -515,11 +570,13 @@ def _pair_pending(
     result: SweepResult,
     index: NasIndex,
     waiting: Sequence[TakeInfo],
+    unsure: set[Path],
     delete_sources: bool,
 ) -> set[Path]:
     """Pair each *pending* take with those of *candidates* that match it now,
     copying them into its destination. Returns the folders taken out of the
-    sweep: paired, or matched but still being written (the take waits).
+    sweep: paired, matched but still being written (the take waits), or *unsure*,
+    maybe a take's.
     """
     by_folder = {p.folder: p for p in pending}
     dests = {
@@ -528,7 +585,6 @@ def _pair_pending(
         )
         for p in pending
     }
-    unsure: set[Path] = set()
     batch = match_takes_to_twophoton_batch(
         [p.take for p in pending],
         candidates,
@@ -540,8 +596,8 @@ def _pair_pending(
         paired=lambda: index.matched_sources(source_root),
         unsure=unsure,
     )
-    shared = SharedSources(batch.values(), held_for(waiting, candidates))
-    taken = {path for path in unsure if not any(batch.values())}
+    shared = SharedSources(batch.values(), held_for(waiting, candidates, index))
+    taken = set(unsure)
     for take_folder, matches in batch.items():
         if not matches:
             continue

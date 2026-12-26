@@ -11,7 +11,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from octacam.plugins.twophoton.copying import Listing, listing, verify_stack
+from octacam.plugins.twophoton.copying import (
+    Listing,
+    Verified,
+    listing,
+    stack_pages,
+    verify_stack,
+)
 from octacam.plugins.twophoton.matching import (
     TwoPhotonFolder,
     is_settled,
@@ -68,7 +74,14 @@ def compare(source: Path, copy: Path, files: Listing) -> list[str]:
         return ["the share folder holds no file"]
     problems: list[str] = []
     covered: set[Path] = set()
-    for channel in plan_assembly(source).ready:
+    plan = plan_assembly(source)
+    # Of a problem channel, some frames may be deleted already.
+    halved = [
+        c
+        for c in plan.problems
+        if (stack_pages(copy / c.dest_name) or 0) > len(c.source_files)
+    ]
+    for channel in [*plan.ready, *halved]:
         stack = copy / channel.dest_name
         if not stack.is_file():
             continue  # copied frame by frame: compared below
@@ -98,7 +111,7 @@ class VerifyReport:
     mismatched: int = 0
     # The share folders found identical at the destination, with their files as
     # they were compared.
-    safe_paths: dict[Path, Listing] = field(default_factory=dict)
+    safe_paths: Verified = field(default_factory=dict)
 
 
 def verify(
@@ -145,7 +158,7 @@ def verify(
             )
         else:
             report.safe += 1
-            report.safe_paths[folder.path] = files
+            report.safe_paths[folder.path] = (files, copy)
             log.info(
                 "2P verify: %s -> %s verified \N{EM DASH} safe to delete",
                 folder.path,

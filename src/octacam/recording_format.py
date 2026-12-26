@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from octacam.pulses import PulseClock
 
 RECORDING_SUMMARY_FILENAME = "recording_summary.json"
+# The captures ffmpeg could not read to the end, one name per line.
+DAMAGED_CAPTURES_FILENAME = "damaged_captures.txt"
 # Every camera's per-frame series (opt-in: record.save_timestamps).
 TIMESTAMPS_FILENAME = "timestamps.npz"
 # The rig config with the live settings, beside each camera's parameter file

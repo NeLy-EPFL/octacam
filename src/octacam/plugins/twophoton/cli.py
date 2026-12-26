@@ -141,13 +141,15 @@ def verify(
             f"folder under {settings.source})"
         )
     with one_run_at_a_time() if delete else contextlib.nullcontext():
-        _source, folders = _scan(settings)
+        source, folders = _scan(settings)
         if paths:
             folders = within(folders, paths)
         if not folders:
             log.info("2P verify: nothing found")
             return
         index = NasIndex.build(dest_root, skip=settings.skip_folders)
+        if delete:
+            index.measure_clock(source)
         report = run(folders, index, settings.settle_s)
         if delete and settings.source_root is not None:
             from octacam.plugins.twophoton.copying import finish_deletes, remove_sources
@@ -155,7 +157,7 @@ def verify(
             finish_deletes(settings.source_root, index.twophoton_dirs_named)
             root = settings.source_root
             takes = [*waiting_takes(root), *(p.take for p in pending_takes(root))]
-            for path, take in held_for(takes, folders).items():
+            for path, take in held_for(takes, folders, index).items():
                 if report.safe_paths.pop(path, None) is not None:
                     log.warning(
                         "2P verify: keeping %s: it may hold data of %s, which is not "
@@ -193,12 +195,15 @@ def sweep(
     # their owner chose it (delete_share_data, in their user table).
     deleting = bool(transfer and transfer.delete_after_transfer)
     delete_share = deleting and settings.delete_share_data
-    with one_run_at_a_time():
+    with one_run_at_a_time(dry_run):
         source, folders = _scan(settings)
+        index = NasIndex.build(dest_root, skip=settings.skip_folders)
+        if not dry_run:
+            index.measure_clock(source)
         result = run(
             source,
             folders,
-            NasIndex.build(dest_root, skip=settings.skip_folders),
+            index,
             settings,
             CopyMode(
                 verify=checksum or deleting,

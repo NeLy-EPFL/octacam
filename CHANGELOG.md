@@ -386,8 +386,7 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 - 2-photon: a take is paired only with 2P data that started with it. A take ThorSync did
   not record no longer gets the next take's data, which shifted the whole series by one.
-  If the clocks of the two computers are more than 30 s apart, octacam pairs by the
-  offset two takes agree on and warns; one take alone is left unpaired.
+  octacam measures how far the clocks of the two computers are apart and allows for it.
 - 2-photon: two takes a few seconds apart no longer swap their data, and a take waits for
   images that are still being written instead of being paired without them.
 - 2-photon, with `delete_share_data`: a share folder is deleted only when every file of
@@ -399,7 +398,10 @@ Releases are tagged `vX.Y.Z`; install a specific one with
   for a take being recorded, and for `octacam twophoton verify --delete`.
 - 2-photon: a folder that is written to while it is copied is not taken for complete,
   also when the clock of the 2P computer is behind, and two runs at once wait for each
-  other.
+  other. A take that one of them renumbers meanwhile keeps its 2P data.
+- 2-photon: a ThorSync folder kept for a take that was then deleted leaves the share with
+  the next run, and 2P data without a take that cannot be copied no longer keeps every
+  recording on this computer.
 - 2-photon: a run over several days no longer files data twice when
   `[transfer].directory` contains the date.
 - 2-photon: a copy that was cut short is finished by the next run, and so is a
@@ -413,7 +415,8 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - The terminal keeps showing what you type after a synced 2-photon render.
 - `octacam process` with `delete_after_transfer` deletes a capture only when its `.mp4`
   has every frame. It kept no count of an `.mp4` that was already there, and took a
-  `.raw` beside a `.mkv` of the same name for transcoded.
+  `.raw` beside a `.mkv` of the same name for transcoded. A damaged capture that you
+  converted by hand stays too.
 - `octacam process` never writes over a recording at the destination whose start time it
   cannot read, unless the files are the same. A folder without a summary could replace
   another take of the same name.

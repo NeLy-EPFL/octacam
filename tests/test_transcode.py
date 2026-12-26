@@ -271,6 +271,13 @@ def test_a_copied_stream_is_counted_too(tmp_path, codec):
     assert video_frames(out) == 20
 
 
+def test_a_copied_stream_that_cannot_be_counted_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr("octacam.transcode.video_frames", lambda video: None)
+    src = _capture(tmp_path / "cam.mkv", 20)
+    with pytest.raises(RuntimeError, match="needs ffprobe"):
+        transcode_file(src, tmp_path / "cam.mp4", "-c:v copy", frames=20)
+
+
 def test_an_output_is_on_the_disk_before_it_appears(tmp_path, monkeypatch):
     # Its capture may be deleted a moment later, and the power fail then.
     done = []

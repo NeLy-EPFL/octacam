@@ -237,6 +237,11 @@ class RecordingController:
         return self._state in ("waiting", "recording", "finishing")
 
     @property
+    def starting(self) -> bool:
+        """True while a start claims the cameras, before `recording_active`."""
+        return self._starting
+
+    @property
     def take_will_end(self) -> bool:
         """True while a take runs that ends by itself (see `Take.will_end`)."""
         if self._state == "waiting":

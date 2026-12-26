@@ -7,6 +7,7 @@ listing of a 2P folder's files (`list_files`).
 
 import os
 import stat
+import time
 from pathlib import Path
 
 from octacam.files import is_partial
@@ -42,6 +43,10 @@ GRID_FILENAME = "grid.mp4"
 # delete cut short (a file open on the 2P PC) leaves a folder nothing takes for
 # an acquisition, and a later run finishes it.
 DELETING_SUFFIX = ".octacam-deleting"
+# The copy a share folder being deleted has, in that folder.
+COPY_NOTE_FILENAME = ".octacam_copy.json"
+# An empty file made on the share for a moment: its date tells the 2P PC's clock.
+CLOCK_FILENAME = ".octacam_clock"
 # In the name of a stack while it is written.
 STACK_TEMP_SUFFIX = ".octacam-assemble-part"
 
@@ -74,6 +79,26 @@ def list_files(folder: Path) -> dict[str, os.stat_result]:
             elif not entry.is_symlink():
                 todo.append(f"{prefix}{entry.name}/")
     return files
+
+
+def share_clock_s(share: Path) -> float | None:
+    """How far the clock of the computer that has *share* is ahead of ours (s), by
+    the date it gives a new file; None when none can be made there.
+    """
+    probe = share / CLOCK_FILENAME
+    try:
+        probe.unlink(missing_ok=True)
+        before = time.time()
+        handle = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            dated = os.fstat(handle).st_mtime
+        finally:
+            os.close(handle)
+        ahead_s = dated - (before + time.time()) / 2
+        probe.unlink()
+    except OSError:
+        return None
+    return ahead_s
 
 
 def is_temp(path: Path) -> bool:

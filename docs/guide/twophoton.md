@@ -33,8 +33,8 @@ checksum = true
 | `stop_idle_ms` | `2000` | The ThorSync input quiet this long means ThorImage stopped (at least 200). |
 | `max_duration_s` | `3600` | A synced take's safety limit. |
 | `match_window_s` | `5` | Pairing by start time alone: a take and its 2P folder start this close. Pairing by signals allows 30 s, or this when it is longer. |
-| `verify_window_s` | `3600` | How far apart the clocks of the two computers may be. Used only when no 2P data started with the takes, and two of them agree on the offset; a warning says so. |
-| `settle_s` | `300` | A 2P folder is copied once nothing in it changed for this long (by the clock of the 2P computer, when octacam knows its offset). |
+| `verify_window_s` | `3600` | How far apart the clocks of the two computers may have been, when they were set since the takes. Used only when no 2P data started with the takes, and two of them agree on the offset; a warning says so. |
+| `settle_s` | `300` | A 2P folder is copied once nothing in it changed for this long (by the clock of the 2P computer). |
 | `verify_with_signals` | `true` | Pair by ThorSync's recorded camera pulses (needs `h5py`). |
 | `assemble_tiff_stacks` | `true` | ThorImage's per-frame TIFFs become one stack per channel (needs `tifffile`). |
 | `attribute_unclaimed_to_fly` | `true` | 2P data no take claims goes under its fly, by ThorImage's names. |
@@ -120,11 +120,13 @@ and metadata are transferred:
 1. **Pair** each armed take with the ThorSync and ThorImage folders that
    started with it: ThorSync's recorded camera pulses must be the take's frame
    count when there is a `SyncData` folder, else the start times decide. Keep
-   the clocks of the two computers together (set both from the network). When
-   they are more than 30 s apart, octacam pairs by the offset two takes agree
-   on, or one it knows from the day before, and warns. A single take whose data
-   seems to have started at another time is not paired: the log names the
-   folders, which stay on the share until a second take shows the same offset. The copies go into the take as `2P/<name>`, ThorImage's frames as
+   the clocks of the two computers together (set both from the network). Each run
+   measures how far they are apart (it makes the empty file `.octacam_clock` on the
+   share for a moment) and allows for it; more than 30 s is warned about. When no
+   2P data started with a take even so, because a clock was set since, octacam
+   pairs by the offset two takes agree on. A single take is then not paired: the
+   log names the folder, which stays on the share until a second take shows the
+   same offset, or until you delete the recording here. The copies go into the take as `2P/<name>`, ThorImage's frames as
    one stack per channel (every page compared with its frame when copies are
    verified; a capture stopped early is stacked with the frames it recorded,
    and FastZ as one stack per plane). A take whose 2P data is
@@ -179,7 +181,8 @@ goes only once every one of them has its copy.
 
 A folder being deleted is first renamed `<name>.octacam-deleting`. One left with
 that name is safe at the destination; the next run deletes the rest of it. If you
-removed the copy in the meantime, the folder gets its name back instead.
+removed the copy in the meantime, it stays, and the log says so: rename it back to
+have it copied again.
 
 The share's account needs delete rights on the 2P PC for that (on a `noperm`
 CIFS mount the Windows server alone decides); without them octacam says so once

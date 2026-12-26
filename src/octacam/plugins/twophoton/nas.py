@@ -9,8 +9,11 @@ out (`skip_folders`), nor goes deeper than the layout needs (`MAX_DEPTH`).
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 import re
+import time
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +26,9 @@ from octacam.plugins.twophoton.layout import (
     TWOPHOTON_2P_ONLY_SOURCE_FILENAME,
     TWOPHOTON_DIRNAME,
     TWOPHOTON_ONLY_DIRNAME,
+    share_clock_s,
 )
+from octacam.plugins.twophoton.matching import START_GAP_S
 from octacam.plugins.twophoton.takes import (
     match_record,
     read_json,
@@ -36,6 +41,10 @@ from octacam.recording_format import RECORDING_INFO_DIRNAME, is_recording_dir
 if TYPE_CHECKING:
     from octacam.plugins.twophoton.matching import TakeInfo
 
+log = logging.getLogger("octacam")
+
+# Clocks this close (s) are taken as one: a take and its 2P data start within a few.
+CLOCKS_AGREE_S = 2.0
 # The generic bucket for 2P data no fly claims: 2p_only/<experiment>/<date>/<name>.
 GENERIC_DIRNAME = "2p_only"
 # A fly's renumbered 2P-only session: RecordingN_2P[_<detail>]/2P/<name>.
@@ -102,6 +111,8 @@ class NasIndex:
     twophoton_dirs: list[Path] = field(default_factory=list)
     # A take-less fly's 2P-only folder -> the share experiment it came from.
     source_markers: dict[Path, str] = field(default_factory=dict)
+    # How far the 2P PC's clock is ahead now (s), when measured (`measure_clock`).
+    share_clock_s: float | None = None
 
     @classmethod
     def build(
@@ -254,9 +265,29 @@ class NasIndex:
                 known.append(TakeInfo(take.path, start_ns / 1e9, duration_s, []))
         return known
 
+    def measure_clock(self, share: Path) -> None:
+        """Compare the clock of the 2P PC, which dates its data, with ours."""
+        ahead_s = share_clock_s(share)
+        if ahead_s is None:
+            log.info(
+                "2P: the clock of the 2P PC cannot be checked (no file can be made in "
+                "%s). Keep it together with this computer's",
+                share,
+            )
+            return
+        self.share_clock_s = ahead_s if abs(ahead_s) > CLOCKS_AGREE_S else 0.0
+        if abs(ahead_s) > START_GAP_S:
+            log.warning(
+                "The clock of the 2P PC is %.0f s %s this computer's. octacam allows "
+                "for it, but set both from the network",
+                abs(ahead_s),
+                "ahead of" if ahead_s > 0 else "behind",
+            )
+
     def clock_offset_s(self, start_time: float) -> float:
-        """How far the 2P PC's clock was ahead (s) in the pair nearest in time to
-        *start_time*, within a day; 0 when there is none.
+        """How far the 2P PC's clock was ahead (s) at *start_time*: what it is now,
+        unless a pair of takes nearer to *start_time* than now (and within a day)
+        says otherwise. 0 when nothing tells.
         """
         pairs = [
             (abs(start - start_time), entry.get("clock_offset_s", 0.0))
@@ -265,8 +296,13 @@ class NasIndex:
             for entry in take.match.get("matched", [])
             if entry.get("confidence") == "verified"
         ]
-        gap, offset_s = min(pairs, default=(0.0, 0.0))
-        return offset_s if gap <= 86400 else 0.0
+        gap, offset_s = min(pairs, default=(math.inf, 0.0))
+        now_s = self.share_clock_s
+        if now_s is None:
+            return offset_s if gap <= 86400 else 0.0
+        same = abs(offset_s - now_s) <= START_GAP_S  # the finer one, then
+        closer = gap <= min(86400, abs(time.time() - start_time))
+        return offset_s if closer and not same else now_s
 
     def twophoton_dirs_named(self, name: str) -> list[Path]:
         return [p for p in self.twophoton_dirs if p.name == name]

@@ -332,38 +332,6 @@ def _make_image_folder_with_timepoints(
     return TwoPhotonFolder(folder, "image", start_time=u_time, last_mtime=u_time)
 
 
-def test_batch_verified_match_wins_beyond_match_window(tmp_path):
-    # A verified edge-count match must win even when its coarse timestamp gap
-    # exceeds match_window_s -- exact edge counts are stronger evidence than a
-    # timestamp guess.
-    take_start = 1000.0
-    take = TakeInfo(
-        folder=tmp_path / "rec",
-        start_time=take_start,
-        duration_s=600.0,
-        camera_frame_counts=[500, 500, 500],
-    )
-    far_but_correct = _make_verifiable_sync_folder(
-        tmp_path,
-        "exp",
-        "SyncData001",
-        mtime=take_start + 500,  # far outside match_window_s=60
-        capture_ranges=[(100, 4900)],
-        cameras_per_segment=[500],
-        frameout_per_segment=[0],
-    )
-    results = match_takes_to_twophoton_batch(
-        [take],
-        [far_but_correct],
-        match_window_s=60.0,
-        verify_window_s=1000.0,
-        verify_with_signals=True,
-    )
-    (match,) = results[take.folder]
-    assert match.folder is far_but_correct
-    assert match.confidence == "verified"
-
-
 def test_batch_prefers_exact_edge_match_over_approximate(tmp_path):
     # Real data found more than one SyncData folder land within tolerance
     # (+/-1) of a take's frame count when nearby takes ran similar durations --
@@ -553,13 +521,11 @@ def test_one_take_alone_does_not_tell_that_the_clocks_disagree(tmp_path, caplog)
     unsure = set()
     assert _pairs(takes[:1], alone, unsure=unsure) == {"take1": {}}
     assert {p.name for p in unsure} == {"SyncData2", "Fly2"}  # left where they are
-    assert "It may be another take's" in caplog.text
-    # The clocks are known to be that far apart, or no other take ran then.
+    assert "once a second take shows the same" in caplog.text
+    # The clocks are known to be that far apart.
     known = _pairs(takes[:1], alone, known_offset_s=299.0)["take1"]
     assert set(known) == {"SyncData2", "Fly2"}
     assert known["SyncData2"].clock_offset_s == 299.0
-    long = [dataclasses.replace(takes[0], duration_s=400.0)]
-    assert set(_pairs(long, alone)["take1"]) == {"SyncData2", "Fly2"}
 
 
 def test_a_paired_take_s_capture_is_not_given_to_the_next_take(tmp_path):
@@ -578,6 +544,15 @@ def test_two_takes_a_few_seconds_apart_keep_their_own_data(tmp_path):
     pairs = _pairs(takes, folders)
     assert set(pairs["take1"]) == {"SyncData1", "Fly1"}
     assert set(pairs["take2"]) == {"SyncData2", "Fly2"}
+
+
+def test_a_capture_right_with_the_next_take_is_not_this_one_s(tmp_path):
+    # Take 1's own capture lost pulses, or ThorSync was off: the next one, 22 s later,
+    # has its length. The next take may be processed later, or was before.
+    takes, folders = _series(tmp_path, 2, spacing_s=22.0, without_thorsync={1})
+    assert set(_pairs(takes, folders)["take1"]) == {"Fly1"}
+    alone = _pairs(takes[:1], folders, other_takes=takes[1:])
+    assert set(alone["take1"]) == {"Fly1"}
 
 
 def test_images_that_began_with_the_capture_are_the_take_s(tmp_path):

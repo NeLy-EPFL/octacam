@@ -41,7 +41,7 @@ One bad recording never stops the others. `process` finishes what it can, then e
 
 | Message | What to do |
 | --- | --- |
-| `file(s) failed to transcode` | The log says why. The capture is kept and no `.mp4` is written: `ffmpeg could not read all of ...` means that it is damaged. To keep what can still be read, convert it by hand (`ffmpeg -i camera_LF.mkv camera_LF.mp4`) and run `process` again: it uses that `.mp4` and keeps the capture until you delete it. |
+| `file(s) failed to transcode` | The log says why. The capture is kept and no `.mp4` is written: `ffmpeg could not read all of ...` means that it is damaged. To keep what can still be read, convert it by hand (`ffmpeg -i camera_LF.mkv -fps_mode passthrough camera_LF.mp4`) and run `process` again: it uses that `.mp4` and keeps the capture until you delete it. |
 | `video(s) that lack frames` | An `.mp4` has fewer or more frames than the take (made by hand, or by octacam 0.3.3 or older, which did not count). It is used, and the capture stays. `--force` transcodes it again. |
 | `video(s) missing` | The summary lists a capture that is gone, and there is no `.mp4` of it. |
 | `file(s) failed to transfer` | Check that the share is mounted and has space, then run it again. |

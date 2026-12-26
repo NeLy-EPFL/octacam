@@ -37,10 +37,11 @@ from octacam.config import (
     resolve_dir_template,
 )
 from octacam.ffmpeg import find_ffmpeg, quiet_argv, video_frames
-from octacam.files import file_stamp, is_partial
+from octacam.files import atomic_write_text, file_stamp, is_partial
 from octacam.grid import build_grid_video
 from octacam.recording_format import (
     CAPTURE_SUFFIXES,
+    DAMAGED_CAPTURES_FILENAME,
     RECORDING_SUMMARY_FILENAME,
     being_recorded,
     find_recordings,
@@ -54,7 +55,12 @@ from octacam.recording_format import (
     video_frame_count,
     walk_folders,
 )
-from octacam.transcode import keeps_frame_count, kill_encodes, transcode_file
+from octacam.transcode import (
+    DamagedCapture,
+    keeps_frame_count,
+    kill_encodes,
+    transcode_file,
+)
 from octacam.transfer import file_digest, transfer_folder
 
 if TYPE_CHECKING:
@@ -121,6 +127,8 @@ class ProcessContext:
     configs: dict[Path, OctacamConfig]
     options: ProcessOptions
     reporter: NullReporter
+    # Those of *folders* whose local copy a failed step needs: all, unless it says so.
+    keep: set[Path] | None = None
 
 
 class ProcessSteps:
@@ -226,6 +234,14 @@ class Batch:
         folder = job.input_path.parent
         if job.cut_short:
             return  # its folder stays anyway, and how many there are is not known
+        if job.input_path.name in _damaged_captures(folder):
+            # A conversion by hand repeats frames for those it cannot read.
+            self.keep.setdefault(
+                folder,
+                f"{job.input_path.name} is damaged (check {video.name}, then delete "
+                "it by hand)",
+            )
+            return
         if not keeps_frame_count(self.configs[folder].transcode.ffmpeg_params):
             self.whole.add(job.input_path)
             return
@@ -368,11 +384,11 @@ def _run(
                 resolve_dest=resolve_dest,
             )
         for plugin_steps, plugin_folders in steps:
-            failed = plugin_steps.after_transfer(
-                ProcessContext(plugin_folders, dests, configs, options, reporter)
-            )
+            ctx = ProcessContext(plugin_folders, dests, configs, options, reporter)
+            failed = plugin_steps.after_transfer(ctx)
             batch.failures[_NOT_TRANSFERRED] += failed
-            for folder in plugin_folders if failed else ():
+            keep = plugin_folders if ctx.keep is None else ctx.keep
+            for folder in keep if failed else ():
                 batch.keep.setdefault(folder, f"{failed} {_NOT_TRANSFERRED}")
         grids: dict[Path, list[Path]] = {}
         if options.grid:
@@ -409,6 +425,31 @@ def _run(
     problems = [f"{count} {what}" for what, count in batch.failures.items() if count]
     if problems:
         sys.exit("; ".join(problems))
+
+
+def _damaged_captures(folder: Path) -> list[str]:
+    """The captures in *folder* that an earlier run could not read to the end."""
+    try:
+        text = (recording_info_dir(folder) / DAMAGED_CAPTURES_FILENAME).read_text()
+    except OSError:
+        return []
+    return text.splitlines()
+
+
+def _note_damaged(capture: Path, damaged: bool) -> None:
+    """Note in its folder that *capture* is *damaged*, or not any more."""
+    names = _damaged_captures(capture.parent)
+    if (capture.name in names) == damaged:
+        return
+    names = [n for n in names if n != capture.name] + [capture.name] * damaged
+    path = recording_info_dir(capture.parent) / DAMAGED_CAPTURES_FILENAME
+    try:
+        if names:
+            atomic_write_text(path, "\n".join(names) + "\n")
+        else:
+            path.unlink()
+    except OSError as e:
+        log.warning("Could not note in %s that %s is damaged: %s", path, capture, e)
 
 
 # As the exit message counts them.
@@ -489,7 +530,10 @@ def transcode_videos(
             except Exception as e:  # one bad file must not abort the batch
                 batch.fail(source.parent, _NOT_TRANSCODED, "a file did not transcode")
                 log.error("Failed to transcode %s: %s", source, e)
+                if isinstance(e, DamagedCapture):
+                    _note_damaged(source, True)
                 continue
+            _note_damaged(source, False)
             print(outputs[index], flush=True)
             batch.completed += 1
             batch.whole.add(source)

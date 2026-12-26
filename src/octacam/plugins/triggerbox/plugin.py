@@ -445,7 +445,9 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
     def busy_reason(self) -> str | None:
         # The controller's state comes first: it flips before the board's 'R' arrives.
         controller = self.controller
-        if controller is not None and controller.recording_active:
+        if controller is not None and (
+            controller.recording_active or controller.starting
+        ):
             return (
                 "refusing to flash while a recording is active \N{EM DASH} stop it "
                 "first"

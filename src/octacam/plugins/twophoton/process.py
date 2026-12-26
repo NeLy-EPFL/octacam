@@ -84,6 +84,14 @@ class _Render:
     settings: TwoPhotonSettings
 
 
+def _follow_renames(ctx: ProcessContext, folders: list[Path]) -> None:
+    """Point `ctx.dests` at where each of *folders* is on its destination now."""
+    for folder in folders:
+        dest = ctx.dests.get(folder)
+        if dest is not None:
+            ctx.dests[folder] = current_take_dest(dest, start_s(summary_of(folder)))
+
+
 class TwoPhotonSteps(ProcessSteps):
     def __init__(self) -> None:
         self._renders: list[_Render] = []
@@ -106,6 +114,8 @@ class TwoPhotonSteps(ProcessSteps):
 
         targets = self._targets(ctx)
         failed = 0
+        # A failed sweep (nobody's data) is no reason to keep a recording here.
+        keep = ctx.keep = set()
         for target in targets:
             others = [
                 t
@@ -114,7 +124,7 @@ class TwoPhotonSteps(ProcessSteps):
             ]
             theirs = {day for t in others for day in t.days()} - target.days()
             try:
-                with one_run_at_a_time():
+                with one_run_at_a_time(ctx.options.dry_run):
                     failed += self._run_target(target, ctx, theirs)
             except OSError as e:
                 log.error(
@@ -124,9 +134,12 @@ class TwoPhotonSteps(ProcessSteps):
                     e,
                 )
                 failed += 1
+                keep.update(target.folders)
             except Exception:  # a step must never take down the run
                 log.exception("2P processing of %s failed", target.source_root)
                 failed += 1
+                keep.update(target.folders)
+        _follow_renames(ctx, [f for t in targets for f in t.folders])
         return failed
 
     def _targets(self, ctx: ProcessContext) -> list[_Target]:
@@ -161,6 +174,8 @@ class TwoPhotonSteps(ProcessSteps):
 
         settings = target.settings
         options = ctx.options
+        # Another run, or another target, may have numbered the fly's sessions since.
+        _follow_renames(ctx, target.folders)
         deleting = {f: deletes_local(f, options, ctx.configs) for f in target.folders}
         transfer = ctx.configs[target.folders[0]].transfer
         checksum = bool(transfer and transfer.checksum)
@@ -176,12 +191,14 @@ class TwoPhotonSteps(ProcessSteps):
                 target.source_root,
             )
         index = NasIndex.build(target.dest_root, skip=settings.skip_folders)
+        if scan is not None and not options.dry_run:
+            index.measure_clock(target.source_root)
         # A take this run does not look at (another session's, or one with other
         # settings) finds its 2P data where it was.
         waiting = waiting_takes(
             target.source_root, processing=target.folders, more=ctx.folders
         )
-        failed, claimed = self._pair(
+        failed, claimed, unsure = self._pair(
             target, ctx, scan or [], index, waiting, deleting, checksum
         )
         self._done |= claimed
@@ -206,6 +223,7 @@ class TwoPhotonSteps(ProcessSteps):
                 waiting=waiting_takes(
                     target.source_root, processing=target.folders, more=ctx.folders
                 ),
+                unsure=unsure,
                 delete_sources=any(deleting.values()) and settings.delete_share_data,
             )
             self._done |= swept.filed
@@ -246,12 +264,7 @@ class TwoPhotonSteps(ProcessSteps):
             from octacam.plugins.twophoton.reconcile import reconcile_flies
 
             reconcile_flies(index, fly_dirs, options.dry_run)
-            for folder in target.folders:  # the grids go to the renamed take
-                dest = ctx.dests.get(folder)
-                if dest is not None:
-                    ctx.dests[folder] = current_take_dest(
-                        dest, start_s(summary_of(folder))
-                    )
+            _follow_renames(ctx, target.folders)  # the grids go to the renamed take
 
         if settings.write_manifest:
             # After the sweep and the reconcile: the takes under their final
@@ -285,11 +298,11 @@ class TwoPhotonSteps(ProcessSteps):
         waiting: list[TakeInfo],
         deleting: dict[Path, bool],
         checksum: bool,
-    ) -> tuple[int, set[Path]]:
+    ) -> tuple[int, set[Path], set[Path]]:
         """Pair and copy each armed take's 2P data, noted in *index*. Returns the
-        failures and the share folders this run claimed (a dry run writes no
-        record). A share folder that a *waiting* or pending take, or an unpaired one
-        of this run, may need is not deleted.
+        failures, the share folders this run claimed (a dry run writes no record) and
+        those that may be an unpaired take's. A share folder that a *waiting* or
+        pending take may need is not deleted.
         """
         from octacam.plugins.twophoton.copying import (
             CopyMode,
@@ -306,6 +319,7 @@ class TwoPhotonSteps(ProcessSteps):
             locally_matched,
             pending_takes,
             still_written,
+            waiting_takes,
         )
 
         settings = target.settings
@@ -328,7 +342,7 @@ class TwoPhotonSteps(ProcessSteps):
                 continue
             takes[folder] = take
         if not takes:
-            return 0, set()
+            return 0, set(), set()
         unsure: set[Path] = set()
         batch = match_takes_to_twophoton_batch(
             list(takes.values()),
@@ -348,19 +362,10 @@ class TwoPhotonSteps(ProcessSteps):
             unsure=unsure,
         )
         failed = 0
-        claimed: set[Path] = set() if any(batch.values()) else unsure
+        claimed: set[Path] = set()
         pending = [p.take for p in pending_takes(target.source_root)]
         others = [*waiting, *(t for t in pending if t.folder not in takes)]
-        # An episode that ran during a take of this run stays when it did not fit it.
-        without_episode = [
-            takes[folder]
-            for folder, matches in batch.items()
-            if not any(m.folder.kind == "sync" for m in matches)
-        ]
-        kept = held_for(others, scan) | held_for(
-            without_episode, (f for f in scan if f.kind == "sync")
-        )
-        shared = SharedSources(batch.values(), kept)
+        shared = SharedSources(batch.values(), held_for(others, scan, index))
 
         def finish(folder: Path, matches: list, paired: Paired | None) -> None:
             """*folder* is done with the share: delete what no take needs any more."""
@@ -368,8 +373,15 @@ class TwoPhotonSteps(ProcessSteps):
             done = shared.finish(
                 matches, paired if wanted and not ctx.options.dry_run else None
             )
-            if done:
-                remove_sources(done, target.source_root)
+            if not done:
+                return
+            # Copying took a while: a take recorded since may need an episode too.
+            now = waiting_takes(
+                target.source_root, processing=target.folders, more=ctx.folders
+            )
+            for path in held_for(now, [m.folder for m in matches], index):
+                done.pop(path, None)
+            remove_sources(done, target.source_root)
 
         for folder, matches in batch.items():
             dest = ctx.dests[folder]
@@ -409,12 +421,18 @@ class TwoPhotonSteps(ProcessSteps):
                 finish(folder, matches, None)
                 continue
             if not any(m.folder.kind == "sync" for m in matches):
+                episodes = [f for f in scan if f.kind == "sync"]
+                ran = held_for([takes[folder]], episodes, index)
                 log.warning(
                     "2P: no ThorSync recording for %s (ThorImage %s) \N{EM DASH} "
-                    "was ThorSync ticked in ThorImage? No AirFlow; paired by "
-                    "time and aligned on the trigger board's clock instead",
+                    "%s No AirFlow; paired by time and aligned on the trigger board's "
+                    "clock instead",
                     folder,
                     ", ".join(m.folder.path.name for m in matches),
+                    f"{', '.join(p.name for p in ran)} ran then, but has no "
+                    "capture with as many camera pulses as the take has frames."
+                    if ran
+                    else "was ThorSync ticked in ThorImage?",
                 )
             paired = finish_pairing(folder, dest, matches, target.source_root, mode)
             failed += paired.failed
@@ -423,13 +441,15 @@ class TwoPhotonSteps(ProcessSteps):
                 # after transfer keeps the local folder (its note is not at the
                 # destination) until then.
                 write_pending(folder, takes[folder], dest, target.source_root, mode)
+                if ctx.keep is not None:
+                    ctx.keep.add(folder)
             index.refresh_take(dest)
             if paired.complete:
                 self._renders.append(
                     _Render(dest, start_s(summary_of(folder)), settings)
                 )
             finish(folder, matches, paired)
-        return failed, claimed
+        return failed, claimed, unsure
 
     # ------------------------------------------------------------ renders
 

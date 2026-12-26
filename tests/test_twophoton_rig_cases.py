@@ -348,12 +348,12 @@ def test_process_transfers_matched_twophoton_data(tmp_path):
     assert record["matched"][0]["confidence"] == "timestamp"
 
 
-def test_process_verifies_twophoton_match_via_real_signal(tmp_path):
+def test_process_verifies_twophoton_match_via_real_signal(tmp_path, monkeypatch):
     dest_root = tmp_path / "dest"
     source_root = tmp_path / "windows_share" / "MD"
     take_start = 1_000_000.0
-    # Far outside match_window_s (within verify_window_s), but during the take: the
-    # edge-count match must still win over the timestamp heuristic.
+    # The 2P PC's clock is ahead by more than the match window.
+    monkeypatch.setattr("octacam.plugins.twophoton.nas.share_clock_s", lambda _: 500.0)
     _make_verifiable_sync_folder_2p(
         source_root,
         "MB247_CI63",
@@ -366,7 +366,6 @@ def test_process_verifies_twophoton_match_via_real_signal(tmp_path):
         source_root=source_root,
         dest_root=dest_root,
         take_start=take_start,
-        duration_s=600.0,
         summary={"cameras": [{"name": "camera_LF", "frames": 42}]},
     )
     result = _process(folder)
@@ -374,6 +373,7 @@ def test_process_verifies_twophoton_match_via_real_signal(tmp_path):
     assert (dest_root / folder.name / "2P" / "SyncData102" / "Episode001.h5").exists()
     record = json.loads((dest_root / folder.name / "twophoton_match.json").read_text())
     assert record["matched"][0]["confidence"] == "verified"
+    assert record["matched"][0]["clock_offset_s"] == 500.0
 
 
 def test_a_repeated_process_run_keeps_a_paired_take_as_it_is(tmp_path):
@@ -736,7 +736,7 @@ def test_denied_2p_source_deletes_become_one_explicit_warning(
         path = tmp_path / "PAM7xCI80" / name
         path.mkdir(parents=True)
         (path / "data").write_text("x")
-        srcs[path] = listing(path)
+        srcs[path] = (listing(path), tmp_path / "copy")
     with caplog.at_level(logging.INFO, logger="octacam"):
         remove_sources(srcs, tmp_path)
     assert all(p.is_dir() for p in srcs)
@@ -1000,14 +1000,9 @@ def test_reassemble_never_replaces_a_stack_by_fewer_frames(tmp_path, left):
     assert runner.invoke(app, args).exit_code == 0
     for path, data in frames.items():
         path.write_bytes(data)
-    result = runner.invoke(app, args)
-    stacked = list(range(1, 31))
-    if left == 30:  # all of them are in the stack: nothing keeps them
-        assert result.exit_code == 0, result.output
-        assert _frames_in(folder) == stacked
-    else:
-        assert result.exit_code == 1
-        assert sorted(_frames_in(folder)) == sorted(stacked + stacked[:left])
+    result = runner.invoke(app, args)  # they are all in the stack
+    assert result.exit_code == 0, result.output
+    assert _frames_in(folder) == list(range(1, 31))
 
 
 def test_reassemble_leaves_the_frames_of_a_volume_cut_short(tmp_path):
@@ -1364,8 +1359,9 @@ def test_a_share_delete_never_leaves_the_user_s_folder(tmp_path, caplog):
         d.mkdir(parents=True)
         (d / "Episode001.h5").write_bytes(b"x")
     with caplog.at_level(logging.INFO, logger="octacam"):
-        remove_sources({p: listing(p) for p in (outside, root, inside)}, root)
-        remove_sources({outside: listing(outside)}, None)
+        folders = {p: (listing(p), tmp_path / "copy") for p in (outside, root, inside)}
+        remove_sources(folders, root)
+        remove_sources({outside: folders[outside]}, None)
     assert not inside.exists()
     assert outside.exists() and root.exists()
     refused = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]

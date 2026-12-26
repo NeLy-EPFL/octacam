@@ -127,7 +127,7 @@ class TwoPhotonMatch:
     # (ThorImage writes its TIFFs ~25-30 s after the capture).
     end_gap_s: float = 0.0
     # How far the 2P PC's clock was taken to be ahead for this pair (s); the gaps
-    # are what is left. 0 unless nothing started with the takes otherwise.
+    # are what is left.
     clock_offset_s: float = 0.0
 
 
@@ -149,6 +149,12 @@ class TakeInfo:
     stop_idle_s: float | None = None
     # It is being recorded right now: any 2P data since its start may be its.
     running: bool = False
+
+    def shifted(self, ahead_s: float) -> TakeInfo:
+        """The take as the 2P PC would date it, whose clock is *ahead_s* ahead."""
+        if not ahead_s:
+            return self
+        return dataclasses.replace(self, start_time=self.start_time + ahead_s)
 
 
 DELTA = "\N{GREEK CAPITAL LETTER DELTA}"
@@ -835,15 +841,15 @@ def match_takes_to_twophoton_batch(
     *verify_with_signals* off (or `h5py` unavailable, or no `SyncData` folder)
     leaves tier 2 alone.
 
-    When not one take of the batch has 2P data that started with it, the two
-    computers' clocks may be apart: the takes are matched again, their starts
-    shifted by the offset (up to *verify_window_s*) at which most of them have a
-    capture of their length (`_clock_offset`), with a warning. One take alone tells
-    only when that capture ran during it; else, as many captures have one length, it
-    is matched at the offset of an earlier pair (*known_offset_s*) or not at all, and
-    *unsure* gets the folders that may be its data. A capture that started with one
-    of *other_takes* (known, but not in this batch), or in a folder of *paired*
-    (asked only then), is another take's, and says nothing about the clocks.
+    The takes are matched as if they had started *known_offset_s* later: how far the
+    2P PC's clock is known to be ahead (`NasIndex.clock_offset_s`). When not one of
+    them has 2P data that started with it, the clocks may have been apart by something
+    else then: they are matched at the offset (up to *verify_window_s*) at which most
+    of them have a capture of their length (`_clock_offset`), with a warning, if two
+    of them agree. One take alone does not tell, as many captures have one length:
+    *unsure* gets the folders that may be its data. A capture that started with one of
+    *other_takes* (known, but not in this batch), or in a folder of *paired* (asked
+    only then), is another take's, and says nothing about the clocks.
     """
     start_gap_s = max(START_GAP_S, match_window_s)
 
@@ -851,10 +857,23 @@ def match_takes_to_twophoton_batch(
     def segments_of(sync: Path) -> list[CaptureSegment]:
         return (read_capture_segments(sync) or []) if verify_with_signals else []
 
-    def match(takes: list[TakeInfo]) -> dict[Path, list[TwoPhotonMatch]]:
-        return _match_batch(takes, candidates, match_window_s, start_gap_s, segments_of)
+    def match(offset_s: float) -> dict[Path, list[TwoPhotonMatch]]:
+        found = _match_batch(
+            [t.shifted(offset_s) for t in takes],
+            [t.shifted(offset_s) for t in other_takes],
+            candidates,
+            match_window_s,
+            start_gap_s,
+            segments_of,
+        )
+        if not offset_s:
+            return found
+        return {
+            folder: [dataclasses.replace(m, clock_offset_s=offset_s) for m in matches]
+            for folder, matches in found.items()
+        }
 
-    found = match(takes)
+    found = match(known_offset_s)
     if any(found.values()):
         return found
     offset_s = _clock_offset(
@@ -862,13 +881,12 @@ def match_takes_to_twophoton_batch(
         candidates,
         start_gap_s,
         verify_window_s,
-        other_takes,
+        [t.shifted(known_offset_s) for t in other_takes],
         segments_of,
         frozenset(paired()),
         unsure if unsure is not None else set(),
     )
-    offset_s = offset_s or known_offset_s
-    if not offset_s:
+    if offset_s is None:
         return found
     log.warning(
         "2P: no 2P data started with any of %d take(s), but some did %.0f s %s: "
@@ -878,13 +896,7 @@ def match_takes_to_twophoton_batch(
         abs(offset_s),
         "later" if offset_s > 0 else "earlier",
     )
-    shifted = match(
-        [dataclasses.replace(t, start_time=t.start_time + offset_s) for t in takes]
-    )
-    return {
-        folder: [dataclasses.replace(m, clock_offset_s=offset_s) for m in matches]
-        for folder, matches in shifted.items()
-    }
+    return match(offset_s)
 
 
 def _fitting_segments(
@@ -919,9 +931,8 @@ def _clock_offset(
     unsure: set[Path],
 ) -> float | None:
     """How far the 2P PC's clock is ahead (s): the start gap most *takes* have to
-    a capture of their length, the smallest such, when two takes agree on it or the
-    capture ran during the take (no other take did); else None, the folders of that
-    capture in *unsure*.
+    a capture of their length, the smallest such, when two takes agree on it; else
+    None, and *unsure* gets the folders of every such capture.
     """
 
     def anothers(sync: TwoPhotonFolder) -> bool:
@@ -949,22 +960,30 @@ def _clock_offset(
             {n for n, g, *_ in gaps if abs(g - gap) <= _CAPTURE_START_TOLERANCE_S}
         )
 
-    n, best, sync, index = max(gaps, key=lambda g: (agreeing(g[1]), -abs(g[1])))
-    if agreeing(best) > 1 or abs(best) < takes[n].duration_s:
+    n, best, sync, _index = max(gaps, key=lambda g: (agreeing(g[1]), -abs(g[1])))
+    if agreeing(best) > 1:
         return best
-    segment = segments_of(sync.path)[index]
-    mine = [sync] + [
-        c for c in candidates if c.kind == "image" and _starts_capture(c, sync, segment)
-    ]
-    unsure.update(c.path.resolve() for c in mine)
+    folders: set[Path] = set()
+    for _n, _gap, c, k in gaps:
+        segment = segments_of(c.path)[k]
+        folders.add(c.path.resolve())
+        folders.update(
+            image.path.resolve()
+            for image in candidates
+            if image.kind == "image" and _starts_capture(image, c, segment)
+        )
+    if folders <= unsure:  # said already
+        return None
+    unsure |= folders
     log.warning(
         "2P: no 2P data started with %s, but a capture of its length did %.0f s %s "
-        "(%s). It may be another take's. If the clocks of this computer and the 2P PC "
-        "are that far apart, the two are paired once a second take shows the same",
+        "(%s). If it is this take's, the two clocks were that far apart: it is paired "
+        "once a second take shows the same. If not, it stays on the share until you "
+        "delete the recording here",
         takes[n].folder,
         abs(best),
         "later" if best > 0 else "earlier",
-        ", ".join(c.path.name for c in mine),
+        sync.path.name,
     )
     return None
 
@@ -988,6 +1007,7 @@ def started_with(
 
 def _match_batch(
     takes: list[TakeInfo],
+    other_takes: list[TakeInfo],
     candidates: list[TwoPhotonFolder],
     match_window_s: float,
     start_gap_s: float,
@@ -995,6 +1015,14 @@ def _match_batch(
 ) -> dict[Path, list[TwoPhotonMatch]]:
     """`match_takes_to_twophoton_batch` on clocks that agree to *start_gap_s*."""
     ordered = sorted(takes, key=lambda t: t.start_time)
+
+    def anothers(take: TakeInfo, start: float) -> bool:
+        """Whether a capture at *start*, not right with *take*, was with another."""
+        return abs(start - take.start_time) > match_window_s and any(
+            abs(start - other.start_time) <= match_window_s
+            for other in (*takes, *other_takes)
+        )
+
     claimed_folders: set[Path] = set()
     claimed_segments: set[tuple[Path, int]] = set()
     timepoints_cache: dict[Path, int | None] = {}
@@ -1014,7 +1042,9 @@ def _match_batch(
             ranked += [
                 (diff, abs(gap), c, index)
                 for diff, gap, index in _fitting_segments(take, c, segments_of(c.path))
-                if abs(gap) <= start_gap_s and (c.path, index) not in claimed_segments
+                if abs(gap) <= start_gap_s
+                and (c.path, index) not in claimed_segments
+                and not anothers(take, take.start_time + gap)
             ]
         if ranked:
             # Two takes can start within START_GAP_S: a capture that started with
