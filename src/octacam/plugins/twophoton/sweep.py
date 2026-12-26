@@ -7,10 +7,12 @@ processed yet stays on the share for it (`waiting_takes`).
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import logging
 import time
-from collections.abc import Collection, Iterable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from octacam import session_cache
@@ -30,6 +32,7 @@ from octacam.plugins.twophoton.layout import MATCH_FILENAME, TWOPHOTON_ONLY_DIRN
 from octacam.plugins.twophoton.matching import (
     TakeInfo,
     TwoPhotonFolder,
+    TwoPhotonMatch,
     _fly_prefix,
     _thorimage_base_name,
     correlate_sync_folder_to_image,
@@ -58,7 +61,11 @@ from octacam.plugins.twophoton.takes import (
     stopped_early,
     summary_of,
 )
-from octacam.recording_format import CONFIG_SNAPSHOT_FILENAME, recording_info_dir
+from octacam.recording_format import (
+    CONFIG_SNAPSHOT_FILENAME,
+    being_recorded,
+    recording_info_dir,
+)
 
 log = logging.getLogger("octacam")
 
@@ -141,20 +148,11 @@ def attribute(
 
 def locally_matched(source_root: Path) -> set[Path]:
     """Share folders a cached local take is paired with (it may not be on the
-    destination yet: a dry run, or a copy still pending). A folder that holds
-    another acquisition than the record's by now is not: the share reuses names. A
-    record from before it said which one claims its folders by name.
+    destination yet: a dry run, or a copy still pending).
     """
     matched: set[Path] = set()
     for folder in session_cache.all_folders():
-        for entry in match_record(folder).get("matched", []):
-            if not entry.get("path"):
-                continue
-            share = source_root / entry["path"]
-            identity = entry.get("identity")
-            if identity and twophoton_identity(share)[1] not in (identity, ""):
-                continue
-            matched.add(share.resolve())
+        matched |= _recorded_folders(match_record(folder), source_root)
     return matched
 
 
@@ -184,7 +182,8 @@ def waiting_takes(
     """The armed takes with 2P data under *source_root* that no run has paired or
     noted as pending: recorded here (the session cache) or among *more*, but not
     those the caller is *processing*. A take leaves the list once it is processed,
-    its folder is deleted, or the cache forgets it.
+    its folder is deleted, or the cache forgets it. One being recorded right now is
+    in it (`TakeInfo.running`): whether it was armed is only noted at its end.
     """
     from octacam.process import config_for_recording
 
@@ -196,8 +195,11 @@ def waiting_takes(
     ):
         if folder in mine or match_record(folder).get("matched"):
             continue
+        if pending_record(folder) is not None:
+            continue
+        running = being_recorded(folder)
         summary = summary_of(folder)
-        if pending_record(folder) is not None or not is_armed(folder, summary):
+        if not running and not is_armed(folder, summary):
             continue
         settings = settings_for(
             config_for_recording(folder, None),
@@ -206,7 +208,7 @@ def waiting_takes(
         root = settings.source_root if settings is not None else None
         take = as_take(folder, summary)
         if take is not None and root is not None and root.resolve() == resolved:
-            waiting.append(take)
+            waiting.append(replace(take, running=running))
     return waiting
 
 
@@ -217,6 +219,40 @@ def held_for(
     their time (`matching.started_with`), and whose.
     """
     return {f.path: take for f in folders for take in waiting if started_with(take, f)}
+
+
+@contextlib.contextmanager
+def one_run_at_a_time() -> Iterator[None]:
+    """Wait for another run of this user that is copying 2P data: two would copy,
+    record and delete the same share folders.
+    """
+    path = session_cache.cache_dir() / "twophoton.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "w")  # noqa: SIM115
+    except OSError as e:
+        log.debug("2P: no lock (%s)", e)
+        yield
+        return
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log.info("2P: waiting for another octacam run to finish its 2P data")
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def still_written(
+    matches: Iterable[TwoPhotonMatch], settle_s: float
+) -> list[TwoPhotonMatch]:
+    """Those of *matches* whose folder has not settled, by the 2P PC's clock."""
+    return [
+        m
+        for m in matches
+        if not is_settled(m.folder, settle_s, ahead_s=m.clock_offset_s)
+    ]
 
 
 @dataclass
@@ -260,17 +296,32 @@ def _partial_pairing(take: Path, source_root: Path) -> set[Path]:
     record = read_json(sidecar(take, MATCH_FILENAME)) or {}
     if record.get("complete") is not False:
         return set()
-    return {
-        (source_root / e["path"]).resolve()
-        for e in record.get("matched", [])
-        if e.get("path")
-    }
+    return _recorded_folders(record, source_root)
+
+
+def _recorded_folders(record: dict, source_root: Path) -> set[Path]:
+    """The share folders a match *record* names. A folder that holds another
+    acquisition than the record's by now is not: the share reuses names. A record
+    from before it said which one claims its folders by name.
+    """
+    folders: set[Path] = set()
+    for entry in record.get("matched", []):
+        if not entry.get("path"):
+            continue
+        share = source_root / entry["path"]
+        identity = entry.get("identity")
+        if identity and twophoton_identity(share)[1] not in (identity, ""):
+            continue
+        folders.add(share.resolve())
+    return folders
 
 
 @dataclass
 class SweepResult:
     copied: int = 0
     failed: int = 0
+    # The unclaimed share folders it filed.
+    filed: set[Path] = field(default_factory=set)
     # Synced renders for takes paired late: (take dest, take start).
     renders: list[tuple[Path, float | None]] = field(default_factory=list)
 
@@ -297,7 +348,7 @@ def sweep(
     """
     result = SweepResult()
     if delete_sources and not mode.dry_run:
-        finish_deletes(source_root)
+        finish_deletes(source_root, index.twophoton_dirs_named)
     # A pending take's partial copy: its folders go back to that take, whatever
     # the destination already holds of them, and are never filed elsewhere.
     pending = pending_takes(source_root)
@@ -316,7 +367,7 @@ def sweep(
             continue
         if f.path.resolve() not in retrying:
             copy = _copy_of(f, index)
-            if copy is not None and is_complete_copy(copy):
+            if copy is not None and is_complete_copy(copy, f.path):
                 continue
             if copy is not None:
                 unfinished[f.path] = copy
@@ -348,8 +399,11 @@ def sweep(
             ", ".join(p.name for p, t in held.items() if t.folder == take.folder),
             take.folder,
         )
+    ahead_s = index.clock_offset_s(time.time())
     todo = [
-        f for f in unclaimed if f.path not in held and is_settled(f, settings.settle_s)
+        f
+        for f in unclaimed
+        if f.path not in held and is_settled(f, settings.settle_s, ahead_s=ahead_s)
     ]
     if not todo:
         log.info("2P sweep: nothing new and settled under %s", source_root)
@@ -386,6 +440,7 @@ def sweep(
             if flys:
                 write_source_marker(dest, experiment)
             index.note_copy(dest, experiment if flys else None)
+            result.filed.add(folder.path.resolve())
             if delete_sources and copied.verified:
                 deletable[folder.path] = copied.verified
     if deletable:
@@ -473,6 +528,7 @@ def _pair_pending(
         )
         for p in pending
     }
+    unsure: set[Path] = set()
     batch = match_takes_to_twophoton_batch(
         [p.take for p in pending],
         candidates,
@@ -480,14 +536,17 @@ def _pair_pending(
         settings.verify_window_s,
         settings.verify_with_signals,
         [*waiting, *index.known_takes(without=set(dests.values()))],
+        index.clock_offset_s(pending[0].take.start_time),
+        paired=lambda: index.matched_sources(source_root),
+        unsure=unsure,
     )
     shared = SharedSources(batch.values(), held_for(waiting, candidates))
-    taken: set[Path] = set()
+    taken = {path for path in unsure if not any(batch.values())}
     for take_folder, matches in batch.items():
         if not matches:
             continue
         taken.update(m.folder.path.resolve() for m in matches)
-        writing = [m for m in matches if not is_settled(m.folder, settings.settle_s)]
+        writing = still_written(matches, settings.settle_s)
         if writing:
             log.info(
                 "2P sweep: %s still being written \N{EM DASH} pending take %s waits",

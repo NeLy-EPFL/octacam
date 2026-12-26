@@ -3,6 +3,7 @@ octacam takes -- all synthetic folder trees in tmp_path, no real 2P hardware
 or hardware-derived fixtures needed.
 """
 
+import dataclasses
 import os
 import time
 from pathlib import Path
@@ -114,19 +115,16 @@ def test_discover_last_mtime_is_max_across_nested_files(tmp_path):
 # --- is_settled ---------------------------------------------------------------
 
 
-def test_is_settled_true_after_quiescence():
-    folder = TwoPhotonFolder(Path("x"), "sync", start_time=0.0, last_mtime=1000.0)
-    assert is_settled(folder, settle_s=300.0, now=1301.0) is True
-
-
-def test_is_settled_false_while_recently_touched():
-    folder = TwoPhotonFolder(Path("x"), "sync", start_time=0.0, last_mtime=1000.0)
-    assert is_settled(folder, settle_s=300.0, now=1200.0) is False
-
-
-def test_is_settled_defaults_now_to_current_time():
-    folder = TwoPhotonFolder(Path("x"), "sync", start_time=0.0, last_mtime=time.time())
-    assert is_settled(folder, settle_s=300.0) is False
+def test_a_folder_settles_once_its_files_are_old_enough_now(tmp_path):
+    folder = _make_sync_folder(tmp_path, "exp", "SyncData001", mtime=1000.0)
+    (found,) = discover_twophoton_folders(tmp_path)
+    assert last_write(found) == 1000.0  # as the matching asked, hours ago
+    assert is_settled(found, settle_s=300.0, now=1301.0)
+    assert not is_settled(found, settle_s=300.0, now=1200.0)
+    # The 2P PC's clock, 200 s behind ours, wrote that 101 s ago.
+    assert not is_settled(found, settle_s=300.0, now=1301.0, ahead_s=-200.0)
+    _touch(folder / "Episode001.h5", time.time())
+    assert not is_settled(found, settle_s=300.0)
 
 
 # --- match_take_to_twophoton ---------------------------------------------------
@@ -342,7 +340,7 @@ def test_batch_verified_match_wins_beyond_match_window(tmp_path):
     take = TakeInfo(
         folder=tmp_path / "rec",
         start_time=take_start,
-        duration_s=10.0,
+        duration_s=600.0,
         camera_frame_counts=[500, 500, 500],
     )
     far_but_correct = _make_verifiable_sync_folder(
@@ -541,8 +539,59 @@ def test_a_known_take_s_capture_says_nothing_about_the_clocks(tmp_path):
     # belongs to a take waiting to be processed.
     takes, folders = _series(tmp_path, 2)
     alone = [f for f in folders if f.path.name.endswith("2")]
-    assert _pairs(takes[:1], alone, other_takes=takes[1:]) == {"take1": {}}
-    assert set(_pairs(takes[:1], alone)["take1"]) == {"SyncData2", "Fly2"}
+    unsure = set()
+    options = {"other_takes": takes[1:], "unsure": unsure}
+    assert _pairs(takes[:1], alone, **options) == {"take1": {}}
+    assert not unsure
+
+
+def test_one_take_alone_does_not_tell_that_the_clocks_disagree(tmp_path, caplog):
+    # Take 2 was deleted before it was processed (nothing knows it), and take 1 has
+    # no 2P data: the capture of the same length 5 min later is not its.
+    takes, folders = _series(tmp_path, 2)
+    alone = [f for f in folders if f.path.name.endswith("2")]
+    unsure = set()
+    assert _pairs(takes[:1], alone, unsure=unsure) == {"take1": {}}
+    assert {p.name for p in unsure} == {"SyncData2", "Fly2"}  # left where they are
+    assert "It may be another take's" in caplog.text
+    # The clocks are known to be that far apart, or no other take ran then.
+    known = _pairs(takes[:1], alone, known_offset_s=299.0)["take1"]
+    assert set(known) == {"SyncData2", "Fly2"}
+    assert known["SyncData2"].clock_offset_s == 299.0
+    long = [dataclasses.replace(takes[0], duration_s=400.0)]
+    assert set(_pairs(long, alone)["take1"]) == {"SyncData2", "Fly2"}
+
+
+def test_a_paired_take_s_capture_is_not_given_to_the_next_take(tmp_path):
+    # Clocks a minute apart: take 1 is paired, take 2's own capture lost frames.
+    takes, folders = _series(tmp_path, 2, clock_s=60.0)
+    lost = [dataclasses.replace(takes[1], camera_frame_counts=[490])]
+    first = {f.path.resolve() for f in folders if f.path.name.endswith("1")}
+    pairs = _pairs(lost, folders, known_offset_s=59.0, paired=lambda: first)
+    assert set(pairs["take2"]) == {"SyncData2", "Fly2"}
+
+
+def test_two_takes_a_few_seconds_apart_keep_their_own_data(tmp_path):
+    # Take 1's camera line lost a pulse, take 2's is exact.
+    takes, folders = _series(tmp_path, 2, spacing_s=12.0)
+    takes[0] = dataclasses.replace(takes[0], camera_frame_counts=[501])
+    pairs = _pairs(takes, folders)
+    assert set(pairs["take1"]) == {"SyncData1", "Fly1"}
+    assert set(pairs["take2"]) == {"SyncData2", "Fly2"}
+
+
+def test_images_that_began_with_the_capture_are_the_take_s(tmp_path):
+    # Clocks 10 s apart, and ThorImage has written 20 of 30 frames: the take waits for
+    # them (they are not settled) instead of going on without images.
+    takes, folders = _series(tmp_path, 1, clock_s=10.0)
+    (folders[1].path / "Experiment.xml").write_text(
+        (folders[1].path / "Experiment.xml")
+        .read_text()
+        .replace('timepoints="30"', 'timepoints="90"')
+    )
+    pairs = _pairs(takes, folders)
+    assert set(pairs["take1"]) == {"SyncData1", "Fly1"}
+    assert pairs["take1"]["Fly1"].confidence == "timestamp"
 
 
 def test_a_spent_episode_is_not_given_to_a_second_take(tmp_path):
@@ -1121,18 +1170,16 @@ def test_image_folder_without_images_is_not_settled_mid_acquisition(tmp_path):
     folder.mkdir()
     (folder / "Experiment.xml").write_text("<ThorImageExperiment/>")
     (folder / "ChanA_Preview.tif").write_bytes(b"")  # previews don't count
-    entry = TwoPhotonFolder(
-        path=folder, kind="image", start_time=0.0, last_mtime=1000.0
-    )
+    for path in folder.iterdir():
+        os.utime(path, (1000.0, 1000.0))
+    entry = TwoPhotonFolder(path=folder, kind="image", start_time=0.0)
     assert not is_settled(entry, 300, now=1000.0 + 600)  # 10 min quiet, still capturing
     assert is_settled(
         entry, 300, now=1000.0 + 3 * 3600
     )  # an aborted empty capture, later
-    (folder / "ChanA_001_001_001_001.tif").write_bytes(b"")
+    _touch(folder / "ChanA_001_001_001_001.tif", 1000.0)
     assert is_settled(entry, 300, now=1000.0 + 600)
-    sync = TwoPhotonFolder(
-        path=tmp_path, kind="sync", start_time=0.0, last_mtime=1000.0
-    )
+    sync = TwoPhotonFolder(path=folder, kind="sync", start_time=0.0)
     assert is_settled(sync, 300, now=1000.0 + 600)
 
 

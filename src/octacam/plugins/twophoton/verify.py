@@ -7,6 +7,7 @@ says a copy was made, not that it was checked.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -105,11 +106,12 @@ def verify(
 ) -> VerifyReport:
     """Report, folder by folder, which of *folders* are safe to delete."""
     report = VerifyReport()
+    ahead_s = index.clock_offset_s(time.time())
     for folder in sorted(folders, key=lambda f: f.path.name):
         files: Listing = {}
         problems: list[str] = []
         try:
-            if not is_settled(folder, settle_s):
+            if not is_settled(folder, settle_s, ahead_s=ahead_s):
                 log.info("2P verify: %s still writing \N{EM DASH} skipped", folder.path)
                 report.writing += 1
                 continue

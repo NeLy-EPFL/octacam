@@ -13,9 +13,10 @@ from __future__ import annotations
 import logging
 import shutil
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from octacam.plugins.twophoton.layout import (
     DELETING_SUFFIX,
@@ -23,6 +24,7 @@ from octacam.plugins.twophoton.layout import (
     PENDING_FILENAME,
     TWOPHOTON_2P_ONLY_SOURCE_FILENAME,
     TWOPHOTON_DIRNAME,
+    is_temp,
     list_files,
 )
 from octacam.plugins.twophoton.matching import (
@@ -33,8 +35,8 @@ from octacam.plugins.twophoton.matching import (
     build_match_record,
     twophoton_identity,
 )
-from octacam.plugins.twophoton.settings import TwoPhotonSettings
 from octacam.plugins.twophoton.takes import read_json, sidecar, write_json
+from octacam.recording_format import recording_summary_path
 from octacam.transfer import (
     TransferResult,
     drop_cached,
@@ -42,6 +44,9 @@ from octacam.transfer import (
     transfer_folder,
     transfer_tree,
 )
+
+if TYPE_CHECKING:
+    from octacam.plugins.twophoton.tiff import ChannelPlan
 
 log = logging.getLogger("octacam")
 
@@ -196,10 +201,26 @@ def copy_twophoton_folder(
         if result.failed:
             log.error("2P transfer: %d file(s) of %s failed", len(result.failed), src)
             return result
+        if not _unchanged(src, source):
+            log.error(
+                "2P transfer: %s was written to while it was copied to %s: the next "
+                "run copies the rest",
+                src,
+                dest,
+            )
+            result.failed.append(src.name)
+            return result
         _mark_complete(dest, source, mode)
     if mode.verify and mode.by_content:
         result.verified = source
     return result
+
+
+def _unchanged(src: Path, source: Listing) -> bool:
+    try:
+        return listing(src) == source
+    except OSError:
+        return False
 
 
 def _copy_files(
@@ -220,11 +241,12 @@ def _copy_files(
     )
 
     src = folder.path
-    ready = (
-        plan_assembly(src).ready
+    plan = (
+        plan_assembly(src)
         if folder.kind == "image" and mode.assemble and tifffile_available()
-        else []
+        else None
     )
+    ready = plan.ready if plan else []
 
     def add(part: TransferResult) -> None:
         result.copied += part.copied
@@ -248,6 +270,29 @@ def _copy_files(
         if result.failed:
             return
         exclude.add(experiment_xml)
+    kept: set[str] = set()  # frames a longer stack than theirs stands for
+
+    def longer_stack(ch: ChannelPlan) -> bool:
+        """Whether *dest* has more frames of *ch* than the share still does."""
+        stack = dest / ch.dest_name
+        pages = stack_pages(stack)
+        if pages is None or pages <= len(ch.source_files):
+            return False
+        log.error(
+            "2P stacks: keeping %s, which holds %d frame(s): %s has only %d of them "
+            "left",
+            stack,
+            pages,
+            src,
+            len(ch.source_files),
+        )
+        result.failed.append(stack.name)
+        kept.update(f.name for f in ch.source_files)
+        return True
+
+    for ch in plan.problems if plan else []:
+        if ch.dest_name and longer_stack(ch):
+            exclude.update(ch.source_files)
     if any(src / name not in exclude for name in source):
         add(
             transfer_tree(
@@ -259,21 +304,9 @@ def _copy_files(
             )
         )
     stacked: set[str] = set()
-    kept: set[str] = set()  # frames a longer stack than theirs stands for
     for ch in ready:
         stack = dest / ch.dest_name
-        pages = stack_pages(stack)
-        if pages is not None and pages > len(ch.source_files):
-            log.error(
-                "2P stacks: keeping %s, which holds %d frame(s): %s has only %d of "
-                "them left",
-                stack,
-                pages,
-                src,
-                len(ch.source_files),
-            )
-            result.failed.append(stack.name)
-            kept.update(f.name for f in ch.source_files)
+        if longer_stack(ch):
             continue
         if _stack_is_complete(stack, ch.source_files, recheck=mode.by_content):
             result.skipped.append(stack.name)
@@ -383,12 +416,14 @@ COMPLETE_MARKER = ".octacam_verified.json"
 
 def listing(folder: Path) -> Listing:
     """{relative path: [size, mtime_ns]} of every file under *folder*, but
-    octacam's own notes. Raises OSError when any of it cannot be read.
+    octacam's own notes and what a killed copy left half-written. Raises OSError when
+    any of it cannot be read.
     """
     return {
         name: [info.st_size, info.st_mtime_ns]
         for name, info in list_files(folder).items()
         if not name.rpartition("/")[2].startswith(".octacam_")
+        and not is_temp(Path(name))
     }
 
 
@@ -396,9 +431,15 @@ def _copy_sizes(dest: Path) -> dict[str, int]:
     return {rel: size for rel, (size, _mtime) in listing(dest).items()}
 
 
-def is_complete_copy(dest: Path) -> bool:
-    """Whether a run finished copying a 2P folder to *dest*."""
-    return (dest / COMPLETE_MARKER).is_file()
+def is_complete_copy(dest: Path, src: Path | None = None) -> bool:
+    """Whether a run finished copying a 2P folder to *dest*: with *src*, every file
+    which that folder holds now. Raises OSError when *src* cannot be read.
+    """
+    marker = read_json(dest / COMPLETE_MARKER)
+    if marker is None or src is None:
+        return marker is not None
+    copied = marker.get("source") or {}
+    return all(copied.get(name) == stamp for name, stamp in listing(src).items())
 
 
 def _already_verified(dest: Path, source: Listing, mode: CopyMode) -> bool:
@@ -418,9 +459,12 @@ def _already_verified(dest: Path, source: Listing, mode: CopyMode) -> bool:
 
 def _mark_complete(dest: Path, source: Listing, mode: CopyMode) -> None:
     try:
+        for name in list_files(dest):
+            if is_temp(Path(name)):  # gigabytes a killed run left
+                (dest / name).unlink()
         sizes = _copy_sizes(dest)
     except OSError as e:
-        log.warning("2P transfer: could not list the copy %s: %s", dest, e)
+        log.warning("2P transfer: could not finish the copy %s: %s", dest, e)
         return
     write_json(
         dest / COMPLETE_MARKER,
@@ -515,11 +559,23 @@ def finish_pairing(
         record["complete"] = False
     if not mode.dry_run:
         path = sidecar(take, MATCH_FILENAME)
-        if write_json(path, record):
+        if _still_there(take) and write_json(path, record):
             failed += copy_sidecar(take, path, dest, mode)
+        else:
+            failed += 1  # nothing else says what the take was paired with
         if not failed:
             clear_pending(take)
     return Paired(copied, verified, failed)
+
+
+def _still_there(take: Path) -> bool:
+    """Whether *take* is still here: another run may have finished and deleted it,
+    and a note would make a folder of it again.
+    """
+    there = recording_summary_path(take).is_file()
+    if not there:
+        log.error("2P transfer: %s is gone: another run may have finished it", take)
+    return there
 
 
 def write_pending(
@@ -529,6 +585,8 @@ def write_pending(
     so a later run's sweep pairs it once it has: nothing else revisits a
     finished take.
     """
+    if not _still_there(take):
+        return
     write_json(
         sidecar(take, PENDING_FILENAME),
         {
@@ -653,16 +711,41 @@ def remove_sources(verified: dict[Path, Listing], root: Path | None) -> None:
         )
 
 
-def finish_deletes(root: Path) -> None:
+def finish_deletes(root: Path, copies_named: Callable[[str], list[Path]]) -> None:
     """Finish the deletes an earlier run could not (`DELETING_SUFFIX`) in the
-    experiment folders of *root*.
+    experiment folders of *root*. One whose copy is not at the destination any more
+    (*copies_named* gives those of a name) gets its name back instead.
     """
     for doomed in sorted(root.glob(f"*/*{DELETING_SUFFIX}")):
+        name = doomed.name.removesuffix(DELETING_SUFFIX)
         try:
+            if not any(_holds_all(copy, doomed) for copy in copies_named(name)):
+                doomed.rename(doomed.with_name(name))
+                log.error(
+                    "2P: %s was being deleted, but its copy is not at the destination "
+                    "any more, or not whole: what is left of it is %s again",
+                    doomed,
+                    name,
+                )
+                continue
             shutil.rmtree(doomed)
             log.info("Removed the rest of 2P source %s", doomed)
         except OSError as e:
             log.warning("Could not remove the rest of 2P source %s: %s", doomed, e)
+
+
+def _holds_all(copy: Path, doomed: Path) -> bool:
+    """Whether *copy* holds what is left of *doomed*: a finished copy of those files,
+    and none of its own is missing.
+    """
+    marker = read_json(copy / COMPLETE_MARKER)
+    if marker and is_complete_copy(copy, doomed):
+        sizes = _copy_sizes(copy)
+        if all(sizes.get(name) == n for name, n in marker.get("copy", {}).items()):
+            return True
+    from octacam.plugins.twophoton.verify import compare  # `verify --delete`'s check
+
+    return not compare(doomed, copy, listing(doomed))
 
 
 def _inside(path: Path, root: Path | None) -> bool:
@@ -674,9 +757,3 @@ def _inside(path: Path, root: Path | None) -> bool:
     except OSError:
         return False
     return a != b and a.is_relative_to(b)
-
-
-def settled(matches: list[TwoPhotonMatch], settings: TwoPhotonSettings) -> bool:
-    from octacam.plugins.twophoton.matching import is_settled
-
-    return all(is_settled(m.folder, settings.settle_s) for m in matches)

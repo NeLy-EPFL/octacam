@@ -54,6 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from octacam.plugins.twophoton.layout import STACK_TEMP_SUFFIX
 from octacam.plugins.twophoton.matching import (
     EXPERIMENT_XML_FILENAME,
     _fastz_geometry,
@@ -64,7 +65,6 @@ from octacam.transfer import drop_cached
 log = logging.getLogger("octacam")
 
 _FRAME_RE_TEMPLATE = r"^{chan}_(\d+)_(\d+)_(\d+)_(\d+)\.tiff?$"
-_TEMP_SUFFIX = ".octacam-assemble-part"
 
 
 def tifffile_available() -> bool:
@@ -541,7 +541,7 @@ def assemble_channel_stack(
         metadata = _ome_metadata(plan_stub, experiment_xml)
 
     temp_path = dest_path.with_name(
-        f"{dest_path.name}{_TEMP_SUFFIX}-{uuid.uuid4().hex[:8]}"
+        f"{dest_path.name}{STACK_TEMP_SUFFIX}-{uuid.uuid4().hex[:8]}"
     )
 
     def _frames():

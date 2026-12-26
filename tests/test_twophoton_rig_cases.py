@@ -61,6 +61,17 @@ def _toml(dest_root, source_root=None, *, transfer=None, visualization=False, **
     return "\n".join(lines) + "\n"
 
 
+@pytest.fixture(autouse=True)
+def whole_videos(monkeypatch):
+    """The videos here are a few bytes: each has as many frames as its camera."""
+
+    def frames(video):
+        summary = json.loads((video.parent / "recording_summary.json").read_text())
+        return {c["name"]: c["frames"] for c in summary["cameras"]}[video.stem]
+
+    monkeypatch.setattr("octacam.process.video_frames", frames)
+
+
 def _armed_toml(dest_root, source_root, **opts):
     return _toml(
         dest_root, source_root, **{"match_window_s": 60, "settle_s": 60, **opts}
@@ -341,8 +352,8 @@ def test_process_verifies_twophoton_match_via_real_signal(tmp_path):
     dest_root = tmp_path / "dest"
     source_root = tmp_path / "windows_share" / "MD"
     take_start = 1_000_000.0
-    # Far outside match_window_s (within verify_window_s): the edge-count
-    # match must still win over the timestamp heuristic.
+    # Far outside match_window_s (within verify_window_s), but during the take: the
+    # edge-count match must still win over the timestamp heuristic.
     _make_verifiable_sync_folder_2p(
         source_root,
         "MB247_CI63",
@@ -355,6 +366,7 @@ def test_process_verifies_twophoton_match_via_real_signal(tmp_path):
         source_root=source_root,
         dest_root=dest_root,
         take_start=take_start,
+        duration_s=600.0,
         summary={"cameras": [{"name": "camera_LF", "frames": 42}]},
     )
     result = _process(folder)

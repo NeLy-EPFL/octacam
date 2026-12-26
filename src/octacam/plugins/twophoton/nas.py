@@ -27,6 +27,7 @@ from octacam.plugins.twophoton.layout import (
 from octacam.plugins.twophoton.takes import (
     match_record,
     read_json,
+    start_s,
     summary_of,
     take_info,
 )
@@ -111,8 +112,11 @@ class NasIndex:
         data taken for nobody's.
         """
         index = cls(root)
-        if root.is_dir():
-            index._walk(max_depth, skip)
+        try:
+            root.stat()  # is_dir() says no while the server does not answer
+        except FileNotFoundError:
+            return index
+        index._walk(max_depth, skip)
         return index
 
     def _walk(self, max_depth: int, skip: Collection[str]) -> None:
@@ -155,7 +159,7 @@ class NasIndex:
         """Note each 2P folder in *parent* (absent: none)."""
         try:
             leaves = sorted(p for p in parent.iterdir() if p.is_dir())
-        except OSError:
+        except FileNotFoundError, NotADirectoryError, PermissionError:
             return
         for leaf in leaves:
             self.twophoton_dirs.append(leaf)
@@ -249,6 +253,20 @@ class NasIndex:
                 duration_s = take.summary.get("duration_s") or 0.0
                 known.append(TakeInfo(take.path, start_ns / 1e9, duration_s, []))
         return known
+
+    def clock_offset_s(self, start_time: float) -> float:
+        """How far the 2P PC's clock was ahead (s) in the pair nearest in time to
+        *start_time*, within a day; 0 when there is none.
+        """
+        pairs = [
+            (abs(start - start_time), entry.get("clock_offset_s", 0.0))
+            for take in self.takes
+            if (start := start_s(take.summary)) is not None
+            for entry in take.match.get("matched", [])
+            if entry.get("confidence") == "verified"
+        ]
+        gap, offset_s = min(pairs, default=(0.0, 0.0))
+        return offset_s if gap <= 86400 else 0.0
 
     def twophoton_dirs_named(self, name: str) -> list[Path]:
         return [p for p in self.twophoton_dirs if p.name == name]

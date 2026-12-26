@@ -387,19 +387,27 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - 2-photon: a take is paired only with 2P data that started with it. A take ThorSync did
   not record no longer gets the next take's data, which shifted the whole series by one.
   If the clocks of the two computers are more than 30 s apart, octacam pairs by the
-  offset that fits the takes and warns.
+  offset two takes agree on and warns; one take alone is left unpaired.
+- 2-photon: two takes a few seconds apart no longer swap their data, and a take waits for
+  images that are still being written instead of being paired without them.
 - 2-photon, with `delete_share_data`: a share folder is deleted only when every file of
   it is in a copy compared by content and nothing changed since. A share that drops out,
   a `SyncData` folder shared by two takes, and a ThorImage name used twice in a day no
   longer lose data.
 - 2-photon: data of a recorded take you have not processed yet stays on the share, and
-  the log names the take. Before, it was filed as data without a take.
+  the log names the take. Before, it was filed as data without a take. The same holds
+  for a take being recorded, and for `octacam twophoton verify --delete`.
+- 2-photon: a folder that is written to while it is copied is not taken for complete,
+  also when the clock of the 2P computer is behind, and two runs at once wait for each
+  other.
+- 2-photon: a run over several days no longer files data twice when
+  `[transfer].directory` contains the date.
 - 2-photon: a copy that was cut short is finished by the next run, and so is a
   renumbering or a delete on the share. A folder named `*.octacam-deleting` there is
   already safe at the destination.
 - `octacam twophoton reconcile --all` no longer merges flies of different days.
-- `octacam twophoton reassemble` no longer replaces a complete stack by the few frames
-  left beside it.
+- `octacam twophoton reassemble` no longer replaces a stack by frames of another
+  acquisition, or by the few frames left beside it.
 - A take stopped early in ThorImage and processed again on its own keeps the frame
   timing it borrows from its day's completed takes.
 - The terminal keeps showing what you type after a synced 2-photon render.

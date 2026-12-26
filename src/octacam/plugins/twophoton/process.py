@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +65,15 @@ class _Target:
     settings: TwoPhotonSettings
     folders: list[Path] = field(default_factory=list)
 
+    def days(self) -> set[str]:
+        """The days its takes were recorded on."""
+        starts = (start_s(summary_of(folder)) for folder in self.folders)
+        return {_day(start) for start in starts if start is not None}
+
+
+def _day(start_time: float) -> str:
+    return time.strftime("%y%m%d", time.localtime(start_time))
+
 
 @dataclass
 class _Render:
@@ -79,6 +89,9 @@ class TwoPhotonSteps(ProcessSteps):
         self._renders: list[_Render] = []
         # Fly folders this run touched, with their settings (Z-stack renders).
         self._flies: dict[Path, TwoPhotonSettings] = {}
+        # The share folders this run paired or filed: another of its targets (a
+        # destination dated by day) has a destination without them.
+        self._done: set[Path] = set()
 
     # ------------------------------------------------------------ dests
 
@@ -89,11 +102,20 @@ class TwoPhotonSteps(ProcessSteps):
     # ------------------------------------------------------------ data
 
     def after_transfer(self, ctx: ProcessContext) -> int:
+        from octacam.plugins.twophoton.sweep import one_run_at_a_time
+
         targets = self._targets(ctx)
         failed = 0
         for target in targets:
+            others = [
+                t
+                for t in targets
+                if t is not target and t.source_root == target.source_root
+            ]
+            theirs = {day for t in others for day in t.days()} - target.days()
             try:
-                failed += self._run_target(target, ctx)
+                with one_run_at_a_time():
+                    failed += self._run_target(target, ctx, theirs)
             except OSError as e:
                 log.error(
                     "2P: stopped at %s: %s. The takes left keep their 2P data on the "
@@ -126,7 +148,12 @@ class TwoPhotonSteps(ProcessSteps):
             target.folders.append(folder)
         return list(targets.values())
 
-    def _run_target(self, target: _Target, ctx: ProcessContext) -> int:
+    def _run_target(
+        self, target: _Target, ctx: ProcessContext, other_days: set[str]
+    ) -> int:
+        """Pair *target*'s takes and sweep the share, but for data of *other_days*:
+        another target of this run files that.
+        """
         from octacam.plugins.twophoton.copying import CopyMode
         from octacam.plugins.twophoton.matching import discover_twophoton_folders
         from octacam.plugins.twophoton.nas import NasIndex
@@ -157,6 +184,7 @@ class TwoPhotonSteps(ProcessSteps):
         failed, claimed = self._pair(
             target, ctx, scan or [], index, waiting, deleting, checksum
         )
+        self._done |= claimed
         mode = CopyMode(
             verify=checksum or any(deleting.values()),
             by_content=any(deleting.values()),
@@ -164,16 +192,23 @@ class TwoPhotonSteps(ProcessSteps):
             assemble=settings.assemble_tiff_stacks,
         )
         if scan is not None:
+            elsewhere = {
+                f.path.resolve() for f in scan if _day(f.start_time) in other_days
+            }
             swept = sweep(
                 target.source_root,
                 scan,
                 index,
                 settings,
                 mode,
-                claimed_this_run=frozenset(claimed),
-                waiting=waiting,
+                claimed_this_run=frozenset(self._done | elsewhere),
+                # Again: a take recorded while this run copied has its data there now.
+                waiting=waiting_takes(
+                    target.source_root, processing=target.folders, more=ctx.folders
+                ),
                 delete_sources=any(deleting.values()) and settings.delete_share_data,
             )
+            self._done |= swept.filed
             failed += swept.failed
             self._renders += [_Render(d, s, settings) for d, s in swept.renders]
 
@@ -253,8 +288,8 @@ class TwoPhotonSteps(ProcessSteps):
     ) -> tuple[int, set[Path]]:
         """Pair and copy each armed take's 2P data, noted in *index*. Returns the
         failures and the share folders this run claimed (a dry run writes no
-        record). A share folder that a *waiting* or pending take may need is not
-        deleted.
+        record). A share folder that a *waiting* or pending take, or an unpaired one
+        of this run, may need is not deleted.
         """
         from octacam.plugins.twophoton.copying import (
             CopyMode,
@@ -264,11 +299,14 @@ class TwoPhotonSteps(ProcessSteps):
             remove_sources,
             write_pending,
         )
-        from octacam.plugins.twophoton.matching import (
-            is_settled,
-            match_takes_to_twophoton_batch,
+        from octacam.plugins.twophoton.matching import match_takes_to_twophoton_batch
+        from octacam.plugins.twophoton.sweep import (
+            as_take,
+            held_for,
+            locally_matched,
+            pending_takes,
+            still_written,
         )
-        from octacam.plugins.twophoton.sweep import as_take, held_for, pending_takes
 
         settings = target.settings
         takes: dict[Path, TakeInfo] = {}
@@ -291,6 +329,7 @@ class TwoPhotonSteps(ProcessSteps):
             takes[folder] = take
         if not takes:
             return 0, set()
+        unsure: set[Path] = set()
         batch = match_takes_to_twophoton_batch(
             list(takes.values()),
             scan,
@@ -301,12 +340,27 @@ class TwoPhotonSteps(ProcessSteps):
                 *waiting,
                 *index.known_takes(without={d for f in takes if (d := ctx.dests[f])}),
             ],
+            index.clock_offset_s(min(take.start_time for take in takes.values())),
+            paired=lambda: (
+                index.matched_sources(target.source_root)
+                | locally_matched(target.source_root)
+            ),
+            unsure=unsure,
         )
         failed = 0
-        claimed: set[Path] = set()
+        claimed: set[Path] = set() if any(batch.values()) else unsure
         pending = [p.take for p in pending_takes(target.source_root)]
         others = [*waiting, *(t for t in pending if t.folder not in takes)]
-        shared = SharedSources(batch.values(), held_for(others, scan))
+        # An episode that ran during a take of this run stays when it did not fit it.
+        without_episode = [
+            takes[folder]
+            for folder, matches in batch.items()
+            if not any(m.folder.kind == "sync" for m in matches)
+        ]
+        kept = held_for(others, scan) | held_for(
+            without_episode, (f for f in scan if f.kind == "sync")
+        )
+        shared = SharedSources(batch.values(), kept)
 
         def finish(folder: Path, matches: list, paired: Paired | None) -> None:
             """*folder* is done with the share: delete what no take needs any more."""
@@ -337,9 +391,7 @@ class TwoPhotonSteps(ProcessSteps):
                         m.gap_s,
                     )
             claimed.update(m.folder.path.resolve() for m in matches)
-            writing = [
-                m for m in matches if not is_settled(m.folder, settings.settle_s)
-            ]
+            writing = still_written(matches, settings.settle_s)
             if not matches or writing:
                 # Never half a pair: the settled ThorSync folder alone, while
                 # ThorImage still writes its TIFFs, lost the rest for good.

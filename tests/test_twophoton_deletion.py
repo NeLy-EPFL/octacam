@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -23,8 +24,10 @@ from octacam import session_cache
 from octacam.cli import app
 from octacam.plugins.twophoton import tiff
 from octacam.plugins.twophoton.copying import (
+    COMPLETE_MARKER,
     CopyMode,
     copy_twophoton_folder,
+    finish_pairing,
     listing,
     remove_sources,
 )
@@ -33,7 +36,9 @@ from octacam.plugins.twophoton.matching import (
     classify_twophoton_folder,
     discover_twophoton_folders,
 )
+from octacam.plugins.twophoton.sweep import one_run_at_a_time
 from octacam.plugins.twophoton.verify import compare
+from octacam.recording_format import hold_summary
 
 h5py = pytest.importorskip("h5py")
 tifffile = pytest.importorskip("tifffile")
@@ -80,6 +85,12 @@ class Rig:
             f'source = "{self.share.as_posix()}"\ndelete_share_data = true\n'
             "settle_s = 60\nrender_synced_video = false\nrender_zstack_mip = false\n"
         )
+
+    def keep_share_data(self) -> None:
+        """Turn `delete_share_data` off, for the takes to come too."""
+        text = self._toml().replace("share_data = true", "share_data = false")
+        self._toml = lambda: text
+        (self.config / "octacam_config.toml").write_text(text)
 
     def take(self, name: str, start: float, frames: int = 500) -> Path:
         folder = self.rec / DAY / "Fly1" / name
@@ -504,3 +515,282 @@ def test_a_reused_name_is_not_taken_for_a_kept_take_s_data(rig):
     assert rig.command("sweep").exit_code == 0
     assert (rig.dest / "2p_only/exp/261023/SyncData202/Episode001.h5").is_file()
     rig.assert_nothing_lost()
+
+
+@pytest.mark.parametrize("ends", [False, True])
+def test_a_take_being_recorded_keeps_its_2p_data(rig, monkeypatch, ends):
+    # Take 2 was running when `process` of take 1 looked for takes that wait, and its
+    # data was filed as nobody's, then deleted. It may also end while take 1 copies.
+    from octacam.plugins.twophoton import copying
+
+    first, second = rig.take("001", MORNING), rig.take("002", MORNING + 330)
+    for k, start in enumerate((MORNING, MORNING + 330), 1):
+        rig.sync(f"SyncData{k:03d}", start - 1)
+        rig.images(f"Fly1_{k:03d}", start)
+    path = second / "recording_summary.json"
+    summary = {**json.loads(path.read_text()), "schema_version": 5}
+    final = json.dumps(summary)
+    running = {**summary, "provisional": True, "completed": None}
+    del running["plugins"]  # written at the end
+    path.write_text(json.dumps(running))
+    held = hold_summary(second)
+    assert held is not None
+
+    def pair(*args, **kwargs):
+        if ends:
+            held.close()
+            path.write_text(final)
+        return finish_pairing(*args, **kwargs)
+
+    with monkeypatch.context() as patch, held:
+        patch.setattr(copying, "finish_pairing", pair)
+        assert rig.process(first).exit_code == 0
+    assert rig.on_share() == {"SyncData002", "Fly1_002"}
+    path.write_text(final)
+    assert rig.process(second).exit_code == 0
+    assert rig.pairs()[MORNING + 330] == {"SyncData002", "Fly1_002"}
+    rig.assert_nothing_lost()
+
+
+def test_a_folder_written_to_during_its_copy_is_not_complete(rig, monkeypatch):
+    # ThorImage was still writing: the copy of the first half passed for the whole.
+    source = rig.images("Fly1_Zstack", MORNING, frames=20)
+    later = {p: p.read_bytes() for p in sorted(source.glob("ChanA_*.tif"))[10:]}
+    for frame in later:
+        frame.unlink()
+    real = tiff.assemble_channel_stack
+
+    def assemble(*args, **kwargs):
+        for frame, data in later.items():
+            frame.write_bytes(data)
+        return real(*args, **kwargs)
+
+    folder = classify_twophoton_folder(source)
+    assert folder is not None
+    dest = rig.dest / "Fly1_Zstack"
+    with monkeypatch.context() as patch:
+        patch.setattr(tiff, "assemble_channel_stack", assemble)
+        result = copy_twophoton_folder(folder, dest, DELETING)
+    assert result.failed == ["Fly1_Zstack"]
+    assert not result.verified
+    assert not (dest / COMPLETE_MARKER).exists()
+    assert copy_twophoton_folder(folder, dest, DELETING).verified
+    shutil.rmtree(source)
+    rig.assert_nothing_lost()
+
+
+def test_a_copy_of_half_a_folder_is_finished_by_the_next_sweep(rig):
+    # Such copies exist, with their marker: "nothing new" for every later sweep.
+    rig.keep_share_data()
+    source = rig.images("Fly1_Zstack", MORNING, frames=20)
+    later = rig.share.parent / "later"
+    later.mkdir()
+    for frame in sorted(source.glob("ChanA_*.tif"))[10:]:
+        frame.rename(later / frame.name)
+    assert rig.command("sweep").exit_code == 0
+    for frame in later.iterdir():
+        frame.rename(source / frame.name)
+    assert rig.command("sweep").exit_code == 0
+    shutil.rmtree(source)
+    rig.assert_nothing_lost()
+
+
+def test_a_slow_clock_does_not_make_a_running_acquisition_look_settled(rig):
+    # The 2P PC is 10 min behind: what it writes now looks 10 min old here.
+    now = time.time()
+    takes = []
+    for k, start in enumerate((now - 5000, now - 4000), 1):
+        takes.append(rig.take(f"{k:03d}", start))
+        rig.sync(f"SyncData{k:03d}", start - 601)
+        rig.images(f"Fly1_{k:03d}", start - 600)
+    rig.images("Fly1_Zstack", now - 600)
+    result = rig.process(*takes)
+    assert result.exit_code == 0, result.output
+    assert rig.on_share() == {"Fly1_Zstack"}
+    assert rig.command("sweep").exit_code == 0  # it knows the clock from the pairs
+    assert rig.on_share() == {"Fly1_Zstack"}
+
+
+def test_a_killed_copy_of_an_episode_is_finished(rig):
+    # What it left half-written made every later comparison fail.
+    take = rig.take("001", MORNING)
+    rig.sync("SyncData001", MORNING - 1)
+    rig.images("Fly1", MORNING)
+    left = rig.dest / DAY / "Fly1/001/2P/SyncData001"
+    left.mkdir(parents=True)
+    (left / ".Episode001.h5.octacam-part.41.0a1b").write_bytes(b"the first half")
+    result = rig.process(take)
+    assert result.exit_code == 0, result.output
+    assert rig.on_share() == set()
+    assert not list(rig.dest.rglob("*octacam-part*"))
+    assert rig.pairs() == {MORNING: {"SyncData001", "Fly1"}}
+
+
+def test_verify_delete_keeps_an_episode_another_take_waits_for(rig):
+    first, second = rig.take("001", MORNING), rig.take("002", MORNING + 60)
+    rig.sync("SyncData001", MORNING - 1, captures=((1.0, 500), (61.0, 500)))
+    rig.images("Fly1", MORNING)
+    rig.images("Fly1_001", MORNING + 60)
+    assert rig.process(first).exit_code == 0
+    result = rig.command(*VERIFY_ALL)
+    assert result.exit_code == 0
+    assert "which is not paired yet" in " ".join(result.output.split())
+    assert "SyncData001" in rig.on_share()
+    assert rig.process(second).exit_code == 0
+    assert rig.pairs()[MORNING + 60] == {"SyncData001", "Fly1_001"}
+    assert rig.on_share() == set()
+
+
+def test_an_episode_stays_when_a_take_of_the_run_did_not_fit_it(rig):
+    # Take 2's capture has 4 pulses more than its frames: it was paired by time
+    # without the episode, which was then deleted as take 1's alone.
+    takes = [rig.take("001", MORNING), rig.take("002", MORNING + 60)]
+    rig.sync("SyncData001", MORNING - 1, captures=((1.0, 500), (61.0, 504)))
+    rig.images("Fly1", MORNING)
+    rig.images("Fly1_001", MORNING + 60)
+    assert rig.process(*takes).exit_code == 0
+    assert rig.on_share() == {"SyncData001"}
+
+
+def test_a_pairing_that_cannot_be_recorded_has_failed(rig, monkeypatch):
+    # The recording disk is full. Without its record the take is nobody's, and its
+    # 2P data at the destination nobody's too: nothing may be deleted.
+    from octacam.plugins.twophoton import takes
+
+    take = rig.take("001", MORNING)
+    rig.sync("SyncData001", MORNING - 1)
+    rig.images("Fly1", MORNING)
+
+    def full(path, text):
+        raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(takes, "atomic_write_text", full)
+        assert rig.process(take).exit_code == 1
+    assert take.is_dir()
+    assert rig.on_share() == {"SyncData001", "Fly1"}
+    assert rig.process(take).exit_code == 0
+    assert rig.pairs() == {MORNING: {"SyncData001", "Fly1"}}
+    assert rig.on_share() == set()
+
+
+def test_two_runs_never_copy_2p_data_at_once(rig, monkeypatch):
+    from octacam.plugins.twophoton import copying
+
+    take = rig.take("001", MORNING)
+    rig.sync("SyncData001", MORNING - 1)
+    run = threading.Thread(target=rig.process, args=(take,))
+    with one_run_at_a_time():
+        run.start()
+        run.join(1.5)
+        assert run.is_alive()
+        assert rig.on_share() == {"SyncData001"}
+    run.join(30)
+    assert rig.on_share() == set()
+
+    # On another computer it can still happen: the other run finished the take. A
+    # note written now would make a recording folder of it again.
+    take = rig.take("002", MORNING + 330)
+    rig.sync("SyncData002", MORNING + 329)
+
+    def finished_elsewhere(*args, **kwargs):
+        shutil.rmtree(take)
+        return finish_pairing(*args, **kwargs)
+
+    monkeypatch.setattr(copying, "finish_pairing", finished_elsewhere)
+    assert rig.process(take).exit_code == 1
+    assert not take.exists()
+
+
+def test_a_delete_is_not_finished_when_the_copy_is_gone(rig, monkeypatch):
+    # The share went down right after the rename, and the copy was removed by hand.
+    from octacam.plugins.twophoton import copying
+
+    def down(path, *args, **kwargs):
+        raise OSError(errno.EHOSTDOWN, "Host is down", str(path))
+
+    rig.images("Fly1_Zstack", MORNING)
+    with monkeypatch.context() as patch:
+        patch.setattr(copying.shutil, "rmtree", down)
+        rig.command("sweep")
+    assert rig.on_share() == {f"Fly1_Zstack{DELETING_SUFFIX}"}
+    shutil.rmtree(rig.dest / "2p_only")
+    result = rig.command("sweep")
+    assert "its copy is not at the destination" in " ".join(result.output.split())
+    rig.assert_nothing_lost()
+    assert rig.command("sweep").exit_code == 0  # it has its name back: copied again
+    assert rig.on_share() == set()
+    rig.assert_nothing_lost()
+
+
+def test_a_destination_that_does_not_answer_is_not_an_empty_one(rig):
+    # Take 1's data, kept on the share, was filed again as nobody's.
+    rig.keep_share_data()
+    rig.sync("SyncData001", MORNING - 1)
+    rig.images("Fly1", MORNING)
+    assert rig.process(rig.take("001", MORNING)).exit_code == 0
+    real = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path) == str(rig.dest):
+            raise OSError(errno.EHOSTDOWN, "Host is down", str(path))
+        return real(path, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "stat", stat)
+        assert rig.command("sweep").exit_code != 0
+    assert not (rig.dest / "2p_only").exists()
+
+
+def test_the_stack_of_a_half_deleted_folder_is_kept_alone(rig):
+    # An older version's delete was cut short: scattered frames are left on the share.
+    # They were put beside the whole stack, and counted twice.
+    source = rig.images("Fly1_Zstack", MORNING)
+    folder = classify_twophoton_folder(source)
+    assert folder is not None
+    dest = rig.dest / "Fly1_Zstack"
+    assert not copy_twophoton_folder(folder, dest, DELETING).failed
+    for frame in sorted(source.glob("ChanA_*.tif"))[::3]:
+        frame.unlink()
+    result = copy_twophoton_folder(folder, dest, DELETING)
+    assert result.failed == ["ChanA.tif"]
+    assert [p.name for p in dest.glob("*.tif")] == ["ChanA.tif"]
+    rig.assert_nothing_lost()
+
+
+def test_reassemble_never_replaces_another_acquisition_s_stack(rig):
+    folder = rig.dest / DAY / "Fly1/2P_only/Fly1"
+    shutil.copytree(rig.images("Fly1", MORNING, frames=10), folder)
+    frames = [tifffile.imread(p) for p in sorted(folder.glob("ChanA_*.tif"))[:5]]
+    others = np.full((5, 16, 16), 7777, np.uint16)
+    for pages, code in ((others, 1), (np.stack(frames), 0)):
+        tifffile.imwrite(folder / "ChanA.tif", pages, metadata={"axes": "TYX"})
+        assert rig.command("reassemble", str(folder)).exit_code == code
+        with tifffile.TiffFile(folder / "ChanA.tif") as tf:
+            assert len(tf.pages) == (5 if code else 10)
+
+
+def test_two_days_in_one_run_are_filed_once_each(rig):
+    # A dated destination makes one target per day; each filed what the other had
+    # paired, or had to file, as nobody's.
+    text = rig._toml().replace(rig.dest.as_posix(), f"{rig.dest.as_posix()}/%y%m%d")
+    rig._toml = lambda: text
+    days = [MORNING, MORNING + 86400]
+    takes = [rig.take(f"{k + 1:03d}", start) for k, start in enumerate(days)]
+    for k, start in enumerate(days, 1):
+        rig.sync(f"SyncData00{k}", start - 1)
+        rig.images(f"Fly1_00{k}", start)
+        rig.images(f"Fly1_Zstack_00{k}", start + 3600, frames=3)
+    result = rig.process(*takes, "--no-delete-after-transfer")
+    assert result.exit_code == 0, result.output
+    filed = sorted(
+        (path.relative_to(rig.dest).parts[0], path.parent.name)
+        for name in ("Experiment.xml", "Episode001.h5")
+        for path in rig.dest.rglob(name)
+        if path.parent.name.startswith(("Fly1_", "Sync"))
+    )
+    assert filed == [
+        (f"26101{3 + k}", name)
+        for k in (1, 2)
+        for name in (f"Fly1_00{k}", f"Fly1_Zstack_00{k}", f"SyncData00{k}")
+    ]

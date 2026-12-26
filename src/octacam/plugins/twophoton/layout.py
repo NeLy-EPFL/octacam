@@ -42,6 +42,8 @@ GRID_FILENAME = "grid.mp4"
 # delete cut short (a file open on the 2P PC) leaves a folder nothing takes for
 # an acquisition, and a later run finishes it.
 DELETING_SUFFIX = ".octacam-deleting"
+# In the name of a stack while it is written.
+STACK_TEMP_SUFFIX = ".octacam-assemble-part"
 
 
 def list_files(folder: Path) -> dict[str, os.stat_result]:
@@ -72,6 +74,11 @@ def list_files(folder: Path) -> dict[str, os.stat_result]:
             elif not entry.is_symlink():
                 todo.append(f"{prefix}{entry.name}/")
     return files
+
+
+def is_temp(path: Path) -> bool:
+    """Whether *path* is a half-written copy or stack a killed run left."""
+    return is_partial(path) or STACK_TEMP_SUFFIX in path.name
 
 
 def info_file(take: Path, name: str) -> Path:

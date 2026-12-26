@@ -44,7 +44,7 @@ import stat
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -147,6 +147,8 @@ class TakeInfo:
     # The board's stop_idle_ms for a take synced with ThorImage (s); None: the
     # plugin's default (a take from before twophoton.json recorded it).
     stop_idle_s: float | None = None
+    # It is being recorded right now: any 2P data since its start may be its.
+    running: bool = False
 
 
 DELTA = "\N{GREEK CAPITAL LETTER DELTA}"
@@ -644,9 +646,14 @@ def _has_image_data(folder: Path) -> bool:
 
 
 def is_settled(
-    folder: TwoPhotonFolder, settle_s: float, now: float | None = None
+    folder: TwoPhotonFolder,
+    settle_s: float,
+    now: float | None = None,
+    ahead_s: float = 0.0,
 ) -> bool:
-    """Whether *folder* has been mtime-quiescent for at least *settle_s*.
+    """Whether *folder* has been mtime-quiescent for at least *settle_s*, by its files
+    as they are now (a run copies for hours after its scan). *ahead_s*: how far the
+    clock of the 2P PC, which dates them, is known to be ahead of ours.
 
     Neither ThorSync nor ThorImage leaves a definitive "done" marker (see
     module docstring) -- this is the best available signal, same idea as the
@@ -658,8 +665,8 @@ def is_settled(
     transferred, later), so a sweep running during a long take never copies
     it half-written and then skips the complete one as "already present".
     """
-    now = time.time() if now is None else now
-    quiet_s = now - last_write(folder)
+    now = (time.time() if now is None else now) + ahead_s
+    quiet_s = now - _folder_last_mtime(folder.path)
     if folder.kind == "image" and not _has_image_data(folder.path):
         return quiet_s >= max(settle_s, _EMPTY_IMAGE_FOLDER_SETTLE_S)
     return quiet_s >= settle_s
@@ -803,6 +810,9 @@ def match_takes_to_twophoton_batch(
     verify_window_s: float,
     verify_with_signals: bool,
     other_takes: Sequence[TakeInfo] = (),
+    known_offset_s: float = 0.0,
+    paired: Callable[[], Collection[Path]] = tuple,
+    unsure: set[Path] | None = None,
 ) -> dict[Path, list[TwoPhotonMatch]]:
     """Match a whole batch of takes (sharing one 2P share) against discovered
     2P folders, processed in chronological order so the same folder is never
@@ -811,12 +821,13 @@ def match_takes_to_twophoton_batch(
     Two tiers, tried per take in this order:
 
     1. **Verified** (`confidence="verified"`): among the ThorSync captures that
-       started with the take (within `START_GAP_S`, or *match_window_s* when
-       wider), the one whose `Cameras` edge count matches the take's recorded
+       started with the take (within *match_window_s*, else within `START_GAP_S`),
+       the one whose `Cameras` edge count matches the take's recorded
        frame count (`signals.read_capture_segments`). It claims that *segment*,
        not the folder: an episode can span several takes. The ThorImage folder
        that started with the segment and whose frame count matches its
-       `FrameOut` edges is verified with it.
+       `FrameOut` edges is verified with it; when none has that count, the one that
+       started with it is its images all the same (still being written, or stopped).
     2. **Timestamp** (`confidence="timestamp"`): what tier 1 did not resolve
        falls back to `match_take_to_twophoton` over the folders with nothing
        claimed in them.
@@ -827,9 +838,12 @@ def match_takes_to_twophoton_batch(
     When not one take of the batch has 2P data that started with it, the two
     computers' clocks may be apart: the takes are matched again, their starts
     shifted by the offset (up to *verify_window_s*) at which most of them have a
-    capture of their length (`_clock_offset`), with a warning. A capture that
-    started with one of *other_takes* (known, but not in this batch) is that
-    take's, and says nothing about the clocks.
+    capture of their length (`_clock_offset`), with a warning. One take alone tells
+    only when that capture ran during it; else, as many captures have one length, it
+    is matched at the offset of an earlier pair (*known_offset_s*) or not at all, and
+    *unsure* gets the folders that may be its data. A capture that started with one
+    of *other_takes* (known, but not in this batch), or in a folder of *paired*
+    (asked only then), is another take's, and says nothing about the clocks.
     """
     start_gap_s = max(START_GAP_S, match_window_s)
 
@@ -844,14 +858,22 @@ def match_takes_to_twophoton_batch(
     if any(found.values()):
         return found
     offset_s = _clock_offset(
-        takes, candidates, start_gap_s, verify_window_s, other_takes, segments_of
+        takes,
+        candidates,
+        start_gap_s,
+        verify_window_s,
+        other_takes,
+        segments_of,
+        frozenset(paired()),
+        unsure if unsure is not None else set(),
     )
-    if offset_s is None:
+    offset_s = offset_s or known_offset_s
+    if not offset_s:
         return found
     log.warning(
-        "2P: no 2P data started with any of %d take(s), but captures of their length "
-        "did %.0f s %s: paired with those. Compare the clocks of this computer and the "
-        "2P PC, and check the pairs",
+        "2P: no 2P data started with any of %d take(s), but some did %.0f s %s: "
+        "paired with that. Compare the clocks of this computer and the 2P PC, and "
+        "check the pairs",
         len(takes),
         abs(offset_s),
         "later" if offset_s > 0 else "earlier",
@@ -893,16 +915,22 @@ def _clock_offset(
     verify_window_s: float,
     other_takes: Sequence[TakeInfo],
     segments_of: Callable[[Path], list[CaptureSegment]],
+    paired: frozenset[Path],
+    unsure: set[Path],
 ) -> float | None:
     """How far the 2P PC's clock is ahead (s): the start gap most *takes* have to
-    a capture of their length, the smallest such; None when no take has any.
+    a capture of their length, the smallest such, when two takes agree on it or the
+    capture ran during the take (no other take did); else None, the folders of that
+    capture in *unsure*.
     """
 
     def anothers(sync: TwoPhotonFolder) -> bool:
-        return any(started_with(t, sync, start_gap_s) for t in other_takes)
+        return sync.path.resolve() in paired or any(
+            started_with(t, sync, start_gap_s) for t in other_takes
+        )
 
     gaps = [
-        (n, gap)
+        (n, gap, c, index)
         for n, take in enumerate(takes)
         for c in candidates
         if c.kind == "sync"
@@ -910,16 +938,35 @@ def _clock_offset(
             take.start_time, take.start_time + take.duration_s, c, verify_window_s
         )
         and not anothers(c)
-        for _diff, gap, _index in _fitting_segments(take, c, segments_of(c.path))
+        for _diff, gap, index in _fitting_segments(take, c, segments_of(c.path))
         if abs(gap) <= verify_window_s
     ]
-
-    def agreeing(gap: float) -> int:
-        return len({n for n, g in gaps if abs(g - gap) <= _CAPTURE_START_TOLERANCE_S})
-
     if not gaps:
         return None
-    return max((gap for _n, gap in gaps), key=lambda g: (agreeing(g), -abs(g)))
+
+    def agreeing(gap: float) -> int:
+        return len(
+            {n for n, g, *_ in gaps if abs(g - gap) <= _CAPTURE_START_TOLERANCE_S}
+        )
+
+    n, best, sync, index = max(gaps, key=lambda g: (agreeing(g[1]), -abs(g[1])))
+    if agreeing(best) > 1 or abs(best) < takes[n].duration_s:
+        return best
+    segment = segments_of(sync.path)[index]
+    mine = [sync] + [
+        c for c in candidates if c.kind == "image" and _starts_capture(c, sync, segment)
+    ]
+    unsure.update(c.path.resolve() for c in mine)
+    log.warning(
+        "2P: no 2P data started with %s, but a capture of its length did %.0f s %s "
+        "(%s). It may be another take's. If the clocks of this computer and the 2P PC "
+        "are that far apart, the two are paired once a second take shows the same",
+        takes[n].folder,
+        abs(best),
+        "later" if best > 0 else "earlier",
+        ", ".join(c.path.name for c in mine),
+    )
+    return None
 
 
 def started_with(
@@ -929,7 +976,7 @@ def started_with(
     the take, or is a ThorSync episode that was running then.
     """
     if folder.start_time > take.start_time + gap_s:
-        return False
+        return take.running
     if folder.start_time >= take.start_time - gap_s:
         return True
     return (
@@ -970,7 +1017,9 @@ def _match_batch(
                 if abs(gap) <= start_gap_s and (c.path, index) not in claimed_segments
             ]
         if ranked:
-            ranked.sort(key=lambda r: (r[0], r[1]))
+            # Two takes can start within START_GAP_S: a capture that started with
+            # this one goes before an exact count that did not.
+            ranked.sort(key=lambda r: (r[1] > match_window_s, r[0], r[1]))
             best_diff, best_gap, best_folder, best_idx = ranked[0]
             # Ambiguous when another folder fits the pulse count equally well and
             # starts about as close: the start gap then barely decided.
@@ -1019,6 +1068,25 @@ def _match_batch(
                     )
                 )
                 claimed_folders.add(best_image.path)
+            else:
+                begun = [
+                    (abs(_segment_start(best_folder, segment) - c.start_time), c)
+                    for c in candidates
+                    if c.kind == "image"
+                    and c.path not in claimed_folders
+                    and _starts_capture(c, best_folder, segment)
+                ]
+                if begun:
+                    _gap, image = min(begun, key=lambda b: b[0])
+                    matches.append(
+                        TwoPhotonMatch(
+                            folder=image,
+                            gap_s=_start_gap_seconds(take.start_time, image),
+                            ambiguous=len(begun) > 1,
+                            end_gap_s=_end_gap_seconds(take_end, image),
+                        )
+                    )
+                    claimed_folders.add(image.path)
 
         resolved_kinds = {m.folder.kind for m in matches}
         # An episode all of whose captures are taken has nothing for this take.
