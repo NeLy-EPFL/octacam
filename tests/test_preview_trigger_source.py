@@ -187,6 +187,27 @@ def test_non_managed_preview_disarms_driving_plugin(make_controller):
     assert plugin.preview_stops == 1
 
 
+@pytest.mark.parametrize(
+    ("source", "preview"),
+    [("managed", "auto"), ("managed", "free_running"), ("software", "auto")],
+)
+def test_the_preview_keeps_its_clock_through_a_size_edit(
+    make_controller, source, preview
+):
+    controller, system = make_controller(source, preview, driving=True)
+    controller.start_preview()
+    camera = system.camera_at(0)
+
+    # Both ways a camera restarts its preview around a write it locks mid-grab.
+    for edit in (
+        lambda: controller.set_camera_feature(0, "Height", 32),
+        lambda: camera._run_stopped(lambda: None),
+    ):
+        edit()
+        camera.preview_timestamps.clear()
+        wait_until(lambda: len(camera.preview_timestamps) >= 5)
+
+
 def test_switching_preview_source_live_rearms(make_controller):
     controller, system = make_controller(trigger_source="managed", driving=True)
     plugin = _driving_plugin(controller)

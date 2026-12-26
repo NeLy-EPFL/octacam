@@ -394,6 +394,8 @@ class Camera:
         # (so the preview never shows a stale recording's counts).
         self.take: CameraTake | None = None
         self.preview_timestamps: deque[int] = deque(maxlen=PREVIEW_TIMESTAMPS_MAX)
+        # The clock of the latest preview, for a restart around a grab-locked write.
+        self._preview_as: tuple[str, float | None] = ("software", None)
         self._stop_flag = threading.Event()
         # Serializes external node access (read/set/save and the W/H grab
         # cycle) against itself; the preview loop stays lock-free.
@@ -502,7 +504,7 @@ class Camera:
                 np.zeros((self.height, self.width), dtype=np.uint8)
             )
             if was_grabbing:
-                self.start_preview()
+                self.start_preview(*self._preview_as)
             if error is not None:
                 raise error
 
@@ -597,7 +599,7 @@ class Camera:
             fn()
         finally:
             if was_grabbing:
-                self.start_preview()
+                self.start_preview(*self._preview_as)
 
     def _write_feature_stopped(self, name: str, value: object) -> None:
         """Write a node the backend locks mid-grab, cycling the preview around it."""
@@ -697,6 +699,7 @@ class Camera:
         drive). `"managed"`: hardware-trigger mode, clocked by a trigger plugin.
         """
         self._stop_flag.clear()
+        self._preview_as = (mode, fps)
         if not self._backend.is_open():
             return
         if mode == "free_running":
