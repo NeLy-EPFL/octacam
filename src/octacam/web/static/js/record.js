@@ -67,19 +67,19 @@ function trimNum(v) {
 }
 
 // How each kind of input shows a server value (one of its type) and reads an
-// edit.
+// edit (`current`, the server's value, for a blank number).
 const KINDS = {
   number: {
     accepts: (v) => typeof v === "number",
     show: (input, v) => (input.value = trimNum(v)),
-    read: (input) => clampInput(input),
+    read: (input, current) => clampInput(input, current),
   },
   // Clamped and rounded, and written back: the server rejects a non-integer.
   int: {
     accepts: (v) => typeof v === "number",
     show: (input, v) => (input.value = trimNum(v)),
-    read: (input) => {
-      const v = Math.round(clampInput(input));
+    read: (input, current) => {
+      const v = Math.round(clampInput(input, current));
       input.value = String(v);
       return v;
     },
@@ -212,7 +212,7 @@ export class RecordTab {
     this._fields = FIELDS.map(([key, id, kind]) => {
       const input = document.getElementById(id);
       input.addEventListener("change", () =>
-        this._put({ [key]: KINDS[kind].read(input) }, [input])
+        this._put({ [key]: KINDS[kind].read(input, this.settings?.[key]) }, [input])
       );
       return { key, input, kind: KINDS[kind] };
     });
@@ -249,7 +249,12 @@ export class RecordTab {
     });
     this.maxNvencSessions.addEventListener("change", () =>
       this._put(
-        { max_nvenc_sessions: KINDS.int.read(this.maxNvencSessions) },
+        {
+          max_nvenc_sessions: KINDS.int.read(
+            this.maxNvencSessions,
+            this.settings?.max_nvenc_sessions ?? this._nvencCaps?.max_sessions
+          ),
+        },
         [this.maxNvencSessions]
       )
     );
@@ -586,8 +591,8 @@ export class RecordTab {
   // ------------------------------------------------------ UI -> server
 
   _commitDuration() {
-    const v = clampInput(this.durationValue);
     const factor = Number(this.durationUnit.value) || 1;
+    const v = clampInput(this.durationValue, this.settings?.duration_s / factor);
     this._put({ duration_s: v * factor }, [
       this.durationValue,
       this.durationUnit,

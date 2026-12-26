@@ -39,11 +39,13 @@ export function clamp(value, lo, hi) {
 }
 
 // Clamp a number input to its min/max attributes; returns the clamped value
-// and writes it back if it changed.
-export function clampInput(input) {
+// and writes it back if it changed. A blank one gets `fallback`: the value in
+// force, by default the one the page was made with.
+export function clampInput(input, fallback = parseFloat(input.defaultValue)) {
   let v = parseFloat(input.value);
   const lo = input.min !== "" ? parseFloat(input.min) : -Infinity;
   const hi = input.max !== "" ? parseFloat(input.max) : Infinity;
+  if (!Number.isFinite(v)) v = fallback;
   if (!Number.isFinite(v)) v = Number.isFinite(lo) ? lo : 0;
   const c = clamp(v, lo, hi);
   if (String(c) !== input.value) input.value = c;

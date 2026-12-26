@@ -432,7 +432,7 @@ export default class TriggerboxTab extends SerialTab {
         this._queueDim(pin, parseFloat(range.value));
       });
       number.addEventListener("change", () => {
-        const value = clampInput(number);
+        const value = clampInput(number, Number(range.value));
         range.value = value;
         this._queueDim(pin, value);
       });

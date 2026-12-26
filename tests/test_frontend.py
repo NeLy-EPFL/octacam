@@ -3011,3 +3011,20 @@ def test_a_take_is_readable_and_stopped_from_any_tab(live, browser):
     page.wait_for_selector("#conn-state.online")
     assert page.text_content("#take-note") == note
     page.close()
+
+
+def test_a_blank_number_goes_back_to_the_value_in_force(live, browser):
+    rig = live(fps=30.0, duration_s=90.0)
+    page = _open(browser, rig)
+    page.select_option("#duration-unit", "60")
+    for field, shown in (("#fps", "30"), ("#duration-value", "1.5")):
+        page.fill(field, "")
+        page.press(field, "Tab")
+        page.wait_for_function(
+            "([id, v]) => document.querySelector(id).value === v", arg=[field, shown]
+        )
+    page.fill("#fps", "0.05")  # a slow time-lapse is a value like any other
+    page.press("#fps", "Tab")
+    wait_until(lambda: rig.controller.get_settings().fps == 0.05)
+    assert rig.controller.get_settings().duration_s == 90.0
+    page.close()
