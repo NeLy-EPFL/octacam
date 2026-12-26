@@ -228,7 +228,7 @@ export class RecordTab {
     this._fields = FIELDS.map(([key, id, kind]) => {
       const input = document.getElementById(id);
       input.addEventListener("change", () =>
-        this._put({ [key]: KINDS[kind].read(input, this.settings?.[key]) }, [input])
+        this._put({ [key]: KINDS[kind].read(input, this.settings?.[key]) })
       );
       return { key, input, kind: KINDS[kind] };
     });
@@ -253,7 +253,7 @@ export class RecordTab {
       const auto = this.nvencAuto.checked;
       this.maxNvencSessions.disabled = auto;
       if (auto) {
-        this._put({ max_nvenc_sessions: null }, [this.nvencAuto]);
+        this._put({ max_nvenc_sessions: null });
         return;
       }
       const v =
@@ -261,18 +261,15 @@ export class RecordTab {
           ? (this._nvencCaps?.max_sessions ?? 1)
           : KINDS.int.read(this.maxNvencSessions);
       this.maxNvencSessions.value = String(v);
-      this._put({ max_nvenc_sessions: v }, [this.nvencAuto, this.maxNvencSessions]);
+      this._put({ max_nvenc_sessions: v });
     });
     this.maxNvencSessions.addEventListener("change", () =>
-      this._put(
-        {
-          max_nvenc_sessions: KINDS.int.read(
-            this.maxNvencSessions,
-            this.settings?.max_nvenc_sessions ?? this._nvencCaps?.max_sessions
-          ),
-        },
-        [this.maxNvencSessions]
-      )
+      this._put({
+        max_nvenc_sessions: KINDS.int.read(
+          this.maxNvencSessions,
+          this.settings?.max_nvenc_sessions ?? this._nvencCaps?.max_sessions
+        ),
+      })
     );
     this.button.addEventListener("click", () => this._onButton());
     this._initSections();
@@ -306,12 +303,12 @@ export class RecordTab {
     this.trigger.querySelector('option[value="managed"]').disabled = false;
   }
 
-  // Never overwrite an input that holds an edit not committed yet, unless it is
-  // listed in `force` (the input that originated the change). One that only has the
+  // Never overwrite an input that holds an edit not committed yet: the answer to one
+  // edit may come while the next is typed in the same field. One that only has the
   // focus shows what another browser set: a start from it would use that.
-  applySettings(s, force = []) {
+  applySettings(s) {
     this.settings = s;
-    const canSet = (input) => force.includes(input) || this.typing !== input;
+    const canSet = (input) => this.typing !== input;
     // The server may promote external to "managed"; the option must be enabled.
     if (s.trigger_source === "managed") this._enableManagedOption();
     for (const { key, input, kind } of this._fields) {
@@ -616,10 +613,7 @@ export class RecordTab {
   _commitDuration() {
     const factor = Number(this.durationUnit.value) || 1;
     const v = clampInput(this.durationValue, this.settings?.duration_s / factor);
-    this._put({ duration_s: v * factor }, [
-      this.durationValue,
-      this.durationUnit,
-    ]);
+    this._put({ duration_s: v * factor });
   }
 
   // A unit change re-expresses the same duration (20 s -> 0.333 min) and sends
@@ -646,7 +640,7 @@ export class RecordTab {
   async _commitRecordDir() {
     const path = this.recordDir.value.trim();
     if (this.settings && path === this.settings.record_directory) return;
-    const ok = await this._put({ record_directory: path }, [this.recordDir]);
+    const ok = await this._put({ record_directory: path });
     if (ok) this._validateRecordDir();
   }
 
@@ -680,13 +674,13 @@ export class RecordTab {
     }
     const rel = `${p.experiment}/${p.fly}/${p.take}`;
     if (this.settings && rel === this.settings.relative_directory) return;
-    this._put({ relative_directory: rel }, Object.values(this.takeParts));
+    this._put({ relative_directory: rel });
   }
 
   _commitRelativeDir() {
     const rel = this.relativeDir.value.trim();
     if (this.settings && rel === this.settings.relative_directory) return;
-    this._put({ relative_directory: rel }, [this.relativeDir]);
+    this._put({ relative_directory: rel });
   }
 
   // Non-fatal on failure: telemetry keeps disk free up to date.
@@ -701,13 +695,13 @@ export class RecordTab {
     }
   }
 
-  async _put(partial, force = []) {
+  async _put(partial) {
     const s = await request("PUT", "/api/settings", partial, {
       action: "Settings update",
       notify: this.notify,
     });
-    if (s) this.applySettings(s, force);
-    else if (this.settings) this.applySettings(this.settings, force); // revert
+    if (s) this.applySettings(s);
+    else if (this.settings) this.applySettings(this.settings); // revert
     return Boolean(s);
   }
 

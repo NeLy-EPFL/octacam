@@ -3253,6 +3253,26 @@ def test_a_blank_number_goes_back_to_the_value_in_force(live, browser):
     page.close()
 
 
+def test_a_late_answer_does_not_overwrite_the_next_edit(live, browser):
+    rig = live(fps=30.0)
+    page = _open(browser, rig)
+    held = []
+    page.route("**/api/settings", held.append)
+    page.fill("#fps", "40")
+    with page.expect_request("**/api/settings"):
+        page.press("#fps", "Enter")
+    page.fill("#fps", "50")  # typed before the server answered
+    with page.expect_response("**/api/settings") as answer:
+        held[0].continue_()
+    assert answer.value.json()["fps"] == 40.0
+    page.wait_for_timeout(50)
+    assert page.input_value("#fps") == "50"
+    page.unroute("**/api/settings")
+    page.press("#fps", "Tab")
+    wait_until(lambda: rig.controller.get_settings().fps == 50.0)
+    page.close()
+
+
 def test_camera_settings_follow_the_lock_of_a_take(live, browser):
     rig = live()
     page = _open(browser, rig)

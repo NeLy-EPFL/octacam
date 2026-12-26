@@ -384,6 +384,8 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- A Record-tab field that you edit again right after a change no longer jumps back to
+  the first value when the server's answer comes in.
 - 2-photon: a take is paired only with 2P data that started with it. A take ThorSync did
   not record no longer gets the next take's data, which shifted the whole series by one.
   octacam measures how far the clocks of the two computers are apart and allows for it,
