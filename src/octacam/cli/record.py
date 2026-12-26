@@ -96,16 +96,21 @@ def _drive_record_progress(controller, duration_s: float) -> None:
 
     from rich.progress import BarColumn, Progress, TextColumn, TimeRemainingColumn
 
-    with Progress(
+    progress = Progress(
         TextColumn("[progress.description]{task.description}"),
         BarColumn(),
         TimeRemainingColumn(),
         console=stderr_console(),
         transient=True,
-    ) as progress:
-        task = progress.add_task(
-            "Waiting for the first frame\N{HORIZONTAL ELLIPSIS}", total=duration_s
-        )
+    )
+    task = progress.add_task(
+        "Waiting for the first frame\N{HORIZONTAL ELLIPSIS}", total=duration_s
+    )
+    # A terminal that went away must not end the take. Only the bar's own errors are
+    # ignored: one raised in its exit would replace the KeyboardInterrupt of a signal.
+    with contextlib.suppress(OSError):
+        progress.start()
+    try:
         while controller.recording_active:
             snap = controller.snapshot()
             state = snap["state"]
@@ -142,6 +147,9 @@ def _drive_record_progress(controller, duration_s: float) -> None:
                 )
             time.sleep(poll)
         progress.update(task, completed=duration_s)
+    finally:
+        with contextlib.suppress(OSError):
+            progress.stop()
 
 
 @command
@@ -349,9 +357,7 @@ def record(
                     else ""
                 )
                 sys.exit(f"Failed to start recording: {result.message}{hint}")
-            # A terminal that went away must not end the take.
-            with contextlib.suppress(OSError):
-                _drive_record_progress(controller, settings.duration_s)
+            _drive_record_progress(controller, settings.duration_s)
             controller.join()
         finally:
             hold_signals()

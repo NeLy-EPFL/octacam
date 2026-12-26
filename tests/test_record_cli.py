@@ -5,7 +5,6 @@ recording summary on disk, and what happens on an incomplete rig or an existing
 take. A take is 20 software-triggered pulses of small raw frames.
 """
 
-import errno
 import json
 import re
 import shutil
@@ -14,7 +13,6 @@ import pytest
 from typer.testing import CliRunner
 
 from octacam.cli import app
-from octacam.cli import record as record_module
 
 SERIALS = ["FAKE-0", "FAKE-1"]
 FPS = 50.0
@@ -181,19 +179,6 @@ def test_record_fails_when_a_camera_records_nothing(tmp_path, monkeypatch):
     assert any(
         "FAKE-1 did not start recording" in w for w in summary["sync"]["warnings"]
     )
-
-
-def test_a_failing_progress_display_does_not_end_the_take(tmp_path, monkeypatch):
-    # What the bar raises once its terminal window is closed.
-    def closed(*_args):
-        raise OSError(errno.EIO, "Input/output error")
-
-    monkeypatch.setattr(record_module, "_drive_record_progress", closed)
-    result = _record(_rig(tmp_path))
-    assert result.exit_code == 0, result.output
-    summary = _summary(tmp_path / "data" / "001")
-    assert summary["completed"] is True
-    assert [c["frames"] for c in summary["cameras"]] == [PULSES, PULSES]
 
 
 @pytest.mark.parametrize("option", ["--fps", "--duration"])

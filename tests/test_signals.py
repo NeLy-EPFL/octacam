@@ -161,6 +161,44 @@ def test_a_take_that_waits_for_its_trigger_ends_with_the_terminal(record):
     process.wait(timeout=20)
 
 
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_take_without_its_terminal_runs_on_until_a_kill(
+    tmp_path, monkeypatch, killed
+):
+    # On the closed terminal the progress bar fails with an OSError.
+    monkeypatch.setenv("OCTACAM_FAKE_CAMERAS", "FAKE-0")
+    monkeypatch.setenv("TERM", "xterm")  # rich draws no bar on a dumb one
+    rig = RIG.format(data=tmp_path / "data", duration=60 if killed else 3)
+    (tmp_path / "octacam_config.toml").write_text(rig)
+    terminal, child_side = pty.openpty()
+    process = subprocess.Popen(
+        [sys.executable, "-m", "octacam", "record", str(tmp_path)],
+        stdin=child_side,
+        stdout=child_side,
+        stderr=child_side,
+        start_new_session=True,
+    )
+    os.close(child_side)
+    try:
+        shown = b""
+        while b" frames" not in shown:
+            shown += os.read(terminal, 4096)
+        os.close(terminal)
+        process.send_signal(signal.SIGHUP)  # as the kernel does
+        if killed:
+            time.sleep(1)  # the bar has drawn on the closed terminal
+            process.terminate()
+        process.wait(timeout=20)
+    finally:
+        process.kill()
+        process.wait()
+    summary = _summary(tmp_path)
+    assert not is_provisional(summary)
+    assert summary["completed"] is not killed
+    if not killed:
+        assert summary["cameras"][0]["frames"] == 90
+
+
 def test_a_reader_of_the_log_that_goes_away_does_not_end_the_take(
     tmp_path, monkeypatch
 ):
