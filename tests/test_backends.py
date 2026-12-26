@@ -208,9 +208,14 @@ def test_only_the_spinnaker_tiers_hold_session_state():
 
 
 class _Raw:
-    """A pylon InstantCamera stand-in: a GigE camera (timestamps in ticks)."""
+    """A pylon InstantCamera stand-in: a USB camera (timestamps in ns)."""
 
-    device_class = "BaslerGigE"
+    device_class = "BaslerUsb"
+    pool = 0
+
+    @property
+    def MaxNumBuffer(self):
+        return types.SimpleNamespace(SetValue=lambda n: setattr(self, "pool", n))
 
     def GetDeviceInfo(self):
         return types.SimpleNamespace(
@@ -280,6 +285,37 @@ def test_basler_start_grab_record_stays_grabbing_when_ready(make_basler_backend)
     assert be.start_grab_record() is True
     assert be.is_grabbing() is True
     assert raw.stop_grabbing_calls == 0
+
+
+def test_basler_records_with_the_largest_pool_that_starts(make_basler_backend, caplog):
+    from pypylon import genicam
+
+    from octacam.cameras import basler
+    from octacam.cameras.base import BackendError
+
+    class ShortOfMemory(_FakeBaslerRaw):
+        fits = 20
+
+        def StartGrabbing(self, strategy):
+            if self.pool > self.fits:
+                raise genicam.GenericException("insufficient resources", "test", 0)
+            super().StartGrabbing(strategy)
+
+    raw = ShortOfMemory()
+    be = make_basler_backend(raw)
+    assert be.start_grab_record() is True
+    assert raw.pool == 16
+    assert sum("image buffers" in m for m in caplog.messages) == 2
+    be.stop_grab()
+
+    be.start_grab_preview()  # shows the newest image: the pool is not kept
+    assert raw.pool == basler.DEFAULT_BUFFERS
+    be.stop_grab()
+
+    raw.fits = 0
+    with pytest.raises(BackendError, match="insufficient resources"):
+        be.start_grab_record()
+    assert not be.is_grabbing()
 
 
 class _RaisingRetrieveRaw(_Raw):
@@ -420,12 +456,12 @@ def test_basler_failed_grab_answers_its_trigger(make_basler_backend):
 
 
 @pytest.mark.parametrize(
-    ("device_class", "stamp"), [("BaslerUsb", 111), ("BaslerGigE", None)]
+    ("device_class", "stamp"), [("BaslerUsb", 111), ("BaslerGigE", 0)]
 )
-def test_basler_only_ns_timestamps_reach_the_clock_check(
-    make_basler_backend, monkeypatch, device_class, stamp
+def test_basler_passes_on_only_timestamps_in_ns(
+    make_basler_backend, monkeypatch, caplog, device_class, stamp
 ):
-    # The stale-image check compares ns offsets; a GigE camera's count ticks.
+    # The stale-image check and the pulse tracker count ns; a GigE camera's are ticks.
     raw = _LateImageRaw([_GrabResult(timestamp=111)])
     raw.device_class = device_class
     be = make_basler_backend(raw)
@@ -433,8 +469,9 @@ def test_basler_only_ns_timestamps_reach_the_clock_check(
     monkeypatch.setattr(be.trigger, "answered", answers.append)
     be.trigger.begin_grab()
     be.trigger_once()
-    assert be.retrieve(50, lambda: True)[1] == 111
-    assert answers == [stamp]
+    assert be.retrieve(50, lambda: True)[1] == stamp
+    assert answers == [stamp or None]
+    assert ("cannot read its clock" in caplog.text) == (stamp == 0)
 
 
 class _ClosableRaw(_FakeBaslerRaw):
