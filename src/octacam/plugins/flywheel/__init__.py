@@ -120,8 +120,9 @@ class FlywheelLink(SerialLink):
     banner_prefix = _EXPECTED_BANNER
     identify_query = Command(n_steps=0, step_interval_us=_IDENTIFY_MARKER).to_bytes()
 
-    def write_command(self, command: Command) -> None:
-        self._write(command.to_bytes())
+    def write_command(self, command: Command) -> bool:
+        """Write *command*; False when it did not reach the board."""
+        return self._write(command.to_bytes())
 
     def _feed(self, chunk: bytes) -> None:
         for line in self._lines(chunk):
@@ -348,8 +349,11 @@ class FlywheelPlugin(SerialPlugin[FlywheelLink]):
 
     def on_first_frame(self, params: dict | None) -> None:
         command = self._command_from(params)
-        if command is not None:
-            self._link.write_command(command)
+        if command is not None and not self._link.write_command(command):
+            self.report_error(
+                "the motor does not move: its command did not reach the board. Is it "
+                "connected?"
+            )
 
     def _command_from(self, params: dict | None) -> Command | None:
         if not params:
@@ -368,12 +372,11 @@ class FlywheelPlugin(SerialPlugin[FlywheelLink]):
 
         @router.post("/api/serial/command")
         def serial_command(payload: dict = Body(...)):
-            if not self._link.is_open:
-                raise HTTPException(503, "Serial port not available")
             command = Command.parse(payload)
             if command is None:
                 raise HTTPException(422, "Invalid stepper command")
-            self._link.write_command(command)
+            if not self._link.write_command(command):
+                raise HTTPException(503, "The board did not take the command")
             return {"status": "ok"}
 
         return router
