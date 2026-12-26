@@ -324,7 +324,7 @@ export default class TriggerboxTab extends SerialTab {
         `<div class="tb-light-card">
            <div class="tb-light-head">
              <span>Channel ${ch} · ${esc(l.pin)}</span>
-             <select class="tb-light-mode">${modeOpts}</select>
+             <select class="tb-light-mode" aria-label="Light ${ch} mode">${modeOpts}</select>
            </div>
            <div class="tb-light-fields"></div>
          </div>`

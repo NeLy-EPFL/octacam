@@ -1,8 +1,10 @@
 // Keyboard shortcuts: one document-level keydown listener and one binding
 // table, from which the "?" help overlay and the button-title hints are also
 // generated, so they can't drift. Invariants:
-//  - Every binding goes through suppressed(): no shortcut fires while a text
-//    field, <select> or contenteditable has focus, or while a modal is open.
+//  - Every binding goes through suppressed(): no bare key fires while a text
+//    field, <select> or contenteditable has focus, and nothing while a modal is
+//    open (a tile's name field keeps its keys to itself). A Ctrl/Cmd binding
+//    leaves the field first, which commits it, and then acts.
 //  - No binding uses a bare Enter / Escape / Tab (the fields and modals own them).
 //  - Actions click the real control or call the real grid method, so its
 //    gating (`disabled`), labels and confirms apply unchanged.
@@ -138,16 +140,19 @@ export function initShortcuts({ grid, tabs }) {
     b.when === tab ||
     (b.when === "plugin" && activeButton()?.dataset.plugin !== undefined);
 
+  // The binding of a key press in the active tab, or undefined.
+  const bindingFor = (e) => {
+    const s = keySig(e);
+    const tab = activeTab();
+    return ordered.find((b) => b.sigs.includes(s) && contextMatches(b, tab));
+  };
+
+  // Where keys are text. Checkboxes and radio buttons take none that is bound.
+  const TYPING =
+    "input:not([type=checkbox], [type=radio]), select, textarea, [contenteditable]";
+
   function suppressed(e) {
     if (e.isComposing) return true;
-    const t = e.target;
-    if (
-      t &&
-      (t.isContentEditable ||
-        (t.closest && t.closest("input, select, textarea, [contenteditable]")))
-    ) {
-      return true;
-    }
     // An open modal owns the keyboard (each guards its own Escape). Found by
     // class, not by id, so a new modal can't be missed: with focus on a modal's
     // <button>, Ctrl+Enter would otherwise start a recording behind it. The
@@ -155,20 +160,18 @@ export function initShortcuts({ grid, tabs }) {
     for (const m of document.querySelectorAll(".modal")) {
       if (!m.classList.contains("hidden")) return true;
     }
+    const field = e.target?.closest?.(TYPING);
+    if (!field) return false;
+    if (!(e.ctrlKey || e.metaKey) || !bindingFor(e)) return true;
+    field.blur();
     return false;
   }
 
   function dispatch(e) {
-    const s = keySig(e);
-    const tab = activeTab();
-    for (const b of ordered) {
-      if (b.sigs.includes(s) && contextMatches(b, tab)) {
-        e.preventDefault();
-        b.run();
-        return true;
-      }
-    }
-    return false;
+    const binding = bindingFor(e);
+    if (!binding) return;
+    e.preventDefault();
+    binding.run();
   }
 
   // ---- help overlay ----

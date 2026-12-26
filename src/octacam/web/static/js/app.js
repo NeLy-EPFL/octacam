@@ -96,17 +96,20 @@ async function main() {
   function sendViewNow() {
     viewRaf = 0;
     if (!grid) return;
-    const cameras = grid.getViewSpec();
+    // A hidden tab asks for no frames: encoding them costs the rig as much.
+    const cameras = document.hidden ? grid.pausedViewSpec() : grid.getViewSpec();
     const json = JSON.stringify(cameras);
     if (json === lastViewJson) return;
     if (conn.send({ type: "view", cameras })) lastViewJson = json;
   }
   function scheduleViewSend() {
-    if (!viewRaf) viewRaf = requestAnimationFrame(sendViewNow);
+    if (document.hidden) sendViewNow(); // no animation frame runs there
+    else if (!viewRaf) viewRaf = requestAnimationFrame(sendViewNow);
   }
   // devicePixelRatio can change (browser zoom, another monitor) with no
   // element resize.
   window.addEventListener("resize", scheduleViewSend);
+  document.addEventListener("visibilitychange", sendViewNow);
 
   let record = null;
   const notify = (level, message) => {

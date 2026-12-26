@@ -25,6 +25,7 @@ import http.server
 import json
 import socketserver
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -3028,3 +3029,122 @@ def test_a_blank_number_goes_back_to_the_value_in_force(live, browser):
     wait_until(lambda: rig.controller.get_settings().fps == 0.05)
     assert rig.controller.get_settings().duration_s == 90.0
     page.close()
+
+
+def test_camera_settings_follow_the_lock_of_a_take(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    _click(page, "[data-tab=camera]")
+    page.wait_for_selector(".cam-feat")
+    exposure = "[data-feature=ExposureTime] input"
+    assert page.is_enabled(exposure)
+    # Its name labels it, for a screen reader and for a click.
+    assert page.get_by_label(page.text_content("[data-feature=ExposureTime] label"))
+    page.focus(exposure)
+    page.keyboard.press("Control+Enter")
+    page.wait_for_selector(f"{exposure}:disabled")
+    page.focus("#cam-filter")
+    rig.controller.stop_recording()
+    page.wait_for_selector(f"{exposure}:enabled")
+    assert page.evaluate("() => document.activeElement.id") == "cam-filter"
+
+    page.wait_for_selector("#record-button.start:enabled", state="attached")
+    page.keyboard.press("Control+Enter")
+    page.wait_for_selector(f"{exposure}:disabled")
+    page.click("#grid .tile:nth-child(2) .tile-title")  # drawn during the take
+    page.wait_for_selector(f"{exposure}:disabled")
+    page.click("#take-stop")
+    page.wait_for_selector(f"{exposure}:enabled")
+    page.close()
+
+
+def test_ctrl_enter_commits_the_field_and_starts_with_its_value(live, browser):
+    rig = live(duration_s=60.0)
+    page = _open(browser, rig)
+
+    def late(route):
+        time.sleep(0.3)  # the start would overtake it
+        route.continue_()
+
+    page.route("**/api/settings", late)
+    page.fill("#duration-value", "45")
+    page.keyboard.press("5")  # typed: a tab's shortcut elsewhere
+    page.keyboard.press("Control+Enter")
+    wait_until(lambda: page.wait_for_timeout(50) or rig.controller.recording_active)
+    assert rig.controller.get_settings().duration_s == 455.0
+    page.click("#take-stop")
+    page.wait_for_selector("#record-button.start:enabled")
+
+    # A change that is refused holds the start.
+    page.unroute("**/api/settings")
+    page.route("**/api/settings", lambda route: route.fulfill(status=500))
+    page.fill("#duration-value", "30")
+    page.keyboard.press("Control+Enter")
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent.includes('Start cancel')"
+    )
+    assert not rig.controller.recording_active
+    page.close()
+
+
+def test_shortcuts_work_from_a_checkbox_but_not_from_a_tiles_name(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    page.dblclick("#grid .tile-name")
+    page.wait_for_selector(".tile-name-edit")
+    page.keyboard.press("Control+Enter")  # Enter is the name's
+    page.wait_for_timeout(300)
+    assert rig.controller.state == "preview"
+    page.click("[data-tab=view]")
+    page.focus("#display-cross")
+    page.keyboard.press("1")
+    assert "active" in page.get_attribute("[data-tab=record]", "class")
+    page.close()
+
+
+def test_a_hidden_tab_asks_for_no_frames(stubbed):
+    page = stubbed()
+    page.evaluate(
+        """() => {
+          window.__sent = [];
+          WebSocket.prototype.send = (text) => window.__sent.push(JSON.parse(text));
+          window.__hide = (hidden) => {
+            Object.defineProperty(
+              document, 'hidden', {value: hidden, configurable: true});
+            document.dispatchEvent(new Event('visibilitychange'));
+          };
+        }"""
+    )
+
+    def wanted(hidden: bool) -> list[bool]:
+        page.evaluate("(hidden) => window.__hide(hidden)", hidden)
+        sent = page.evaluate("() => window.__sent.at(-1)")
+        assert sent["type"] == "view"
+        return [view["want"] for view in sent["cameras"].values()]
+
+    assert wanted(True) == [False, False]
+    assert wanted(False) == [True, True]
+
+
+def test_escape_closes_only_the_top_dialog(page):
+    page.evaluate(
+        """async () => {
+          const { el, Modal } = await import('/js/util.js');
+          window.modals = ['lower', 'upper'].map((id) => {
+            const overlay = el('div', 'modal hidden');
+            overlay.id = id;
+            const card = el('div', 'modal-card');
+            card.append(el('button', null, id));
+            overlay.append(card);
+            document.body.append(overlay);
+            const modal = new Modal(overlay);
+            modal.open();
+            return modal;
+          });
+        }"""
+    )
+    shown = "() => window.modals.map((m) => m.isOpen)"
+    page.keyboard.press("Escape")
+    assert page.evaluate(shown) == [True, False]
+    page.keyboard.press("Escape")
+    assert page.evaluate(shown) == [False, False]

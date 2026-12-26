@@ -1,6 +1,16 @@
 // Record tab: settings inputs, start/stop button state machine, status line.
 
-import { api, clamp, clampInput, el, formatBytes, formatHMS, request, store } from "./util.js";
+import {
+  api,
+  clamp,
+  clampInput,
+  el,
+  formatBytes,
+  formatHMS,
+  request,
+  settingsSaved,
+  store,
+} from "./util.js";
 
 const BUSY_STATES = new Set(["waiting", "recording", "finishing"]);
 const RANK = { error: 0, warning: 1, info: 2 };
@@ -709,6 +719,11 @@ export class RecordTab {
   }
 
   async _start() {
+    // A field left by this click or shortcut commits now: the take is to use it.
+    if (!(await settingsSaved())) {
+      this.notify("error", "Start cancelled: the last change was not taken");
+      return;
+    }
     // Recording alongside a still-running processing step (a grid encode,
     // a transfer) shares the workstation with it: ask first.
     const busy = this.backgroundJobWarning?.();

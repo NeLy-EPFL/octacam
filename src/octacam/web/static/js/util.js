@@ -84,7 +84,13 @@ export function sleep(ms) {
 
 // A .modal overlay: open() shows it, moves focus into its card and traps Tab
 // there; close() hides it and gives focus back to the opener. A backdrop click
-// or Escape calls dismiss(), which a subclass overrides to resolve a choice.
+// or Escape calls dismiss(), which a subclass overrides to resolve a choice; with
+// one modal over another, Escape reaches the top one only.
+const openModals = [];
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") openModals.at(-1)?.dismiss();
+});
+
 export class Modal {
   constructor(overlay) {
     this.overlay = overlay;
@@ -107,9 +113,6 @@ export class Modal {
     overlay.addEventListener("click", (e) => {
       if (e.target === overlay) this.dismiss();
     });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this.isOpen) this.dismiss();
-    });
   }
 
   get isOpen() {
@@ -130,6 +133,7 @@ export class Modal {
   open(first) {
     if (this.isOpen) return;
     this.overlay.classList.remove("hidden");
+    openModals.push(this);
     this.opener = document.activeElement;
     this.card.addEventListener("keydown", this._trapTab);
     (first || this._focusable()[0] || this.card).focus();
@@ -138,6 +142,7 @@ export class Modal {
   close() {
     if (!this.isOpen) return;
     this.overlay.classList.add("hidden");
+    openModals.splice(openModals.indexOf(this), 1);
     this.card.removeEventListener("keydown", this._trapTab);
     const opener = this.opener;
     this.opener = null;
@@ -149,10 +154,29 @@ export class Modal {
   }
 }
 
+// The settings changes on their way to the server (see settingsSaved).
+const pendingChanges = new Set();
+
+// Once every settings change sent so far is answered: whether all were taken.
+export async function settingsSaved() {
+  const answers = await Promise.allSettled([...pendingChanges]);
+  return answers.every((a) => a.status === "fulfilled" && a.value.ok);
+}
+
 // fetch wrapper: returns {ok, status, data} where data is the parsed JSON
 // body (or null). Network errors, and no answer within `timeoutMs` when given,
 // propagate as exceptions.
-export async function api(method, url, body, { timeoutMs } = {}) {
+export function api(method, url, body, options) {
+  const answer = send(method, url, body, options);
+  if (method === "PUT" || url === "/api/users/select") {
+    pendingChanges.add(answer);
+    const done = () => pendingChanges.delete(answer);
+    answer.then(done, done);
+  }
+  return answer;
+}
+
+async function send(method, url, body, { timeoutMs } = {}) {
   const opts = { method };
   if (timeoutMs) opts.signal = AbortSignal.timeout(timeoutMs);
   if (body !== undefined) {

@@ -571,6 +571,10 @@ export class CameraGrid {
   // Per-camera request for the server: want=false behind another tile's
   // maximized window; a zoomed tile asks for a crop of its visible region at
   // the tile's resolution; otherwise the whole frame at tile size × dpr × zoom.
+  pausedViewSpec() {
+    return Object.fromEntries(this.tiles.map((t) => [t.index, { want: false }]));
+  }
+
   getViewSpec() {
     const anyMax = this.tiles.some((t) => t.maximized);
     const dpr = window.devicePixelRatio || 1;

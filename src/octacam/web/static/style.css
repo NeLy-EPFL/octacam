@@ -13,6 +13,7 @@
   --red: #e5534b;
   --amber: #d4a72c;
   --lime: #00ff00;
+  --tile-text: #a9b3be; /* small, and also on --selected-bg */
   --selected-bg: #20354e; /* tinted title bar of the selected tile */
   --video-bg: #151a21; /* faint blue letterbox so an all-black frame's window
                           shape stays visible against the black page */
@@ -34,6 +35,7 @@
   --green: #1a7f37;
   --red: #cf222e;
   --amber: #845800;
+  --tile-text: #5b6571;
   --selected-bg: #dbe7fb;
   --video-bg: #fff;
 }
@@ -320,7 +322,7 @@ body:has(#take-bar.live) #update-banner { display: none; }
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  color: var(--text-dim);
+  color: var(--tile-text);
 }
 
 .tile.rec .tile-name::before {
@@ -353,7 +355,7 @@ body:has(#take-bar.live) #update-banner { display: none; }
   font-family: ui-monospace, "SF Mono", Consolas, monospace;
 }
 
-.tile-fps { color: var(--text-dim); }
+.tile-fps { color: var(--tile-text); }
 .tile-dropped { color: var(--red); }
 
 .tile-body {
@@ -1115,53 +1117,6 @@ details.adv-group[open] > summary.adv-group-head { margin-bottom: 6px; }
   font-weight: 500;
   color: var(--text-dim);
   margin-bottom: 6px;
-}
-
-/* Compact on/off switch (the Advanced-options toggle). The real checkbox is
-   invisible but covers the track so clicks/keyboard toggles work natively. */
-.switch {
-  position: relative;
-  flex: none;
-  display: inline-block;
-  width: 34px;
-  height: 18px;
-}
-.switch input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  opacity: 0;
-  cursor: pointer;
-}
-.switch-track {
-  display: block;
-  width: 100%;
-  height: 100%;
-  background: var(--border);
-  border-radius: 999px;
-  transition: background 0.15s ease;
-}
-.switch-thumb {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  transition: transform 0.15s ease, background 0.15s ease;
-}
-.switch input:checked + .switch-track { background: var(--accent); }
-.switch input:checked + .switch-track .switch-thumb {
-  transform: translateX(16px);
-  background: #fff;
-}
-.switch input:focus-visible + .switch-track {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 #camera-status {
