@@ -6,7 +6,7 @@ the monitor thread, the start and preview hooks off the controller lock.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
 if TYPE_CHECKING:
@@ -45,6 +45,11 @@ class Plugin:
 
     def broadcast(self, topic: str, payload: dict, /) -> None:
         """Push `payload` to every GUI client as `topic`; a no-op until attached."""
+
+    # Every option the plugin reads, here or while processing, with the keys of its
+    # tables ({"cameras": ["pin", "pulse_us"], "baud": ()}): any other key is warned
+    # about. None: not checked.
+    known_options: ClassVar[Mapping[str, Iterable[str]] | None] = None
 
     # Options a user can set for themselves (`[users.MD.<name>]`), as
     # {option: "label shown when adding a user"}: paths like their own data

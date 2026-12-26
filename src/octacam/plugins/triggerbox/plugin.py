@@ -36,8 +36,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from pathlib import Path
+from typing import ClassVar
 
 from octacam import firmware as fw
 from octacam.plugins.serial import SerialPlugin
@@ -228,6 +229,23 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
     reconnect_path = "/api/triggerbox/reconnect"
     state_topic = "triggerbox_state"
     recover_silent = True
+    known_options: ClassVar = {
+        "device": (),
+        "baud": (),
+        "auto_flash": (),
+        "default_fps": (),
+        "default_duration_ms": (),
+        "duty_percent": (),
+        "default_duty_percent": (),
+        "duty_auto": (),
+        "default_duty_auto": (),
+        "strobe_guard_us": (),
+        "cam_pulse_us": (),
+        "default_cam_pulse_us": (),
+        "cameras": [f.name for f in fields(CameraLine)],
+        "lights": [f.name for f in fields(LightChannel)],
+        "dim": ["pin", "percent"],
+    }
 
     def __init__(
         self,

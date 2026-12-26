@@ -22,8 +22,9 @@ import logging
 import struct
 import threading
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
+from typing import ClassVar
 
 from octacam import firmware as fw
 from octacam.plugins.serial import SerialLink, SerialPlugin
@@ -237,6 +238,13 @@ class FlywheelPlugin(SerialPlugin[FlywheelLink]):
     )
     default_device = DEFAULT_DEVICE
     reconnect_path = "/api/serial/reconnect"
+    known_options: ClassVar = {
+        "device": (),
+        "baud": (),
+        "fqbn": (),
+        "auto_flash": (),
+        "command": [f.name for f in fields(Command)],
+    }
 
     def __init__(
         self,

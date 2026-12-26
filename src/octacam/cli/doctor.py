@@ -620,6 +620,7 @@ def _doctor_storage(report: _Report, cfg) -> None:
 
 def _doctor_plugins(report: _Report, cfg, config_dir: Path | None = None) -> None:
     from octacam import plugins as plugins_mod
+    from octacam.config import captured_warnings
     from octacam.plugins.base import NO_TRIGGER_PLUGIN
 
     report.section("Plugins")
@@ -649,6 +650,10 @@ def _doctor_plugins(report: _Report, cfg, config_dir: Path | None = None) -> Non
             report.add("ok", f"config enables {name!r} (available)")
             cls = plugins_mod.plugin_class(name)
             drives_trigger = drives_trigger or cls.generates_trigger
+            with captured_warnings() as warnings:
+                plugins_mod.warn_unknown_options(name, pc.options)
+            for warning in warnings:
+                report.add("warn", warning)
             try:
                 checks = cls.doctor(dict(pc.options), cfg, config_dir)
             except Exception as e:  # a plugin's check must not stop doctor
