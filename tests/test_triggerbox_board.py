@@ -28,6 +28,8 @@ class PtyBoard:
         tty.setraw(self._slave)
         self.device = os.ttyname(self._slave)
         self.build = build
+        self.version: int | None = PROTOCOL_VERSION
+        self.reject = ""  # answers every arm, if set
         self.log: list[str] = []
         self.running = False
         self._unplugged = threading.Event()
@@ -43,7 +45,7 @@ class PtyBoard:
     def _parse(self, data: bytes) -> bytes:
         while data:
             if data[:1] == b"?":
-                self._answer("identify", f"{BANNER} {PROTOCOL_VERSION} {self.build}")
+                self._answer("identify", f"{BANNER} {self.version} {self.build}")
                 data = data[1:]
             elif data[:1] == b"\xca":
                 self.running = False
@@ -55,8 +57,8 @@ class PtyBoard:
                     break
                 fps = int.from_bytes(data[4:6], "little")
                 duration_ms = int.from_bytes(data[6:10], "little")
-                self.running = True
-                self._answer(f"arm {fps} {duration_ms}", "R")
+                self.running = not self.reject
+                self._answer(f"arm {fps} {duration_ms}", self.reject or "R")
                 data = data[size:]
         return data
 

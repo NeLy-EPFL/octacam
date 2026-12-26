@@ -20,6 +20,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("octacam")
 
+NO_TRIGGER_PLUGIN = (
+    'trigger_source is "managed", but no plugin that sends the trigger is loaded: add '
+    'a [[plugins]] entry with name = "triggerbox" to octacam_config.toml, or choose '
+    "another trigger source"
+)
+
 
 class Plugin:
     """The hooks the core calls, all no-ops by default. A hook's `params` is
@@ -120,6 +126,13 @@ class Plugin:
         these params. Pure: called under the controller lock.
         """
         return None
+
+    def trigger_refusal(self, params: dict | None) -> str | None:
+        """Why this plugin cannot trigger a managed take with these params, and what
+        to do about it, or None: the take is then not started. Pure: called under
+        the controller lock.
+        """
+        return None if self.is_ready() else f"{self.name} is not ready: see its tab"
 
     def prime_trigger(self, params: dict | None, pulses: int) -> bool:
         """Emit `pulses` sacrificial camera pulses, lights dark, and return once
@@ -229,6 +242,13 @@ class PluginManager:
         if plugin is None:
             return None
         return self._call(plugin, plugin.trigger_train, self._slice(plugin, params))
+
+    def trigger_refusal(self, params: dict | None) -> str | None:
+        """Why no plugin can trigger a managed take (`Plugin.trigger_refusal`)."""
+        plugin = self.trigger_plugin()
+        if plugin is None:
+            return NO_TRIGGER_PLUGIN
+        return self._call(plugin, plugin.trigger_refusal, self._slice(plugin, params))
 
     def prime_trigger(self, params: dict | None, pulses: int) -> bool:
         plugin = self.trigger_plugin()

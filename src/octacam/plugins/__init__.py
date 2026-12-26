@@ -25,6 +25,7 @@ _PLUGINS = {
     "twophoton": "octacam.plugins.twophoton:TwoPhotonPlugin",
     "triggerbox": "octacam.plugins.triggerbox.plugin:TriggerboxPlugin",
 }
+PLUGIN_NAMES = tuple(_PLUGINS)
 
 # name -> "module:app" of a plugin's typer command group, mounted as
 # `octacam <name>`. Kept apart from the plugin module so the CLI starts without

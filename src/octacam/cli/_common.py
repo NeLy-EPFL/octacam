@@ -131,10 +131,22 @@ def with_sets(config: OctacamConfig, sets: list[str] | None) -> OctacamConfig:
         raise typer.BadParameter(str(exc), param_hint="'--set'") from None
 
 
+def _known_plugins(names: list[str] | None) -> list[str] | None:
+    from octacam.plugins import PLUGIN_NAMES, canonical_name
+
+    for name in names or []:
+        if canonical_name(name) not in PLUGIN_NAMES:
+            raise typer.BadParameter(
+                f"unknown plugin {name!r}; expected one of {', '.join(PLUGIN_NAMES)}"
+            )
+    return names
+
+
 EnabledPlugins = Annotated[
     list[str] | None,
     typer.Option(
         "--plugin",
+        callback=_known_plugins,
         help="Enable a plugin (repeatable); adds to the config's `plugins` "
         "(e.g. --plugin flywheel). See `octacam doctor`.",
     ),

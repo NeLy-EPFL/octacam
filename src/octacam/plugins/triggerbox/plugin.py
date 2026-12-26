@@ -703,11 +703,43 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         self._set_state("idle")
         return True
 
+    def _link_problem(self) -> str | None:
+        """Why the board cannot be armed, and what to do about it, or None."""
+        if not self._link.is_open:
+            return (
+                f"the board on {self.device} is not connected: check its USB cable, "
+                "then press Reconnect in its tab"
+            )
+        if not self.firmware_ok:
+            return (
+                f"the firmware on {self.device} ({self.banner!r}) is incompatible with "
+                f"this octacam (TRIGGERBOX {PROTOCOL_VERSION}): flash the board from "
+                "its tab or with `octacam flash`"
+            )
+        return None
+
+    def trigger_refusal(self, params: dict | None) -> str | None:
+        problem = self._link_problem()
+        if problem is not None:
+            return f"triggerbox: {problem}"
+        if params is None:
+            return (
+                'triggerbox: "Arm with recording" is off in its tab, so nothing would '
+                "trigger the cameras: turn it on, or choose another trigger source"
+            )
+        return None
+
     def on_recording_start(self, params: dict | None) -> None:
-        """Arm the board when the start request holds a triggerbox slice."""
+        """Arm the board when the start request holds a triggerbox slice; a managed
+        take it does not start for is stopped, since no frame would come.
+        """
         self._preview_armed = False
-        if params is not None:
-            self._arm(params, recording=True)
+        if params is None or self._arm(params, recording=True):
+            return
+        controller = self.controller
+        if controller and controller.get_settings().trigger_source == "managed":
+            controller.event("error", "Recording stopped: the triggerbox did not arm")
+            controller.stop_recording(abort=True)
 
     def on_recording_stop(self, aborted: bool) -> None:
         self._link.send_cancel()  # on every end; an idle board ignores it
@@ -751,26 +783,16 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
 
     # -------------------------------------------------- arming
 
-    def _arm(self, spec: dict, *, recording: bool) -> None:
+    def _arm(self, spec: dict, *, recording: bool) -> bool:
         """Arm the board from a slice: a recording plans its finite train from
-        the slice, a preview runs until cancelled with the same packet otherwise,
-        so it strobes as the recording will.
+        the slice, a preview runs until canceled with the same packet otherwise,
+        so it strobes as the recording will. False once the failure is reported.
         """
         subject = "external-triggered cameras" if recording else "preview"
-        if not self._link.is_open:
-            self.report_error(
-                f"the board on {self.device} is not connected; {subject} will not "
-                "be triggered (cameras wait for a trigger that never fires). "
-                "Check the cable / reconnect the board."
-            )
-            return
-        if not self.firmware_ok:
-            self.report_error(
-                f"the firmware on {self.device} ({self.banner!r}) is incompatible; "
-                f"{subject} will not be triggered. Reflash arduino/triggerbox to "
-                f"TRIGGERBOX {PROTOCOL_VERSION}."
-            )
-            return
+        problem = self._link_problem()
+        if problem is not None:
+            self.report_error(f"{problem} ({subject} will not be triggered)")
+            return False
         try:
             lights = self._lights_from_spec(spec)
             auto_led_on_us = None
@@ -804,7 +826,7 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             arm.to_bytes()  # it must pack before arming is announced
         except Exception:
             log.exception("triggerbox: could not build arm packet; not arming")
-            return
+            return False
         # The board would reject the arm ('u'); this names the pins.
         dimmed = sorted({PIN_LABELS[i] for i in arm.pin_ids()} & self._dimmed_pins())
         if dimmed:
@@ -813,7 +835,7 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
                 f"refuses; {subject} will not be triggered. Dim them to 0% or move "
                 "those outputs to other pins."
             )
-            return
+            return False
         log.info(
             "triggerbox: arming %d fps for %s \N{EM DASH} %d camera line(s), %d light "
             "channel(s)",
@@ -822,11 +844,11 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             len(arm.cameras),
             len(arm.lights),
         )
-        self._send_arm(arm, subject)
+        return self._send_arm(arm, subject)
 
-    def _send_arm(self, arm: ArmSpec, subject: str) -> None:
-        """Arm and report any failure. A failed write or a missing ack, never a
-        reject, is a wedged USB link: one bus reset and re-arm.
+    def _send_arm(self, arm: ArmSpec, subject: str) -> bool:
+        """Arm and report any failure; whether the board runs. A failed write or a
+        missing ack, never a reject, is a wedged USB link: one bus reset and re-arm.
         """
         result = self._link.arm(arm)
         if result in ("write_failed", "timeout"):
@@ -847,16 +869,15 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             reason = REJECT_REASONS.get((code or "")[:1], "unknown")
             self.report_error(
                 f"{self.device} REJECTED the arm (code {code!r}: {reason}); "
-                "the board is not running \N{EM DASH} cameras will wait for a trigger "
-                "that never fires"
+                f"the board is not running, so {subject} will not be triggered"
             )
         elif result != "ok":
             self.report_error(
                 f"the board on {self.device} still did not arm after a USB-reset "
-                f"attempt \N{EM DASH} {subject} will wait for a trigger that never "
-                "fires. "
+                f"attempt, so {subject} will not be triggered. "
                 "Power-cycle or replug the board and check the cable."
             )
+        return result == "ok"
 
     def _cancel(self) -> None:
         if not self._link.cancel():

@@ -575,6 +575,11 @@ class RecordingController:
             busy = self._busy_reason()
             if busy:
                 return StartResult(StartResult.BUSY, busy)
+            # Without a trigger the cameras would wait for frames that never come.
+            if self._settings.trigger_source == "managed" and (
+                refusal := self.plugins.trigger_refusal(plugin_params)
+            ):
+                return StartResult(StartResult.ERROR, refusal)
             save_dir = Path(self._settings.save_dir)
             if save_dir.exists() and not confirm_overwrite:
                 return StartResult(

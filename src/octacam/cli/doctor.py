@@ -620,6 +620,7 @@ def _doctor_storage(report: _Report, cfg) -> None:
 
 def _doctor_plugins(report: _Report, cfg, config_dir: Path | None = None) -> None:
     from octacam import plugins as plugins_mod
+    from octacam.plugins.base import NO_TRIGGER_PLUGIN
 
     report.section("Plugins")
     infos = plugins_mod.available_plugins()
@@ -633,6 +634,7 @@ def _doctor_plugins(report: _Report, cfg, config_dir: Path | None = None) -> Non
             report.add("info", f"{info.name} \N{EM DASH} unavailable{suffix}")
     if cfg is None:
         return
+    drives_trigger = False
     for pc in cfg.plugins:
         name = plugins_mod.canonical_name(pc.name)
         info = by_name.get(name)
@@ -645,14 +647,16 @@ def _doctor_plugins(report: _Report, cfg, config_dir: Path | None = None) -> Non
             )
         else:
             report.add("ok", f"config enables {name!r} (available)")
+            cls = plugins_mod.plugin_class(name)
+            drives_trigger = drives_trigger or cls.generates_trigger
             try:
-                checks = plugins_mod.plugin_class(name).doctor(
-                    dict(pc.options), cfg, config_dir
-                )
+                checks = cls.doctor(dict(pc.options), cfg, config_dir)
             except Exception as e:  # a plugin's check must not stop doctor
                 checks = [("warn", f"{name}: its checks failed ({e})")]
             for status, text in checks:
                 report.add(status, text)
+    if cfg.record.trigger_source == "managed" and not drives_trigger:
+        report.add("error", NO_TRIGGER_PLUGIN)
 
 
 def _configured_device(pc) -> tuple[str | None, bool]:
