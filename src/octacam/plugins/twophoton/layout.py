@@ -1,10 +1,15 @@
 """Where the 2-photon module keeps its files, beside octacam's own recording
 layout (`recording_format`): the take's 2P sidecars live in its
 `octacam_recording/` info folder, the paired ThorImage/ThorSync folders under
-`<take>/2P/<name>`, and its renders next to the take's grid.
+`<take>/2P/<name>`, and its renders next to the take's grid. Also the one strict
+listing of a 2P folder's files (`list_files`).
 """
 
+import os
+import stat
 from pathlib import Path
+
+from octacam.files import is_partial
 
 # The take's 2P facts, written by the plugin when the take ends: whether it was
 # armed, synced with ThorImage, and the board's end-of-run report.
@@ -30,6 +35,40 @@ SYNCED_VIDEO_FILENAME = "synced_2p.mp4"
 LEGACY_BEHAVIOR_DIRNAME = "Behavior"
 LEGACY_RENDERINGS_DIRNAME = "Renderings"
 GRID_FILENAME = "grid.mp4"
+# Appended to a verified share folder's name before its files are deleted. A
+# delete cut short (a file open on the 2P PC) leaves a folder nothing takes for
+# an acquisition, and a later run finishes it.
+DELETING_SUFFIX = ".octacam-deleting"
+
+
+def list_files(folder: Path) -> dict[str, os.stat_result]:
+    """The stat of every file under *folder*, by relative path.
+
+    Raises OSError when any part of it cannot be read: `Path.rglob` and
+    `Path.is_file` answer "nothing there" while a share is down, which a copy or
+    a delete must never act on. A file removed meanwhile is left out.
+    """
+    files: dict[str, os.stat_result] = {}
+    todo = [""]
+    while todo:
+        prefix = todo.pop()
+        try:
+            with os.scandir(folder / prefix) as found:
+                entries = list(found)
+        except FileNotFoundError:
+            if not prefix:
+                raise
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                files[prefix + entry.name] = info
+            elif not entry.is_symlink():
+                todo.append(f"{prefix}{entry.name}/")
+    return files
 
 
 def info_file(take: Path, name: str) -> Path:
@@ -60,7 +99,9 @@ def behavior_video(take: Path) -> Path | None:
             return folder / GRID_FILENAME
     for folder in (take, take / LEGACY_BEHAVIOR_DIRNAME):
         videos = sorted(
-            p for p in folder.glob("*.mp4") if p.name != SYNCED_VIDEO_FILENAME
+            p
+            for p in folder.glob("*.mp4")
+            if p.name != SYNCED_VIDEO_FILENAME and not is_partial(p)
         )
         if videos:
             return videos[0]

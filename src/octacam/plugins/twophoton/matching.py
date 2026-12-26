@@ -1,14 +1,12 @@
 """Discover, settle-check, and pair ThorSync/ThorImage folders with octacam takes.
 
-Investigation against a real 2-photon rig found the legacy shell script's
-assumption -- a sibling `2p`/`behData` folder pair at an identical relative
-path -- no longer holds: ThorSync/ThorImage write flat, auto-incrementing
-folders (`SyncData102`, `Fly1_004`, ...) directly under an experiment
-folder on the Windows share, completely decoupled from octacam's own
-`<date>_/<Fly>/<take>` naming. A take is paired with its 2P counterpart by
-the ThorSync DAQ signals when a `SyncData` folder exists (the camera pulse
-count equals the take's frame count -- see `signals`), else by
-start time (within `match_window_s`).
+ThorSync/ThorImage write flat, auto-incrementing folders (`SyncData102`,
+`Fly1_004`, ...) directly under an experiment folder on the Windows share,
+completely decoupled from octacam's own `<date>_/<Fly>/<take>` naming. A take is
+paired with its 2P counterpart by start time, and by the ThorSync DAQ signals
+when a `SyncData` folder exists: the capture that started with the take and
+whose camera pulse count equals the take's frame count (see `signals`). The
+count alone does not name a take: a day's takes are mostly equally long.
 
 Two folder kinds are recognized, distinguished structurally rather than by a
 fixed naming scheme (ThorImage's own folder name is operator-chosen and
@@ -26,8 +24,7 @@ varies: `Fly1`, `Fly1_001`, `Test1_005`, ...):
   the directory mtime as a last-resort fallback if that's unparseable.
 
 Neither folder type has a definitive "acquisition complete" marker beyond
-mtime quiescence -- this module's `is_settled` is a direct port of the old
-script's `find_last_file_access_time` idea.
+mtime quiescence (`is_settled`).
 
 This module never touches ThorSync/ThorImage source files' *content*, is
 config-agnostic (callers resolve any `%`-templated source path before
@@ -37,19 +34,31 @@ calling in), and does not perform any file transfer itself -- see
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+import hashlib
+import logging
 import os
 import re
+import stat
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from octacam.plugins.twophoton.layout import DELETING_SUFFIX, list_files
 from octacam.plugins.twophoton.signals import (
+    EPISODE_GLOB,
+    SETTINGS_XML_FILENAME,
     CaptureSegment,
     camera_edge_diff,
     frameout_edge_diff,
     read_capture_segments,
 )
+
+log = logging.getLogger("octacam")
 
 EXPERIMENT_XML_FILENAME = "Experiment.xml"
 SYNC_FOLDER_PREFIX = "SyncData"
@@ -67,6 +76,11 @@ LATE_STOP_S = 0.5
 # 2026-10-22 Fly1/003: two ~650-frame captures 171 s apart, the wrong one
 # matching SyncData206's FrameOut count 2 edges better).
 _CAPTURE_START_TOLERANCE_S = 5.0
+# How far a take's first frame and the start of its 2P capture may lie apart, on
+# the clocks of two computers (or `match_window_s`, when that is wider): 1 to 5 s
+# on every real pair, and half a minute for clocks nobody has set in a while. A
+# capture further off is another take's, whatever its frame count.
+START_GAP_S = 30.0
 # No acquisition outlasts this (the plugin's ceiling defaults to 1 h): an
 # older start rules a folder out without reading its files' mtimes.
 _LONGEST_ACQUISITION_S = 4 * 3600.0
@@ -97,7 +111,8 @@ class TwoPhotonMatch:
     """One folder matched to a take, with enough context to audit the pairing."""
 
     folder: TwoPhotonFolder
-    # start-time gap (see _start_gap_seconds) -- the sole gating/ranking criterion
+    # How far the take's first frame and the 2P start lie apart (a ThorSync
+    # episode matched by its signals: the start of the matched capture in it).
     gap_s: float
     ambiguous: bool  # more than one same-kind candidate also overlapped
     # "verified": confirmed by reading the actual DAQ signal (edge count
@@ -111,6 +126,9 @@ class TwoPhotonMatch:
     # positive means the 2P folder's last write landed after the take ended
     # (ThorImage writes its TIFFs ~25-30 s after the capture).
     end_gap_s: float = 0.0
+    # How far the 2P PC's clock was taken to be ahead for this pair (s); the gaps
+    # are what is left. 0 unless nothing started with the takes otherwise.
+    clock_offset_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -189,16 +207,24 @@ def thorimage_declared_frameout_edges(experiment_xml: Path) -> int | None:
     return timepoints * (geometry[0] + geometry[1]) if geometry else timepoints
 
 
+def _experiment_xmls(source_root: Path) -> list[Path]:
+    """The `Experiment.xml` of every ThorImage folder under *source_root*."""
+    return [
+        x
+        for x in source_root.glob(f"*/*/{EXPERIMENT_XML_FILENAME}")
+        if x.is_file() and not x.parent.name.endswith(DELETING_SUFFIX)
+    ]
+
+
 def latest_thorimage_plan(source_root: Path) -> tuple[Path, float] | None:
     """`(newest streaming ThorImage folder, its planned duration)` under
     *source_root*'s experiment folders -- what ThorImage is set to record next,
     as far as the share tells. None when there is none.
     """
     try:
-        xmls = [
-            x for x in source_root.glob(f"*/*/{EXPERIMENT_XML_FILENAME}") if x.is_file()
-        ]
-        ranked = sorted(xmls, key=lambda x: x.stat().st_mtime, reverse=True)
+        ranked = sorted(
+            _experiment_xmls(source_root), key=lambda x: x.stat().st_mtime, reverse=True
+        )
     except OSError:
         return None
     for xml in ranked[:20]:
@@ -230,10 +256,11 @@ def thorsync_coverage(source_root: Path) -> ThorSyncCoverage | None:
     check). None when there is no capture or the share can't be listed.
     """
     try:
-        xmls = [
-            x for x in source_root.glob(f"*/*/{EXPERIMENT_XML_FILENAME}") if x.is_file()
-        ]
-        newest = max(xmls, key=lambda x: x.stat().st_mtime, default=None)
+        newest = max(
+            _experiment_xmls(source_root),
+            key=lambda x: x.stat().st_mtime,
+            default=None,
+        )
         if newest is None:
             return None
         start = _thorimage_start_time(newest) or newest.parent.stat().st_mtime
@@ -242,15 +269,18 @@ def thorsync_coverage(source_root: Path) -> ThorSyncCoverage | None:
             for d in source_root.glob(f"*/{SYNC_FOLDER_PREFIX}*")
             if (f := classify_twophoton_folder(d)) is not None and f.kind == "sync"
         ]
+        for sync in sorted(syncs, key=lambda f: f.start_time, reverse=True):
+            if sync.start_time > start + _SYNC_LATE_START_S:
+                continue
+            if sync.start_time < start - _LONGEST_ACQUISITION_S:
+                break
+            if (
+                sync.start_time >= start - _SYNC_LATE_START_S
+                or last_write(sync) >= start
+            ):
+                return ThorSyncCoverage(newest.parent, start, sync.path)
     except OSError:
         return None
-    for sync in sorted(syncs, key=lambda f: f.start_time, reverse=True):
-        if sync.start_time > start + _SYNC_LATE_START_S:
-            continue
-        if sync.start_time < start - _LONGEST_ACQUISITION_S:
-            break
-        if sync.start_time >= start - _SYNC_LATE_START_S or last_write(sync) >= start:
-            return ThorSyncCoverage(newest.parent, start, sync.path)
     return ThorSyncCoverage(newest.parent, start, None)
 
 
@@ -422,29 +452,45 @@ def _timepoints_recorded(folder: Path, declared: int, planes: int = 1) -> int:
 
 
 def twophoton_identity(folder: Path) -> tuple[str, str]:
-    """`(name, fingerprint)` identifying one ThorImage/ThorSync acquisition
-    across copies -- what NAS-side dedup compares, never the bare name.
+    """`(name, fingerprint)` of one ThorImage/ThorSync acquisition, the same for
+    its copies: what tells a copy from another acquisition of that name.
 
-    ThorImage reuses folder names per experiment (`Fly1_Zstack` exists in
-    many experiments) and ThorSync's `SyncData<N>` numbering repeats across
-    experiment subfolders (real data, 2026-10-07: `Test/SyncData135` and
-    `AllPPL1xCI80/SyncData135` the same day) -- a name-only check silently
-    skipped a new day's Z-stacks forever because an older experiment had
-    same-named folders. The fingerprint survives a copy: `Experiment.xml`'s
-    `<Date uTime>` (the acquisition's own start, unique per capture) for an
-    image folder, the `Episode*.h5` byte size for a sync folder, `""` when
-    neither is readable (falls back to name-only, the old behavior).
+    ThorImage and ThorSync reuse their folder names, across experiments and once
+    the share is cleared. The fingerprint is `Experiment.xml`'s `<Date uTime>`
+    for an image folder (its content when it has none), and the size and a sample
+    of the episode for a sync folder: takes of one length record episodes of one
+    size. It is `""` when neither is there or readable.
     """
-    start = _thorimage_start_time(folder / EXPERIMENT_XML_FILENAME)
+    experiment_xml = folder / EXPERIMENT_XML_FILENAME
+    start = _thorimage_start_time(experiment_xml)
     if start is not None:
         return (folder.name, f"uTime={int(start)}")
-    episodes = sorted(folder.glob("Episode*.h5"))
-    if episodes:
-        try:
-            return (folder.name, f"h5size={episodes[0].stat().st_size}")
-        except OSError:
-            pass
+    try:
+        if experiment_xml.is_file():
+            digest = hashlib.blake2b(experiment_xml.read_bytes(), digest_size=16)
+            return (folder.name, f"xml={digest.hexdigest()}")
+        episodes = sorted(folder.glob(EPISODE_GLOB))
+        if episodes:
+            return (folder.name, f"h5={_sampled_digest(episodes[0])}")
+    except OSError:
+        pass
     return (folder.name, "")
+
+
+_SAMPLE_BYTES = 1024 * 1024
+
+
+def _sampled_digest(path: Path) -> str:
+    """*path*'s size with a digest of its start, middle and end: an episode is
+    gigabytes, over a share.
+    """
+    size = path.stat().st_size
+    digest = hashlib.blake2b(digest_size=16)
+    with path.open("rb") as f:
+        for offset in (0, size // 2, max(0, size - _SAMPLE_BYTES)):
+            f.seek(offset)
+            digest.update(f.read(_SAMPLE_BYTES))
+    return f"{size}-{digest.hexdigest()}"
 
 
 def thorimage_zstack_signature(experiment_xml: Path) -> tuple[int, int] | None:
@@ -487,43 +533,34 @@ def thorimage_zstack_signature(experiment_xml: Path) -> tuple[int, int] | None:
 
 
 def _folder_last_mtime(folder: Path) -> float:
-    """Max `st_mtime` across every file under *folder*, recursively.
-
-    Mirrors `move_files.sh`'s `find_last_file_access_time`. Only files'
-    own mtimes are considered, not directory mtimes: a directory's mtime only
-    updates when an entry is added/removed, which understates a file that
-    keeps growing without any new directory entries (e.g. ThorSync's
-    `Episode001.h5`, appended to for minutes after its one creation).
-    Falls back to the folder's own mtime only if it somehow contains no files
-    (shouldn't happen -- discovery already requires at least one).
+    """The latest mtime of any file under *folder*, recursively. Files only: a
+    directory's mtime misses one that keeps growing without a new entry
+    (ThorSync's `Episode001.h5`). The folder's own when it holds no file.
     """
-    latest: float | None = None
-    for p in folder.rglob("*"):
-        if not p.is_file():
-            continue
-        try:
-            m = p.stat().st_mtime
-        except OSError:
-            continue
-        if latest is None or m > latest:
-            latest = m
-    return latest if latest is not None else folder.stat().st_mtime
+    mtimes = [info.st_mtime for info in list_files(folder).values()]
+    return max(mtimes) if mtimes else folder.stat().st_mtime
+
+
+def _is_file(path: Path) -> bool:
+    """`Path.is_file`, which says no while a share is down, raising instead."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except FileNotFoundError, NotADirectoryError:
+        return False
 
 
 def classify_twophoton_folder(candidate: Path) -> TwoPhotonFolder | None:
-    """Classify exactly one folder as a ThorSync/ThorImage take, or `None`
-    if it's neither shape. The per-candidate half of
-    `discover_twophoton_folders`'s scan, pulled out so a caller that
-    already knows the exact folder to classify (e.g. `cli.py`'s
-    reconciliation pass, working directly on an already-transferred
-    `2P_only/<name>` or `2p_only/<experiment>/<date>/<name>` entry) can
-    classify it directly instead of re-deriving it from a two-level scan of
-    some ancestor directory.
+    """*candidate* as a ThorSync/ThorImage folder, or None when it is neither (or
+    is being deleted): on the share, or already on the destination. Raises
+    OSError when it cannot be read.
     """
+    if candidate.name.endswith(DELETING_SUFFIX):
+        return None
     experiment_xml = candidate / EXPERIMENT_XML_FILENAME
-    if experiment_xml.is_file():
+    if _is_file(experiment_xml):
         start = _thorimage_start_time(experiment_xml)
         if start is None:
+            experiment_xml.read_bytes()  # raises when it is there but unreadable
             start = candidate.stat().st_mtime
         return TwoPhotonFolder(candidate, "image", start)
     if candidate.name.startswith(SYNC_FOLDER_PREFIX):
@@ -531,35 +568,61 @@ def classify_twophoton_folder(candidate: Path) -> TwoPhotonFolder | None:
         # its mtime equals the folder's (real data: to the 0.1 s), and unlike
         # the folder's, a copy keeps it -- on the NAS the folder's own mtime is
         # the copy time, which misordered a 2P-only Z-stack's RecordingN.
-        settings = candidate / "ThorRealTimeDataSettings.xml"
-        try:
-            start = settings.stat().st_mtime
-        except OSError:
-            start = candidate.stat().st_mtime
+        settings = candidate / SETTINGS_XML_FILENAME
+        start = (settings if _is_file(settings) else candidate).stat().st_mtime
         return TwoPhotonFolder(candidate, "sync", start)
     return None
 
 
 def discover_twophoton_folders(source_root: Path) -> list[TwoPhotonFolder]:
     """Find ThorSync/ThorImage take folders one level under each experiment
-    folder in *source_root* (e.g. `source_root/MB247_CI63/SyncData102`).
+    folder in *source_root* (e.g. `source_root/MB247_CI63/SyncData102`); a
+    ThorSync folder nothing was ever written to is left out.
 
-    *source_root* itself does not exist or isn't a directory -> returns an
-    empty list rather than raising (the share may not be mounted yet).
+    A *source_root* that is not there (the share may not be mounted yet) gives an
+    empty list. A share that goes away meanwhile raises OSError: half of its
+    folders must never pass for all of them. A folder this account may not open is
+    skipped with a warning.
     """
     found: list[TwoPhotonFolder] = []
     if not source_root.is_dir():
         return found
-    for experiment_dir in sorted(p for p in source_root.iterdir() if p.is_dir()):
-        try:
-            candidates = sorted(p for p in experiment_dir.iterdir() if p.is_dir())
-        except OSError:
-            continue
-        for candidate in candidates:
-            classified = classify_twophoton_folder(candidate)
-            if classified is not None:
-                found.append(classified)
+    for experiment_dir in _subdirs(source_root):
+        for candidate in _subdirs(experiment_dir):
+            try:
+                classified = classify_twophoton_folder(candidate)
+                if classified is None or (
+                    classified.kind == "sync" and not list_files(candidate)
+                ):
+                    continue
+            except FileNotFoundError:
+                continue  # removed meanwhile
+            except PermissionError as e:
+                log.warning("2P: skipping %s: %s", candidate, e)
+                continue
+            found.append(classified)
     return found
+
+
+def _subdirs(folder: Path) -> list[Path]:
+    """*folder*'s folders, by name: none when it is gone or not ours to open.
+    Raises OSError when it cannot be read.
+    """
+    found: list[Path] = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                try:
+                    if stat.S_ISDIR(entry.stat().st_mode):
+                        found.append(Path(entry.path))
+                except FileNotFoundError:
+                    continue
+    except FileNotFoundError:
+        return []
+    except PermissionError as e:
+        log.warning("2P: skipping %s: %s", folder, e)
+        return []
+    return sorted(found)
 
 
 # How long an image folder with no image file at all must stay quiet before it
@@ -739,6 +802,7 @@ def match_takes_to_twophoton_batch(
     match_window_s: float,
     verify_window_s: float,
     verify_with_signals: bool,
+    other_takes: Sequence[TakeInfo] = (),
 ) -> dict[Path, list[TwoPhotonMatch]]:
     """Match a whole batch of takes (sharing one 2P share) against discovered
     2P folders, processed in chronological order so the same folder is never
@@ -746,117 +810,187 @@ def match_takes_to_twophoton_batch(
 
     Two tiers, tried per take in this order:
 
-    1. **Verified** (`confidence="verified"`): for each not-yet-claimed
-       `sync`-kind candidate whose window overlaps the take within the
-       (wider) *verify_window_s*, read its actual DAQ signal
-       (`signals.read_capture_segments`) and look for a segment
-       whose `Cameras` edge count matches this take's own recorded
-       per-camera frame count. An exact/near match is decisive -- used even if
-       its coarse timestamp gap exceeds *match_window_s* -- and claims that
-       *segment* specifically (not the whole folder), so a `SyncData` folder
-       spanning multiple takes can still verify-match a different segment
-       against a different take. Within that same verified segment, an
-       `image`-kind candidate whose own `Experiment.xml` `timepoints`
-       matches the segment's `FrameOut` edge count is the transitively
-       verified image match.
-    2. **Timestamp** (`confidence="timestamp"`): whatever tier 1 didn't
-       resolve falls back to `match_take_to_twophoton`, run only
-       against the pool of folders no earlier take in this batch has already
-       claimed -- this is what actually removes the double-booking that a
-       real test found producing most `ambiguous` flags, using nothing but
-       timestamps already available today.
+    1. **Verified** (`confidence="verified"`): among the ThorSync captures that
+       started with the take (within `START_GAP_S`, or *match_window_s* when
+       wider), the one whose `Cameras` edge count matches the take's recorded
+       frame count (`signals.read_capture_segments`). It claims that *segment*,
+       not the folder: an episode can span several takes. The ThorImage folder
+       that started with the segment and whose frame count matches its
+       `FrameOut` edges is verified with it.
+    2. **Timestamp** (`confidence="timestamp"`): what tier 1 did not resolve
+       falls back to `match_take_to_twophoton` over the folders with nothing
+       claimed in them.
 
-    *verify_with_signals* off (or `h5py` unavailable, or no `SyncData`
-    folder for this session at all -- the common no-ThorSync case) skips
-    straight to tier 2 for every take.
+    *verify_with_signals* off (or `h5py` unavailable, or no `SyncData` folder)
+    leaves tier 2 alone.
+
+    When not one take of the batch has 2P data that started with it, the two
+    computers' clocks may be apart: the takes are matched again, their starts
+    shifted by the offset (up to *verify_window_s*) at which most of them have a
+    capture of their length (`_clock_offset`), with a warning. A capture that
+    started with one of *other_takes* (known, but not in this batch) is that
+    take's, and says nothing about the clocks.
     """
+    start_gap_s = max(START_GAP_S, match_window_s)
+
+    @functools.cache  # an episode is read once, an unreadable one not asked again
+    def segments_of(sync: Path) -> list[CaptureSegment]:
+        return (read_capture_segments(sync) or []) if verify_with_signals else []
+
+    def match(takes: list[TakeInfo]) -> dict[Path, list[TwoPhotonMatch]]:
+        return _match_batch(takes, candidates, match_window_s, start_gap_s, segments_of)
+
+    found = match(takes)
+    if any(found.values()):
+        return found
+    offset_s = _clock_offset(
+        takes, candidates, start_gap_s, verify_window_s, other_takes, segments_of
+    )
+    if offset_s is None:
+        return found
+    log.warning(
+        "2P: no 2P data started with any of %d take(s), but captures of their length "
+        "did %.0f s %s: paired with those. Compare the clocks of this computer and the "
+        "2P PC, and check the pairs",
+        len(takes),
+        abs(offset_s),
+        "later" if offset_s > 0 else "earlier",
+    )
+    shifted = match(
+        [dataclasses.replace(t, start_time=t.start_time + offset_s) for t in takes]
+    )
+    return {
+        folder: [dataclasses.replace(m, clock_offset_s=offset_s) for m in matches]
+        for folder, matches in shifted.items()
+    }
+
+
+def _fitting_segments(
+    take: TakeInfo, sync: TwoPhotonFolder, segments: list[CaptureSegment]
+) -> list[tuple[int, float, int]]:
+    """`(edge diff, start gap, index)` of *sync*'s captures (*segments*) with as many
+    camera pulses as *take* has frames; the gap is signed (positive: after the
+    take).
+    """
+    fitting = []
+    for index, segment in enumerate(segments):
+        diff = camera_edge_diff(
+            segment,
+            take.camera_frame_counts,
+            late_stop_s=LATE_STOP_S if take.stopped_early else 0.0,
+            stop_idle_s=take.stop_idle_s,
+        )
+        if diff is not None and diff <= _VERIFY_TOLERANCE:
+            gap = _segment_start(sync, segment) - take.start_time
+            fitting.append((diff, gap, index))
+    return fitting
+
+
+def _clock_offset(
+    takes: list[TakeInfo],
+    candidates: list[TwoPhotonFolder],
+    start_gap_s: float,
+    verify_window_s: float,
+    other_takes: Sequence[TakeInfo],
+    segments_of: Callable[[Path], list[CaptureSegment]],
+) -> float | None:
+    """How far the 2P PC's clock is ahead (s): the start gap most *takes* have to
+    a capture of their length, the smallest such; None when no take has any.
+    """
+
+    def anothers(sync: TwoPhotonFolder) -> bool:
+        return any(started_with(t, sync, start_gap_s) for t in other_takes)
+
+    gaps = [
+        (n, gap)
+        for n, take in enumerate(takes)
+        for c in candidates
+        if c.kind == "sync"
+        and _overlaps(
+            take.start_time, take.start_time + take.duration_s, c, verify_window_s
+        )
+        and not anothers(c)
+        for _diff, gap, _index in _fitting_segments(take, c, segments_of(c.path))
+        if abs(gap) <= verify_window_s
+    ]
+
+    def agreeing(gap: float) -> int:
+        return len({n for n, g in gaps if abs(g - gap) <= _CAPTURE_START_TOLERANCE_S})
+
+    if not gaps:
+        return None
+    return max((gap for _n, gap in gaps), key=lambda g: (agreeing(g), -abs(g)))
+
+
+def started_with(
+    take: TakeInfo, folder: TwoPhotonFolder, gap_s: float = START_GAP_S
+) -> bool:
+    """Whether *folder* may hold *take*'s 2P data, by time alone: it started with
+    the take, or is a ThorSync episode that was running then.
+    """
+    if folder.start_time > take.start_time + gap_s:
+        return False
+    if folder.start_time >= take.start_time - gap_s:
+        return True
+    return (
+        folder.kind == "sync"
+        and folder.start_time >= take.start_time - _LONGEST_ACQUISITION_S
+        and last_write(folder) >= take.start_time
+    )
+
+
+def _match_batch(
+    takes: list[TakeInfo],
+    candidates: list[TwoPhotonFolder],
+    match_window_s: float,
+    start_gap_s: float,
+    segments_of: Callable[[Path], list[CaptureSegment]],
+) -> dict[Path, list[TwoPhotonMatch]]:
+    """`match_takes_to_twophoton_batch` on clocks that agree to *start_gap_s*."""
     ordered = sorted(takes, key=lambda t: t.start_time)
     claimed_folders: set[Path] = set()
     claimed_segments: set[tuple[Path, int]] = set()
-    segment_cache: dict[Path, list[CaptureSegment] | None] = {}
     timepoints_cache: dict[Path, int | None] = {}
     result: dict[Path, list[TwoPhotonMatch]] = {}
 
     for take in ordered:
         take_end = take.start_time + take.duration_s
         matches: list[TwoPhotonMatch] = []
-        verified_segment_key: tuple[Path, int] | None = None
-        verified_sync: TwoPhotonFolder | None = None
-
-        if verify_with_signals:
-            # Rank every (folder, segment) within tolerance rather than
-            # taking the first one found: real data has more than one
-            # SyncData folder land within a frame or two of a take's count
-            # when nearby takes ran similar durations -- the exact match is
-            # the one actually confirmed correct, and iteration order alone
-            # (e.g. alphabetical) is not a reason to prefer a different one.
-            ranked: list[tuple[int, float, TwoPhotonFolder, int]] = []
-            for c in candidates:
-                if c.kind != "sync" or c.path in claimed_folders:
-                    continue
-                if not _overlaps(take.start_time, take_end, c, verify_window_s):
-                    continue
-                if c.path not in segment_cache:
-                    segment_cache[c.path] = read_capture_segments(c.path)
-                segments = segment_cache[c.path]
-                if not segments:
-                    continue
-                # gap only breaks ties among edge-count-tied candidates below
-                # -- verified confidence never depends on timing shape.
-                gap = _start_gap_seconds(take.start_time, c)
-                for idx, seg in enumerate(segments):
-                    if (c.path, idx) in claimed_segments:
-                        continue
-                    diff = camera_edge_diff(
-                        seg,
-                        take.camera_frame_counts,
-                        late_stop_s=LATE_STOP_S if take.stopped_early else 0.0,
-                        stop_idle_s=take.stop_idle_s,
-                    )
-                    if diff is not None and diff <= _VERIFY_TOLERANCE:
-                        ranked.append((diff, gap, c, idx))
-            if ranked:
-                ranked.sort(key=lambda r: (r[0], r[1]))
-                best_diff, best_gap, best_folder, best_idx = ranked[0]
-                # Ambiguous when another folder fits the pulse count equally
-                # well and starts about as close: the start gap then barely
-                # decided. Takes of one length all fit each other's counts
-                # (real 2026-10-16: every 67 s take flagged), but one started
-                # seconds from the take and the others minutes away.
-                tied = _tied(ranked, best_diff, best_gap, match_window_s)
-                matches.append(
-                    TwoPhotonMatch(
-                        folder=best_folder,
-                        gap_s=best_gap,
-                        ambiguous=tied > 1,
-                        confidence="verified",
-                        end_gap_s=_end_gap_seconds(take_end, best_folder),
-                    )
+        # Rank every (folder, segment) within tolerance rather than taking the
+        # first one found: the exact count wins over one a frame off.
+        ranked: list[tuple[int, float, TwoPhotonFolder, int]] = []
+        for c in candidates:
+            if c.kind != "sync":
+                continue
+            if not _overlaps(take.start_time, take_end, c, start_gap_s):
+                continue
+            ranked += [
+                (diff, abs(gap), c, index)
+                for diff, gap, index in _fitting_segments(take, c, segments_of(c.path))
+                if abs(gap) <= start_gap_s and (c.path, index) not in claimed_segments
+            ]
+        if ranked:
+            ranked.sort(key=lambda r: (r[0], r[1]))
+            best_diff, best_gap, best_folder, best_idx = ranked[0]
+            # Ambiguous when another folder fits the pulse count equally well and
+            # starts about as close: the start gap then barely decided.
+            tied = _tied(ranked, best_diff, best_gap, match_window_s)
+            matches.append(
+                TwoPhotonMatch(
+                    folder=best_folder,
+                    gap_s=best_gap,
+                    ambiguous=tied > 1,
+                    confidence="verified",
+                    end_gap_s=_end_gap_seconds(take_end, best_folder),
                 )
-                verified_segment_key = (best_folder.path, best_idx)
-                verified_sync = best_folder
-
-        if verified_segment_key is not None and verified_sync is not None:
-            claimed_segments.add(verified_segment_key)
-            sync_path, seg_idx = verified_segment_key
-            sync_segments = segment_cache[sync_path]
-            assert (
-                sync_segments is not None
-            )  # guaranteed: we just matched a segment in it
-            segment = sync_segments[seg_idx]
+            )
+            claimed_segments.add((best_folder.path, best_idx))
+            segment = segments_of(best_folder.path)[best_idx]
             image_ranked: list[tuple[int, float, TwoPhotonFolder]] = []
             for c in candidates:
                 if c.kind != "image" or c.path in claimed_folders:
                     continue
-                # An edge count alone is not identifying (many captures share
-                # a frame count) -- without this window a weeks-old folder
-                # elsewhere on the share with the same count was claimed
-                # (real bug, 2026-10-07: September's AllPAM Fly4_Streaming_*
-                # verified against October takes).
-                image_gap = _start_gap_seconds(take.start_time, c)
-                if image_gap > verify_window_s:
-                    continue
-                if not _starts_capture(c, verified_sync, segment):
+                if not _starts_capture(c, best_folder, segment):
                     continue
                 if c.path not in timepoints_cache:
                     timepoints_cache[c.path] = thorimage_expected_frameout_edges(
@@ -869,27 +1003,31 @@ def match_takes_to_twophoton_batch(
                 if diff <= thorimage_frameout_tolerance(
                     c.path / EXPERIMENT_XML_FILENAME
                 ):
-                    image_ranked.append((diff, image_gap, c))
+                    gap = _start_gap_seconds(take.start_time, c)
+                    image_ranked.append((diff, gap, c))
             if image_ranked:
                 image_ranked.sort(key=lambda r: (r[0], r[1]))
-                best_diff, best_gap, best_folder = image_ranked[0]
+                best_diff, best_gap, best_image = image_ranked[0]
                 tied = _tied(image_ranked, best_diff, best_gap, match_window_s)
                 matches.append(
                     TwoPhotonMatch(
-                        folder=best_folder,
+                        folder=best_image,
                         gap_s=best_gap,
                         ambiguous=tied > 1,
                         confidence="verified",
-                        end_gap_s=_end_gap_seconds(take_end, best_folder),
+                        end_gap_s=_end_gap_seconds(take_end, best_image),
                     )
                 )
-                claimed_folders.add(best_folder.path)
+                claimed_folders.add(best_image.path)
 
         resolved_kinds = {m.folder.kind for m in matches}
+        # An episode all of whose captures are taken has nothing for this take.
+        taken = Counter(path for path, _index in claimed_segments)
+        spent = {p for p, n in taken.items() if n == len(segments_of(p))}
         remaining = [
             c
             for c in candidates
-            if c.path not in claimed_folders and c.kind not in resolved_kinds
+            if c.path not in claimed_folders | spent and c.kind not in resolved_kinds
         ]
         for m in match_take_to_twophoton(
             take.start_time, take.duration_s, remaining, match_window_s
@@ -989,6 +1127,8 @@ def render_twophoton_manifest(
             flag = " (ambiguous)" if m.get("ambiguous") else ""
             if m.get("no_images"):
                 flag += " (no images saved)"
+            if m.get("clock_offset_s"):
+                flag += f" (2P clock {m['clock_offset_s']:+.0f} s off)"
             cut = m.get("thorsync_cut_off")
             if cut:
                 flag += " (!) cut off"
@@ -1053,7 +1193,8 @@ def build_match_record(matches: list[TwoPhotonMatch], source_root: Path) -> dict
     stays portable and doesn't leak the share's local mount point. `gap_s`
     is the start-time gap that decided the match (or ranked it, for a
     verified match); `end_gap_s` is informational only -- see
-    `TwoPhotonMatch`.
+    `TwoPhotonMatch`. `clock_offset_s` is there only for a pair found by shifting
+    the clocks.
     """
     return {
         "matched": [
@@ -1065,6 +1206,11 @@ def build_match_record(matches: list[TwoPhotonMatch], source_root: Path) -> dict
                 "ambiguous": m.ambiguous,
                 "confidence": m.confidence,
             }
+            | (
+                {"clock_offset_s": round(m.clock_offset_s, 1)}
+                if m.clock_offset_s
+                else {}
+            )
             for m in matches
         ]
     }
