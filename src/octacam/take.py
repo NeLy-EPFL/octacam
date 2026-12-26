@@ -5,8 +5,8 @@ files it leaves.
 `Take` through it: the camera start (under the controller lock), the
 start sequence (priming, counting, the arm: off the lock, ending with
 `hooks_done`), the first-frame wait, the countdown, and the teardown in its
-fixed order: trigger off -> grab loops exit -> writers drain -> sync check ->
-summary.
+fixed order: trigger off -> grab loops exit -> plugins stop -> writers drain ->
+sync check -> summary.
 """
 
 import contextlib
@@ -45,6 +45,9 @@ STARTED_WARN_AFTER_S = 3.0
 STARTED_FAIL_AFTER_S = 10.0  # then record with whatever cameras started
 # An arm this slow (its board is being reset) is no longer waited for.
 ARM_LIMIT_S = 60.0
+# The plugins stop once every camera has; one whose driver hangs as it stops keeps no
+# light, trigger or motor on for longer than this.
+GRAB_END_TIMEOUT_S = 5.0
 # Writing the summary and the timestamps takes a second or so; a network folder whose
 # server is gone blocks for good.
 FILES_TIMEOUT_S = 30.0
@@ -627,6 +630,7 @@ class Take:
         # The pulses its source emitted, as that plugin reported (finish).
         self.source_pulses: int | None = None
         self.sync: dict | None = None
+        self._plugins_stopped = False
         self._event = event
         self._config_dir = config_dir
         self._session_id = session_id
@@ -1119,9 +1123,18 @@ class Take:
             )
         return max((take.tracker.next_pulse for take in self.camera_takes), default=0)
 
+    def stop_plugins(self) -> None:
+        """Tell the plugins, once, that the take is over."""
+        if not self._plugins_stopped:
+            self._plugins_stopped = True
+            self.plugins.on_recording_stop(self.aborted)
+
     def teardown(self) -> None:
-        """Trigger off -> grab loops exit -> writers drain -> sync check ->
-        summary, timestamps and the session-cache note.
+        """Trigger off -> grab loops exit -> plugins stop -> writers drain -> sync
+        check -> summary, timestamps and the session-cache note.
+
+        From the writers on it waits for the recording folder, which may not answer
+        for minutes: the lights, the trigger and the motors must be off by then.
         """
         self.system.stop_software_trigger()
         # A completed train pads every video to its pulse count (a camera that
@@ -1132,7 +1145,15 @@ class Take:
         if self.completed and self.ended_by is not None and self.clock.fill:
             self.clock = dataclasses.replace(self.clock, count=self._emitted_pulses())
         clock = self.clock
-        self.system.stop(clock.count if self.completed and clock.fill else None)
+        fill_to = clock.count if self.completed and clock.fill else None
+        for take in self.camera_takes:
+            take.stop(fill_to)
+        limit = time.monotonic() + GRAB_END_TIMEOUT_S
+        for take in self.camera_takes:
+            if take.name in self.recording:
+                take.grab_ended.wait(max(0.0, limit - time.monotonic()))
+        self.stop_plugins()
+        self.system.stop(fill_to)
         stats = [take.stats() for take in self.camera_takes]
         self.sync = check_sync(
             stats,

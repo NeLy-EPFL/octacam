@@ -12,7 +12,7 @@ Load-bearing behavior and knowledge, one line each: most of it was learned from 
 - Priming runs until every camera answers, within a budget.
 - The train end is anchored after the arm returns.
 - The completed-train `fill_to`.
-- Teardown order: trigger → grab loops → writers → summary.
+- Teardown order: trigger → grab loops → plugins → writers → summary.
 - The `_tearing_down` gate.
 - The monitor-crash guard that forces idle.
 - Snapshot rules: the directory templates are never patched; a byte-verbatim copy when nothing changed live.

@@ -7,7 +7,7 @@ A framework-free state machine on top of a CameraSystem:
 Each recording is a `Take`, which the controller admits and
 drives on a monitor thread: it waits for every camera's first frame (plugin
 `on_first_frame` hooks fire then), counts down and tears down in a fixed
-order: trigger off -> grab loops exit -> writers drain -> summary.
+order: trigger off -> grab loops exit -> plugins stop -> writers drain -> summary.
 
 `RecordingController._lock` guards the state and settings, and snapshot(),
 stop_recording() and the telemetry take it too. So nothing that can block runs
@@ -127,8 +127,8 @@ class RecordingController:
         # Gates that refuse a recording or a benchmark while set (see _busy_reason):
         # a camera reconfiguration is running off the lock;
         self._reconfiguring = False
-        # a finished take's off-lock tail (plugin disarm, preview re-arm) still
-        # runs over the shared trigger plugin;
+        # a finished take's off-lock tail (the preview's re-arm) still runs over the
+        # shared trigger plugin;
         self._tearing_down = False
         # a start is claiming the cameras (see start_recording).
         self._starting = False
@@ -729,9 +729,8 @@ class RecordingController:
             self._finish_take(take)
         except Exception:
             log.exception("Recording monitor crashed; forcing idle")
+            take.stop_plugins()
             take.release_folder()
-            with contextlib.suppress(Exception):
-                self.plugins.on_recording_stop(take.aborted)
             self._last_take = _take_outcome(take, {"ok": False, "warnings": [CRASHED]})
             with self._lock:
                 self._tearing_down = False
@@ -739,9 +738,9 @@ class RecordingController:
             self._event("error", CRASHED)
 
     def _finish_take(self, take: Take) -> None:
-        """Advance the save dir, resume the preview and disarm the plugins. The
-        state leaves the active set before this off-lock tail, which
-        `_tearing_down` covers.
+        """Advance the save dir and resume the preview. The state leaves the active
+        set before the plugin's preview arm, which goes out off the lock:
+        `_tearing_down` covers it.
         """
         with self._lock:
             self._tearing_down = True
@@ -751,9 +750,8 @@ class RecordingController:
                 if not aborted:
                     self._settings = self._settings.next_take()
                 resume_mode = self._try_resume_preview("after the recording")
+            # Not while the recording's arm may still be on its way.
             take.hooks_done.wait(take.hooks_timeout_s)
-            self.plugins.on_recording_stop(aborted)
-            # After the recording's cancel, so the record arm is torn down first.
             self._dispatch_preview_arm(resume_mode)
             self._event(
                 "info", "Recording aborted" if aborted else "Recording finished"

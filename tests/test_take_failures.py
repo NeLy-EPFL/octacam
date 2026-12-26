@@ -20,7 +20,7 @@ from octacam.cameras.base import LatestFrame
 from octacam.cameras.take import FetchBackoff
 from octacam.check import check_recording
 from octacam.config import RecordingSettings
-from octacam.controller import RecordingController
+from octacam.controller import RecordingController, StartResult
 from octacam.plugins.base import Plugin, PluginManager
 from octacam.pulses import PulseClock
 from octacam.recording_format import is_provisional
@@ -454,6 +454,102 @@ def test_a_folder_that_dies_during_a_take_does_not_hold_octacam(
     finally:
         unmounted.set()
     assert any("folder does not answer" in message for _t, message in errors)
+
+
+class StoppingBoard(FailingBoard):
+    """Lists when it was stopped and armed for the preview, and which cameras were
+    still grabbing at the stop.
+    """
+
+    def __init__(self, system):
+        super().__init__(system, {}, count=5000)
+        self.calls = []
+        self.over = False
+
+    def on_recording_stop(self, aborted):
+        self.over = True
+        self.calls.append("stop")
+        self.grabbing = [c.name for c in self.system if c.backend.is_grabbing()]
+
+    def on_preview_start(self, params):
+        self.calls.append("preview")
+
+    def _train(self):
+        while not self.over:
+            for camera in self.system:
+                camera.trigger_once()
+            time.sleep(self.period_s)
+
+
+@pytest.mark.parametrize("hangs", ["video", "summary", "camera"])
+def test_a_stop_reaches_the_board_while_the_end_of_the_take_hangs(
+    fake_system, tmp_path, monkeypatch, hangs
+):
+    # A network folder that is gone holds the end of a take for minutes. The lights,
+    # the trigger and the motors ran on for as long after a Stop or an Abort.
+    released = threading.Event()
+    write_summary = Take._write_summary
+    backend = fake_system.camera_at(0).backend
+    stop_grab = backend.stop_grab
+
+    def hung_write(self, stats, aborted, *, provisional=False):
+        if not provisional:
+            released.wait(30)
+        write_summary(self, stats, aborted, provisional=provisional)
+
+    def hung_stop():
+        released.wait(30)
+        stop_grab()
+
+    if hangs == "video":
+        monkeypatch.setattr(
+            writer_module.RawVideoWriter, "_write_frame", lambda *_: released.wait(30)
+        )
+    elif hangs == "summary":
+        monkeypatch.setattr(Take, "_write_summary", hung_write)
+    else:
+        monkeypatch.setattr(take_module, "GRAB_END_TIMEOUT_S", 0.3)
+    board = StoppingBoard(fake_system)
+    settings = RecordingSettings(
+        fps=FPS,
+        duration_s=100.0,
+        save_dir=str(tmp_path / "rec" / "001"),
+        save_method="raw",
+        trigger_source="managed",
+    )
+    controller = RecordingController(fake_system, settings, PluginManager([board]))
+    assert controller.start_recording(plugin_params={"board": {}}).ok
+    try:
+        wait_until(lambda: controller.state == "recording", timeout=10)
+        if hangs == "camera":
+            monkeypatch.setattr(backend, "stop_grab", hung_stop)
+        controller.stop_recording()
+        wait_until(lambda: board.calls, timeout=3)
+        assert board.grabbing == (["FAKE-0"] if hangs == "camera" else [])
+        # The take is not over: no other one may start, and no preview light.
+        time.sleep(0.5)
+        assert board.calls == ["stop"]
+        again = controller.start_recording(confirm_overwrite=True)
+        assert again.status == StartResult.BUSY
+    finally:
+        released.set()
+        board.over = True
+        controller.join(30)
+    wait_until(lambda: controller.state == "preview")
+    assert board.calls == ["stop", "preview"]
+
+
+def test_a_crash_of_the_monitor_stops_the_plugins_once(
+    fake_system, tmp_path, monkeypatch
+):
+    def crash(_self, _stats):
+        raise RuntimeError
+
+    monkeypatch.setattr(Take, "_write_files", crash)
+    board = StoppingBoard(fake_system)
+    board.count = 10
+    _record(fake_system, tmp_path, board)
+    assert board.calls == ["stop"]
 
 
 # ------------------------------------------------------------ hanging writer

@@ -91,7 +91,7 @@ docs/               Material for MkDocs site (published to GitHub Pages)
 
 Recording:
 - Frame k of every camera's video is trigger pulse k. A missed pulse is filled with a repeat, never left out; only a writer that cannot keep up at all skips frames, and then `sync.ok` is false.
-- Order at the start: stop the preview's trigger, start the record grab, prime until every camera answers, arm the counters, start the train. Order at the end: trigger, grab loops, writers, summary, plugins.
+- Order at the start: stop the preview's trigger, start the record grab, prime until every camera answers, arm the counters, start the train. Order at the end: trigger, grab loops, plugins, writers, summary; from the writers on it waits for the recording folder, which may hang.
 - Plugin hooks, camera reads over USB and file system calls on a mount never run under the controller lock: Stop and the status must always answer.
 - `retrieve()` never raises, a helper thread never dies silently, and a wait has a limit.
 - What goes wrong during a take is said during the take (`controller.event`), and the summary's `sync` verdict fails for it. A take never looks better than it was.

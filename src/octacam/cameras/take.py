@@ -159,9 +159,9 @@ class CameraTake:
     accounting.
 
     Its thread is the only writer of its state. Live while it runs: `started`,
-    `primed_frames`, `dropped_count`, `last_frame_at`, `error`, `frames` and
-    `tracker`; the
-    rest through `stats`, final once the take is joined.
+    `primed_frames`, `dropped_count`, `last_frame_at`, `error`, `grab_ended`,
+    `frames` and `tracker`; the rest through `stats`, final once the take is
+    joined.
     """
 
     def __init__(
@@ -191,6 +191,8 @@ class CameraTake:
         self.dropped_count = 0
         self.last_frame_at = 0.0  # monotonic, when the last counted frame came
         self.error: str | None = None  # what ended the record loop early
+        # Set once the grab is over; the video may still be being written.
+        self.grab_ended = threading.Event()
         self.frame_size: tuple[int, int] | None = None
         self._frame_shape = (0, 0)  # (rows, columns) the camera delivers
         self._backend = camera.backend
@@ -483,6 +485,7 @@ class CameraTake:
             self._backend.stop_grab()
         except Exception:  # a lost camera; its video must still be closed
             log.exception("Camera %s: could not stop its grab", self.serial)
+        self.grab_ended.set()
         tracker, clock, fill_to = self.tracker, self.clock, self._fill_to
         # A train that ran to its end: pad the last pulses this camera missed so
         # it ends with the others (given a frame to repeat). A stopped or aborted

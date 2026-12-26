@@ -808,22 +808,22 @@ def test_start_recording_errors_when_start_record_raises(
 
 def test_teardown_gate_blocks_a_racing_start(fake_system, tmp_path):
     """While a finished recording's off-lock teardown tail is still running
-    (on_recording_stop + preview re-arm), the state has already left the active
-    set -- a new start must still be refused (BUSY) so it cannot race the previous
-    recording's disarm over the shared trigger plugin.
+    (the preview's arm or disarm), the state has already left the active set -- a
+    new start must still be refused (BUSY) so it cannot race it over the shared
+    trigger plugin.
     """
     import threading as _t
 
     from octacam.plugins.base import Plugin, PluginManager
 
-    in_stop = _t.Event()
+    in_tail = _t.Event()
     release = _t.Event()
 
     class Gate(Plugin):
         name = "gate"
 
-        def on_recording_stop(self, aborted):
-            in_stop.set()
+        def on_preview_stop(self):
+            in_tail.set()
             release.wait(10)  # hold the teardown tail open
 
     settings = RecordingSettings(
@@ -833,8 +833,8 @@ def test_teardown_gate_blocks_a_racing_start(fake_system, tmp_path):
         fake_system, settings, PluginManager([Gate()]), auto_preview=False
     )
     assert controller.start_recording().ok
-    # Teardown reaches on_recording_stop only after the state left the active set.
-    assert in_stop.wait(20)
+    # The tail runs only after the state left the active set.
+    assert in_tail.wait(20)
     assert not controller.recording_active  # state already flipped to idle...
     # ...yet a racing start is still refused while the tail runs.
     assert controller.start_recording().status == StartResult.BUSY
@@ -850,20 +850,20 @@ def test_teardown_gate_blocks_a_racing_start(fake_system, tmp_path):
 
 def test_teardown_gate_blocks_a_racing_benchmark(fake_system, tmp_path):
     """A benchmark disarms the trigger plugin too, so it must not start while a
-    finished recording's teardown tail is still disarming and re-arming it.
+    finished recording's teardown tail is still arming it for the preview.
     """
     import threading as _t
 
     from octacam.plugins.base import Plugin, PluginManager
 
-    in_stop = _t.Event()
+    in_tail = _t.Event()
     release = _t.Event()
 
     class Gate(Plugin):
         name = "gate"
 
-        def on_recording_stop(self, aborted):
-            in_stop.set()
+        def on_preview_stop(self):
+            in_tail.set()
             release.wait(10)  # hold the teardown tail open
 
     settings = RecordingSettings(
@@ -874,7 +874,7 @@ def test_teardown_gate_blocks_a_racing_benchmark(fake_system, tmp_path):
     )
     try:
         assert controller.start_recording().ok
-        assert in_stop.wait(20)
+        assert in_tail.wait(20)
         assert not controller.recording_active
         result = controller.run_diagnostic(duration_s=0.3, find_max=False, sink="null")
         assert result.status == StartResult.BUSY

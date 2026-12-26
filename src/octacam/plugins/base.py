@@ -95,7 +95,10 @@ class Plugin:
         pass
 
     def on_recording_stop(self, aborted: bool) -> None:
-        pass
+        """The cameras have stopped: switch off what the take runs on. The take's
+        videos and summary are not written yet, and the folder may not answer, so
+        never wait for it here: the plugins after this one still have to stop.
+        """
 
     def default_start_params(
         self, fps: float, duration_s: float, *, fixed_duration: bool = False
