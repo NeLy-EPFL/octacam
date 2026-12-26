@@ -255,7 +255,8 @@ def test_ffmpeg_launches_never_grab_the_tty(monkeypatch):
     class FakeProc:
         def __init__(self, cmd, **kwargs):
             launches.append((cmd, kwargs))
-            self.stdout, self.stderr = io.StringIO(), io.StringIO()
+            self.stdout = io.BufferedReader(io.BytesIO())
+            self.stderr = io.BufferedReader(io.BytesIO())
 
         def wait(self, timeout=None):
             return 0
@@ -268,13 +269,12 @@ def test_ffmpeg_launches_never_grab_the_tty(monkeypatch):
 
     # 4. Transcodes and grids (run_ffmpeg), in both progress modes; a caller's
     #    own -nostdin is not doubled.
-    runs.clear()
     launches.clear()
     for raw in (False, True):
         argv = ["/fake/ffmpeg", "-nostdin", "-i", "in.mkv", "out.mp4"]
         run_ffmpeg(argv, Path("in.mkv"), raw_output=raw)
-    assert len(runs) == 1 and len(launches) == 1
-    for cmd, kwargs in [*runs, *launches]:
+    assert len(launches) == 2
+    for cmd, kwargs in launches:
         assert_off_tty(cmd, kwargs, "run_ffmpeg")
         assert cmd.count("-nostdin") == 1, cmd
 

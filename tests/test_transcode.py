@@ -2,7 +2,6 @@
 
 import json
 import os
-import signal
 import subprocess
 
 import numpy as np
@@ -973,7 +972,7 @@ def test_process_cli_keyboardinterrupt_stops_gracefully(tmp_path, monkeypatch):
             future = super().submit(*args, **kwargs)
             if args[1].name == "c.raw":  # as it starts, before the run knows of it
                 wait_until(lambda: len(transcode._running) == 2)
-                signal.raise_signal(signal.SIGINT)
+                raise KeyboardInterrupt
             return future
 
     monkeypatch.setattr(process, "ThreadPoolExecutor", Pool)
