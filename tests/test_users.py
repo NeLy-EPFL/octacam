@@ -489,3 +489,80 @@ def test_the_strip_judges_a_folder_as_the_start_does(client, tmp_path):
     locked.mkdir(mode=0o500)
     client.put("/api/settings", json={"record_directory": str(locked / "x")})
     assert _check_of(client, "Recording disk")["status"] == "error"
+
+
+def _launch(config_dir):
+    config = parse_config(find_config_file(config_dir))
+    controller = RecordingController(
+        CameraSystem.pending(),
+        RecordingSettings.from_config(config),
+        config_dir=config_dir,
+    )
+    return controller, create_app(controller, config)
+
+
+def test_a_folder_name_is_kept_for_its_day_only(rig, monkeypatch):
+    config_dir = rig[0]
+    path = find_config_file(config_dir)
+    path.write_text(
+        path.read_text().replace(
+            "fps = 100", 'fps = 100\nrelative_directory = "template/Fly1/001"'
+        )
+        + '\n[users.GE]\nname = "G"\n'
+    )
+    monkeypatch.setattr(users, "_today", lambda: "2026-12-25")
+
+    def folder(controller) -> str:
+        return controller.get_settings().relative_directory
+
+    controller, application = _launch(config_dir)
+    with TestClient(application) as client:
+
+        def choose(initials) -> str:
+            reply = client.post("/api/users/select", json={"initials": initials})
+            return reply.json()["settings"]["relative_directory"]
+
+        client.put("/api/settings", json={"relative_directory": "nobody/Fly9/001"})
+        # A first choice starts from the config, not in the last person's folder.
+        assert choose("MD") == "template/Fly1/001"
+        client.put("/api/settings", json={"relative_directory": "md/Fly3/002"})
+        assert choose("GE") == "template/Fly1/001"
+        assert choose("MD") == "md/Fly3/002"
+        assert choose("") == "nobody/Fly9/001"
+        choose("MD")
+        # As the take counter does it, with nobody choosing a user afterwards.
+        client.app.state.app_state.controller.update_settings(
+            relative_directory="md/Fly3/003"
+        )
+    controller.close()
+
+    controller, _ = _launch(config_dir)  # the same day: where MD was
+    assert folder(controller) == "md/Fly3/003"
+    controller.close()
+    monkeypatch.setattr(users, "_today", lambda: "2026-12-26")
+    controller, _ = _launch(config_dir)
+    assert controller.get_settings().user == "MD"
+    assert folder(controller) == "template/Fly1/001"
+    controller.close()
+
+
+def test_choosing_a_user_keeps_an_explicit_folder(rig, tmp_path):
+    config_dir = rig[0]
+    config = parse_config(find_config_file(config_dir))
+    sets = ["record.relative_directory=pilot/001"]
+    pinned = apply_overrides(config, sets)
+    controller = RecordingController(
+        CameraSystem.pending(),
+        RecordingSettings.from_config(pinned),
+        config_dir=config_dir,
+    )
+    application = create_app(controller, pinned, pinned=override_keys(sets))
+    with TestClient(application) as client:
+        client.put("/api/settings", json={"relative_directory": "pilot/002"})
+        client.post("/api/users/select", json={"initials": "MD"})
+        assert controller.get_settings().relative_directory == "pilot/002"
+        client.put("/api/settings", json={"save_dir": str(tmp_path / "mine")})
+        client.app.state.app_state.pinned = frozenset()
+        client.post("/api/users/select", json={"initials": ""})
+        assert controller.get_settings().save_dir == str(tmp_path / "mine")
+    controller.close()

@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import Field, field_validator
 
 from octacam import users as users_mod
-from octacam.config import USER_INITIALS_RE
+from octacam.config import USER_INITIALS_RE, RecordingSettings
 from octacam.disk_space import free_bytes, nearest_existing
 from octacam.web.background import Scans, answer_or_504
 from octacam.web.state import AppState, StrictModel
@@ -97,26 +97,25 @@ def router(state: AppState) -> APIRouter:
     def choose(initials: str) -> dict:
         if not state.config_dir:
             raise HTTPException(400, "No config directory is set for this session")
-        memory = users_mod.load_memory(state.config_dir)
-        current = controller.get_settings()
-        if current.user:  # their folder name comes back when they return
-            memory.relative_by_user[current.user] = current.relative_directory
-        try:
-            changes = users_mod.settings_for_user(
-                state.config,
-                initials,
-                memory.relative_by_user.get(initials),
-                pinned=state.pinned,
-            )
-            updated = controller.update_settings(**changes)
-        except RuntimeError as e:
-            raise HTTPException(409, str(e)) from None
-        except ValueError as e:
-            raise HTTPException(422, str(e)) from None
-        user = state.config.users.get(initials)
-        controller.plugins.on_user(user.plugins if user else {})
-        memory.last_user = initials
-        users_mod.save_memory(state.config_dir, memory)
+        with state.memory_lock:
+            state.remember_folder()  # theirs comes back when they return
+            memory = users_mod.load_memory(state.config_dir)
+            try:
+                changes = users_mod.settings_for_user(
+                    state.config,
+                    initials,
+                    _folder_name(state, memory, initials),
+                    pinned=state.pinned,
+                )
+                updated = controller.update_settings(**changes)
+            except RuntimeError as e:
+                raise HTTPException(409, str(e)) from None
+            except ValueError as e:
+                raise HTTPException(422, str(e)) from None
+            user = state.config.users.get(initials)
+            controller.plugins.on_user(user.plugins if user else {})
+            memory.last_user = initials
+            users_mod.save_memory(state.config_dir, memory)
         settings = dataclasses.asdict(updated)
         state.hub.publish("settings", settings)
         return settings
@@ -232,6 +231,22 @@ def router(state: AppState) -> APIRouter:
     return api
 
 
+def _folder_name(
+    state: AppState, memory: users_mod.UserMemory, initials: str
+) -> str | None:
+    """The recording folder name *initials* gets: theirs of today, else the config's
+    template expanded now. None keeps the one set: the launch's `--set`, or an
+    explicit folder with no base directory.
+    """
+    if (
+        "record.relative_directory" in state.pinned
+        or not state.controller.get_settings().record_directory
+    ):
+        return None
+    template = RecordingSettings.from_config(state.config).relative_directory
+    return memory.folder(initials) or template
+
+
 def choose_initial_user(state: AppState, user: str | None) -> None:
     """At startup: *user* (`--user`), else the last user on this machine when
     the rig still has them. An unknown *user* is a ValueError.
@@ -247,7 +262,7 @@ def choose_initial_user(state: AppState, user: str | None) -> None:
     changes = users_mod.settings_for_user(
         state.config,
         initials,
-        memory.relative_by_user.get(initials),
+        _folder_name(state, memory, initials),
         pinned=state.pinned,
     )
     state.controller.update_settings(**changes)

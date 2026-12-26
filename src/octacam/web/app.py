@@ -141,6 +141,7 @@ def create_app(
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.gather(*tasks)
+        state.remember_folder()
 
     app = FastAPI(title="octacam", version=octacam.__version__, lifespan=lifespan)
     app.state.app_state = state  # read by cli.gui

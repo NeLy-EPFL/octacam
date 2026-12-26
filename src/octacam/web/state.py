@@ -2,6 +2,7 @@
 
 import dataclasses
 import logging
+import threading
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ from octacam import process_jobs, updates
 from octacam.config import ConfigError, OctacamConfig, find_config_file, parse_config
 from octacam.controller import RecordingController
 from octacam.transform import DisplayTransform
+from octacam.users import load_memory, save_memory
 from octacam.web.hub import Hub
 from octacam.writer import FORMATS
 
@@ -91,6 +93,9 @@ class AppState:
     # background-processing notice (see refresh_jobs).
     jobs: dict = dataclasses.field(default_factory=lambda: {"live": [], "ended": []})
     _jobs_seen: set[str] = dataclasses.field(default_factory=set)
+    # Around each read and write of the remembered users (octacam.users).
+    memory_lock: threading.RLock = dataclasses.field(default_factory=threading.RLock)
+    _folder_seen: tuple[str, str] | None = None
 
     def adopt_config(self, raw: dict) -> None:
         """Make the active config just saved from `raw` live: the next save
@@ -105,6 +110,21 @@ class AppState:
             log.error("Saved config did not parse back; keeping the live one: %s", e)
             return
         self.controller.camera_system.apply_display_config(self.config.cameras)
+
+    def remember_folder(self) -> None:
+        """Store the user's recording folder name whenever it changed (an edit, the
+        next take's number), for their return or a relaunch today.
+        """
+        with self.memory_lock:
+            settings = self.controller.get_settings()
+            current = (settings.user, settings.relative_directory)
+            if not (self.config_dir and self.config.users and current[1]):
+                return
+            if current != self._folder_seen:
+                self._folder_seen = current
+                memory = load_memory(self.config_dir)
+                memory.set_folder(*current)
+                save_memory(self.config_dir, memory)
 
     def camera_configs(self) -> dict[str, CameraConfig]:
         """The active config's cameras by serial."""
