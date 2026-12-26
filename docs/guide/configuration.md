@@ -131,10 +131,10 @@ See [Processing → Transfer](processing.md#transfer).
 `[users.<initials>]` lists who records on this rig, each with where their data
 goes. Picking a user (the Record tab's **User**, or `--user MD` on `gui` and
 `record`) replaces `[transfer].directory` with theirs, gives each plugin their
-own folders (a sub-table named after the plugin), brings back the last folder
-name they recorded under, and notes them in each recording's summary. The last
-user is remembered on this machine; `octacam record` without `--user` records
-as them, and warns so, naming where the data goes.
+own folders (a sub-table named after the plugin), brings back the folder name they
+used earlier that day (else the config's), and notes them in each recording's
+summary. The last user is remembered on this machine; `octacam record` without
+`--user` records as them, and warns so, naming where the data goes.
 
 ```toml
 [users.MD]

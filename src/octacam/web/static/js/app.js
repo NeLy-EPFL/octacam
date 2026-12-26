@@ -249,12 +249,12 @@ async function main() {
     record.setWriterFailure(failed);
   }
 
-  // The Ready strip checks these folders.
+  // The Ready strip checks these folders: again when one changed.
   let folders = null;
-  function checkFolders(before, s) {
+  function checkFolders(s) {
     const now = JSON.stringify([s.record_directory || s.save_dir, s.transfer_directory]);
-    if (before !== null && now !== before) ready.refresh();
-    return now;
+    if (folders !== null && now !== folders) ready.refresh();
+    folders = now;
   }
 
   function handleJson(msg) {
@@ -293,7 +293,7 @@ async function main() {
         record.applySettings(msg);
         benchmark.applySettings(msg);
         usersPanel?.applySettings(msg);
-        folders = checkFolders(folders, msg);
+        checkFolders(msg);
         break;
       case "diagnostics":
         benchmark.applyReport(msg);

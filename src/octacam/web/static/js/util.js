@@ -82,15 +82,15 @@ export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// A .modal overlay: open() shows it, moves focus into its card and traps Tab
-// there; close() hides it and gives focus back to the opener. A backdrop click
-// or Escape calls dismiss(), which a subclass overrides to resolve a choice; with
-// one modal over another, Escape reaches the top one only.
 const openModals = [];
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") openModals.at(-1)?.dismiss();
 });
 
+// A .modal overlay: open() shows it, moves focus into its card and traps Tab
+// there; close() hides it and gives focus back to the opener. A backdrop click
+// or Escape calls dismiss(), which a subclass overrides to resolve a choice; with
+// one modal over another, Escape reaches the top one only.
 export class Modal {
   constructor(overlay) {
     this.overlay = overlay;

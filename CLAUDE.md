@@ -764,13 +764,33 @@ node-map browser (typed widgets, per-field reset, ROI auto-center; nodes writabl
 only while not grabbing cycle the preview grab). Plugin tabs live in a responsive
 overflow menu; theme is a rig config option overridable per-browser.
 
+**The server owns what a take uses; a page only shows it.** Camera rotation and
+flips (`camera_transform` messages; `saved_transform` in the descriptor is the
+config's), and the triggerbox's camera lines and lights (`PUT
+/api/triggerbox/spec`; `spec_rev` in every status tells newer from older): a page
+sends operator edits only, never a redraw, and goes back to the server's value when
+one is refused. The descriptor's `session` names one server run: a page from
+another run reloads. A take's start waits for the settings requests in flight
+(`util.js::settingsSaved`) and for each tab's `confirmStart()`.
+
+**Nothing on the request thread may wait for a disk or share the operator named**:
+a stat on a dead mount blocks for minutes, and six blocked requests use up the
+browser's connections, Stop included. `web/background.py`: `Scans` for the Ready
+strip's checks (a plugin's `doctor()` too), `answer_or_504` for a folder asked
+about. A user's remembered folder name (`users.UserMemory`) holds for its day.
+
+**During a take** `takebar.js` shows state, time left, losses, disk and the take's
+worst message (`RecordTab.trouble()`: since `take_began`, so a replayed or later
+info event never hides it), then `last_take`. Events carry an `id`, since a
+reconnect replays them. A hidden tab sends `want: false` for every camera.
+
 Frontend: `app.js` wires the page; `connection.js` the initial load, socket, mode
 and footer; `tabs.js` the `TabBar` and `loadPluginTabs`; `util.js` the shared
 helpers (`el`, `store`, `request`, `Modal`, `api`, `clampInput`). A plugin tab
 extends `serial.js::SerialTab` (the shared serial-status block, port picker,
 Reconnect and firmware banner; `setConnected`/`applyStatus`/`applyState`/
 `getStartParams`; an optional async `confirmStart()` returning false cancels a
-recording start), owns its panel markup and static `label`/`title`, and imports
+recording start, for a reminder or an edit the server did not take), owns its panel markup and static `label`/`title`, and imports
 `/js/util.js` and `/js/serial.js` itself; a `<name>_state` push goes to it by name.
 
 **Keyboard shortcuts** live in one place: `web/static/js/shortcuts.js`
@@ -779,8 +799,9 @@ recording start), owns its panel markup and static `label`/`title`, and imports
 button's `data-plugin`). One document-level `keydown` listener runs one binding
 table, which also generates the `?` help overlay and the button `title=` hints
 (so they can't drift). Invariants: every binding goes through the `suppressed()`
-guard (no bare key fires while a text/`select`/contenteditable is focused or a
-modal is open), no binding uses bare `Enter`/`Escape`/`Tab` (owned by
+guard (no bare key fires while a text/`select`/contenteditable is focused, and
+nothing while a modal is open; a `Ctrl/Cmd` binding blurs the field first, which
+commits it, and then acts), no binding uses bare `Enter`/`Escape`/`Tab` (owned by
 field/modal handlers), and actions **click the real control / call the real grid
 method** so gating (`disabled`), state-aware labels and confirms are reused.
 Recording start/stop is `Ctrl/Cmd+Enter` on purpose (a stray key must never

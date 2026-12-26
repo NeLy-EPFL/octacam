@@ -14,6 +14,7 @@ export class ReadyStrip {
   constructor() {
     this.strip = document.getElementById("ready-strip");
     this.checks = [];
+    this.pending = false; // one still runs
     this.open = false;
     this._busy = false; // a request is out: at most one, they hold a connection
     this._again = null; // asked for meanwhile: null, or whether forced
@@ -41,6 +42,7 @@ export class ReadyStrip {
     this._busy = false;
     if (d) {
       this.checks = d.checks || [];
+      this.pending = Boolean(d.pending);
       this.render();
       if (d.pending) this._soon = setTimeout(() => this.refresh(), PENDING_MS);
     }
@@ -77,7 +79,9 @@ export class ReadyStrip {
       "ready-summary",
       problems.length
         ? `${problems.length} thing${problems.length > 1 ? "s" : ""} to check before recording`
-        : "Ready to record"
+        : this.pending
+          ? "Checking\u2026"
+          : "Ready to record"
     );
     summary.type = "button";
     summary.setAttribute("aria-expanded", String(this.open));
