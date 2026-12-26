@@ -3,7 +3,7 @@
 // Drag the title bar to move, an edge or corner to resize; double-click the
 // title (or click its button) to maximize. Clicking a tile raises it.
 
-import { clamp, el, request } from "./util.js";
+import { clamp, el, lossText, request } from "./util.js";
 
 // A camera has a manual layout if it has a valid position or a valid size;
 // each falls back to a default on its own.
@@ -79,7 +79,10 @@ export class CameraGrid {
       <div class="tile-body">
         <canvas width="0" height="0"></canvas>
         <div class="tile-cross"><div class="cross-h"></div><div class="cross-v"></div></div>
-        <div class="tile-fail hidden">⚠ SAVE FAILED</div>
+        <div class="tile-badges">
+          <div class="tile-fail hidden">⚠ SAVE FAILED</div>
+          <div class="tile-stall hidden">⚠ NO FRAMES</div>
+        </div>
       </div>
       <button type="button" class="tile-max" title="Maximize" tabindex="-1"></button>
       <div class="tile-resize n" data-dir="n"></div>
@@ -105,6 +108,8 @@ export class CameraGrid {
       fpsEl: root.querySelector(".tile-fps"),
       droppedEl: root.querySelector(".tile-dropped"),
       failEl: root.querySelector(".tile-fail"),
+      stallEl: root.querySelector(".tile-stall"),
+      missed: 0, // trigger pulses without a frame, this take
       maxBtn: root.querySelector(".tile-max"),
       // cam.transform is what is shown; this is the server's, which recordings
       // bake in. They differ only while an edit is on its way (_pushTransform).
@@ -424,11 +429,16 @@ export class CameraGrid {
     }
   }
 
-  updateStats(index, { fps, dropped, writerFailed }) {
+  updateStats(index, { fps, dropped, missed, stalled, writerFailed }) {
     const t = this.tiles[index];
     if (!t) return;
     if (typeof fps === "number") t.fpsEl.textContent = `${fps.toFixed(2)} fps`;
+    if (typeof missed === "number") t.missed = missed;
     if (typeof dropped === "number") this._setDropped(t, dropped);
+    if (stalled !== undefined) {
+      t.el.classList.toggle("stalled", stalled);
+      t.stallEl.classList.toggle("hidden", !stalled);
+    }
     if (writerFailed !== undefined) {
       t.nameEl.classList.toggle("failed", writerFailed);
       t.nameEl.title = writerFailed
@@ -439,7 +449,7 @@ export class CameraGrid {
   }
 
   _setDropped(t, dropped) {
-    t.droppedEl.textContent = dropped > 0 ? `${dropped} dropped` : "";
+    t.droppedEl.textContent = lossText(dropped, t.missed);
   }
 
   async _draw(t, blob, meta) {

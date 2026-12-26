@@ -21,7 +21,19 @@
   <div id="update-banner" class="hidden"></div>
   <div id="jobs-banner" class="hidden" role="status" aria-live="polite"></div>
 
-  <main id="grid"></main>
+  <div id="stage">
+    <!-- The running take, or how the last one ended (js/takebar.js). -->
+    <div id="take-bar" hidden>
+      <span id="take-state"></span>
+      <span id="take-time" title="Until the take ends, or its length so far when a plugin ends it"></span>
+      <span id="take-loss" title="Lost frames of all cameras. Missed: trigger pulses a camera gave no frame for."></span>
+      <span id="take-disk" title="Free space where this take is recorded, as the time it lasts at this take's rate once that is known"></span>
+      <span id="take-note"></span>
+      <button type="button" id="take-stop" title="The Record tab's button, from any tab">Stop</button>
+    </div>
+    <main id="grid"></main>
+  </div>
+  <div id="take-live" class="visually-hidden" role="status"></div>
 
   <div id="sidebar-resizer" title="Drag to resize the control panel"></div>
 

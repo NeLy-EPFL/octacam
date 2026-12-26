@@ -2448,6 +2448,171 @@ def test_users_are_picked_and_added_from_the_record_tab(static_server, browser):
         page.close()
 
 
+# --------------------------------------------- the page on canned server messages
+
+
+def _fulfill(answer: dict, route) -> None:
+    route.fulfill(json=answer)
+
+
+@pytest.fixture
+def stubbed(static_server, browser):
+    """The whole page over canned answers for `cameras` cameras: the server's
+    messages come from the test, `_push(page, type, **fields)`.
+    """
+    pages = []
+
+    def open_page(cameras: int = 2) -> Page:
+        page = browser.new_page()
+        pages.append(page)
+        page.clock.install()
+        system = _system_payload(ready=True)
+        first = system["cameras"][0]
+        system["cameras"] = [
+            {**first, "index": i, "serial": f"S{i}", "name": f"cam{i}"}
+            for i in range(cameras)
+        ]
+        for url, answer in (
+            ("**/api/**", {}),
+            ("**/api/system", system),
+            ("**/api/state", _state_payload(ready=True)),
+        ):
+            page.route(url, functools.partial(_fulfill, answer))
+        page.add_init_script(_WS_STUB)
+        page.goto(f"{static_server}/index.html", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "(n) => document.querySelectorAll('#grid .tile').length === n", arg=cameras
+        )
+        page.wait_for_function("() => window.__wsSockets?.at(-1)?.onmessage")
+        return page
+
+    yield open_page
+    for page in pages:
+        page.close()
+
+
+def _push(page: Page, kind: str, **fields) -> None:
+    page.evaluate("(m) => window.__pushWs(m)", {"type": kind, **fields})
+
+
+def _take(*cameras: dict, **fields) -> dict:
+    """The telemetry of a running take; `cameras` are changes to a healthy one."""
+    healthy = {"fps": 50.0, "frames": 500, "dropped": 0, "missed": 0}
+    return {
+        **_state_payload(ready=True),
+        "state": "recording",
+        "recording_id": 1,
+        "take_began": 1000.0,
+        "remaining_ms": 3_600_000,
+        "disk_free_bytes": 201_000_000_000,
+        "cameras": [
+            {"name": f"cam{i}", "serial": f"S{i}", "writer_failed": False}
+            | healthy
+            | camera
+            for i, camera in enumerate(cameras)
+        ],
+        **fields,
+    }
+
+
+def _stalled(page: Page) -> list[bool]:
+    return page.eval_on_selector_all(
+        "#grid .tile", "els => els.map(e => e.classList.contains('stalled'))"
+    )
+
+
+def test_a_camera_that_stops_during_a_take_is_marked_on_its_tile(stubbed):
+    page = stubbed()
+    silent = {"fps": 0}
+    _push(page, "telemetry", **_take({}, {**silent, "missed": 3, "dropped": 5}))
+    assert _stalled(page) == [False, True]
+    assert page.locator(".tile-stall").nth(1).is_visible()
+    assert page.text_content(".tile:nth-child(2) .tile-dropped") == (
+        "5 dropped (3 missed)"
+    )
+    _push(page, "telemetry", **_take({}, {}))
+    assert _stalled(page) == [False, False]
+    # Not before its first frame, nor in the preview.
+    _push(page, "telemetry", **_take({}, {**silent, "frames": 0}))
+    assert _stalled(page) == [False, False]
+    _push(page, "telemetry", **_take({}, silent, state="preview"))
+    assert _stalled(page) == [False, False]
+    # An external trigger, or a plugin's source, may pause: all cameras at once.
+    external = {"fps": 50.0, "duration_s": 20.0, "trigger_source": "external"}
+    _push(page, "telemetry", **_take(silent, silent, settings=external))
+    assert _stalled(page) == [False, False]
+    _push(page, "telemetry", **_take({}, silent, settings=external))
+    assert _stalled(page) == [False, True]
+    _push(page, "telemetry", **_take(silent, silent))
+    assert _stalled(page) == [True, True]
+
+
+def test_the_take_bar_says_how_long_the_disk_lasts(stubbed):
+    page = stubbed()
+    _push(page, "telemetry", **_take({}, {}))
+    assert page.text_content("#take-disk") == "disk: 201 GB free"
+    page.clock.fast_forward(60_000)
+    # 2 GB a minute, 198 GB of it to use: longer than the hour left.
+    left = _take({}, {}, disk_free_bytes=199_000_000_000, remaining_ms=3_540_000)
+    _push(page, "telemetry", **left)
+    assert page.text_content("#take-disk") == "disk: 99 min left"
+    assert not page.locator("#take-disk.bad").count()
+    page.clock.fast_forward(60_000)
+    left = _take({}, {}, disk_free_bytes=101_000_000_000, remaining_ms=3_480_000)
+    _push(page, "telemetry", **left)
+    assert page.text_content("#take-disk") == "disk: 2 min left"
+    assert page.locator("#take-disk.bad").count()
+
+
+def test_the_worst_message_of_a_take_stays_until_the_next(stubbed):
+    page = stubbed()
+
+    def status() -> str:
+        return page.text_content("#record-status")
+
+    def event(i, time, level, message):
+        _push(page, "event", id=i, time=time, level=level, message=message)
+
+    ended = {
+        "save_dir": "/data/261226_test/Fly1/001",
+        "aborted": False,
+        "in_sync": False,
+        "warnings": ["Camera cam1 recorded no frame", "Camera cam0 missed 2"],
+        "frames": {"cam0": 500, "cam1": 0},
+    }
+    _push(page, "telemetry", **_take({}, {}))
+    event(1, 1001.0, "error", "Camera cam1 stopped")
+    event(2, 1002.0, "warning", "Camera cam0 missed 2")
+    assert page.text_content("#take-note") == "Camera cam1 stopped"
+    assert page.title().startswith("\N{WARNING SIGN} 1:00:00 left")
+    _push(page, "state", **_take({}, {}, state="preview", last_take=ended))
+    event(3, 1003.0, "info", "Recording finished")
+    assert status() == "Camera cam1 stopped"
+    assert page.text_content("#take-state") == "Check this take"
+    note = page.text_content("#take-note")
+    assert "261226_test/Fly1/001" in note and "0 to 500 frames" in note
+    assert "recorded no frame (and 1 more" in note
+    assert page.title() == "octacam"
+    # A clean take after it: nothing of the last one is left.
+    _push(page, "telemetry", **_take({}, {}, take_began=2000.0, recording_id=2))
+    assert page.text_content("#take-note") == ""
+    clean = {**ended, "in_sync": True, "warnings": []}
+    _push(page, "state", **_take(state="preview", take_began=2000.0, last_take=clean))
+    event(4, 2003.0, "info", "Recording finished")
+    assert status() == "Recording finished"
+    assert page.text_content("#take-note").endswith("all aligned")
+
+
+def test_events_replayed_on_a_reconnect_are_shown_once(stubbed):
+    page = stubbed()
+    for i in (1, 2, 1, 2, 3):
+        _push(page, "event", id=i, time=1.0, level="info", message=f"event {i}")
+    shown = page.eval_on_selector_all(
+        "#events .event span", "els => els.map(e => e.textContent)"
+    )
+    assert shown == ["event 1", "event 2", "event 3"]
+
+
 # --------------------------------------------------- the page on a real server
 
 
@@ -2517,6 +2682,7 @@ def live(tmp_path):
             controller=controller,
             app=app,
             config_dir=config_dir,
+            save_dir=Path(controller.get_settings().save_dir),
             stop=stop,
         )
         running.append(rig)
@@ -2816,4 +2982,32 @@ def test_the_ready_strip_follows_the_folder_and_leaves_during_a_take(
     wait_until(lambda: rig.controller.state == "recording", timeout=10)
     rig.controller.stop_recording()
     page.wait_for_selector("#ready-strip:not([hidden])")
+    page.close()
+
+
+def test_a_take_is_readable_and_stopped_from_any_tab(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    _click(page, "[data-tab=camera]")
+    assert not page.is_visible("#take-bar")
+    page.keyboard.press("Control+Enter")
+    page.wait_for_function(
+        "() => document.getElementById('take-time').textContent.endsWith(' left')"
+    )
+    page.wait_for_function("() => /^0:\\d\\d:\\d\\d left/.test(document.title)")
+    assert page.text_content("#take-state") == "REC"
+    assert page.text_content("#take-live") == "Recording"
+    page.click("#take-stop")
+    page.wait_for_function(
+        "() => document.getElementById('take-state').textContent === 'Saved'"
+    )
+    note = page.text_content("#take-note")
+    (frames,) = set(rig.controller.snapshot()["last_take"]["frames"].values())
+    assert note == f"\N{HORIZONTAL ELLIPSIS}/{'/'.join(rig.save_dir.parts[-3:])}: " + (
+        f"2 cameras, {frames} frames each, all aligned"
+    )
+    assert not page.is_visible("#take-stop") and page.title() == "octacam"
+    page.reload()
+    page.wait_for_selector("#conn-state.online")
+    assert page.text_content("#take-note") == note
     page.close()

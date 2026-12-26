@@ -160,12 +160,74 @@ body {
   border-color: var(--text-dim);
 }
 
-/* ------------------------------------------------------- camera grid */
+/* ------------------------------------------- take bar, camera grid */
+
+#stage {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* The connection banner lies over the top edge: keep the time left readable. */
+body:has(#banner:not(.hidden)) #stage { padding-top: 30px; }
+body:has(#take-bar.live) #update-banner { display: none; }
+
+/* js/takebar.js. Large while a take runs: it is read from the bench. */
+#take-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 18px;
+  padding: 5px 12px;
+  background: var(--panel);
+  border-bottom: 2px solid var(--green);
+  font-size: 14px;
+}
+#take-bar[hidden], #take-bar [hidden] { display: none; }
+#take-bar.live { border-bottom-color: var(--red); font-size: 18px; }
+#take-bar.bad { border-bottom-color: var(--red); }
+#take-state { font-weight: 700; }
+#take-bar.live #take-state { color: var(--red); }
+#take-bar.bad:not(.live) #take-state { color: var(--red); }
+#take-time {
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+#take-loss, #take-disk.bad { color: var(--red); font-weight: 700; }
+#take-note { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
+#take-bar.live #take-note { font-size: 15px; font-weight: 600; }
+#take-note.error { color: var(--red); }
+#take-note.warning { color: var(--amber); }
+#take-stop {
+  margin-left: auto;
+  padding: 6px 26px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--red);
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+#take-stop:disabled { opacity: 0.55; cursor: default; }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 #grid {
   position: relative;
   flex: 1;
   min-width: 0;
+  min-height: 0;
   overflow: hidden;
   /* Contain the tiles' (unbounded, raise-counter) z-indexes in their own
      stacking context so they can never climb over the banner or modals. */
@@ -334,17 +396,24 @@ body {
   background: var(--lime);
 }
 
-/* Badge over a tile whose writer failed (a red name tint alone is easy to
-   miss on a busy grid). */
-.tile-fail {
+/* Badges over a tile whose writer failed or whose camera stopped (a red name
+   tint alone is easy to miss on a busy grid). */
+.tile-badges {
   position: absolute;
   top: 6px;
   left: 6px;
   z-index: 3;
+  display: flex;
+  gap: 6px;
+}
+.tile.stalled { border-color: var(--red); }
+.tile-stall { font-size: 16px; }
+.tile-fail { font-size: 10px; }
+.tile-fail,
+.tile-stall {
   padding: 2px 7px;
   background: var(--red);
   color: #fff;
-  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.05em;
   border-radius: 3px;
@@ -1460,6 +1529,9 @@ details.adv-group[open] > summary.adv-group-head { margin-bottom: 6px; }
     overflow-y: auto;
   }
 
+  /* The take bar stays in view while the page scrolls. */
+  #stage { display: contents; }
+  #take-bar { position: sticky; top: 0; z-index: 5; }
   #grid {
     flex: none;
     height: 45vh;

@@ -18,6 +18,7 @@ GUI's status and its Stop button.
 
 import contextlib
 import dataclasses
+import itertools
 import logging
 import os
 import threading
@@ -125,6 +126,8 @@ class RecordingController:
         # recordings can still tell them apart.
         self._recording_seq = 0
         self._listeners: list = []
+        self._event_ids = itertools.count(1)
+        self._last_take: dict | None = None
         self._free_space = FreeSpace()
         self.events: deque = deque(maxlen=100)
         self._last_diagnostic: dict | None = None
@@ -158,7 +161,13 @@ class RecordingController:
         is `"info"`, `"warning"` or `"error"`.
         """
         getattr(log, level)(message)
-        entry = {"time": time.time(), "level": level, "message": message}
+        # The id: a reconnecting page is sent events it already shows.
+        entry = {
+            "id": next(self._event_ids),
+            "time": time.time(),
+            "level": level,
+            "message": message,
+        }
         self.events.append(entry)
         self._notify("event", entry)
 
@@ -677,6 +686,7 @@ class RecordingController:
                 self._set_state("finishing")
             take.teardown()
             self._recordings_made += 1
+            self._last_take = _take_outcome(take)
             self._finish_take(take)
         except Exception:
             log.exception("Recording monitor crashed; forcing idle")
@@ -915,6 +925,9 @@ class RecordingController:
             "duration_limit_s": take.ceiling[1] if take and take.ceiling else None,
             "recording_id": recording_id,
             "recordings_made": self._recordings_made,
+            # When the running or last take began, in the events' clock.
+            "take_began": take.start_wall_ns / 1e9 if take else None,
+            "last_take": self._last_take,
             "save_dir": settings.save_dir,
             "disk_free_bytes": self._free_space.get(settings.save_dir) or 0,
             "settings": dataclasses.asdict(settings),
@@ -923,6 +936,18 @@ class RecordingController:
                 for camera in self.camera_system
             ],
         }
+
+
+def _take_outcome(take: Take) -> dict:
+    """What the GUI says of a finished take until the next one."""
+    sync = take.sync or {"ok": False, "warnings": []}
+    return {
+        "save_dir": take.settings.save_dir,
+        "aborted": take.aborted,
+        "in_sync": sync["ok"],
+        "warnings": sync["warnings"],
+        "frames": {t.name: t.frames for t in take.camera_takes},
+    }
 
 
 def _camera_status(camera, writer_failed: bool) -> dict:

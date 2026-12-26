@@ -50,7 +50,14 @@ export function clampInput(input) {
   return c;
 }
 
-export function formatBytes(n) {
+// Lost frames, of a camera or a take: `missed` trigger pulses gave no frame, and
+// where the video is filled for them `dropped` counts them too.
+export function lossText(dropped, missed) {
+  if (!dropped) return missed ? `${missed} missed` : "";
+  return `${dropped} dropped${missed ? ` (${missed} missed)` : ""}`;
+}
+
+export function formatBytes(n, digits = 2) {
   const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let v = Math.max(0, n);
   let i = 0;
@@ -58,7 +65,7 @@ export function formatBytes(n) {
     v /= 1000;
     i += 1;
   }
-  return `${v.toFixed(2)} ${units[i]}`;
+  return `${v.toFixed(digits)} ${units[i]}`;
 }
 
 export function formatHMS(ms) {
