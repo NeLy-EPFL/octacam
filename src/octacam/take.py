@@ -64,6 +64,9 @@ PRIME_SETTLE_PERIODS = 4
 # delivers ~10-30 ms after its pulse); the take then stops on the train's end.
 TRAIN_END_MARGIN_S = 0.3
 
+# A board's rate this close to the set one is that rate (its period is in whole us).
+FPS_TOLERANCE = 5e-4
+
 # While recording, a camera that delivered nothing for this long (and for this many
 # periods) is reported.
 SILENT_AFTER_S = 1.0
@@ -574,6 +577,17 @@ class Take:
             else settings
         )
         self.clock = resolve_pulse_clock(clock_settings, plugins, plugin_params)
+        # A board runs only some rates (a triggerbox whole ones): the videos and the
+        # summary then say the real one.
+        if self.clock.source == "managed" and settings.fps > 0:
+            fps = round(1e9 / self.clock.period_ns, 3)
+            if abs(fps / settings.fps - 1) > FPS_TOLERANCE:
+                self.settings = dataclasses.replace(settings, fps=fps)
+                event(
+                    "warning",
+                    f"The trigger board cannot run at {settings.fps:g} fps: this take "
+                    f"runs at {fps:g} fps",
+                )
         # octacam drives the trigger, so it can prime the cameras.
         self.primed = settings.trigger_source in ("software", "managed")
         self.hooks_timeout_s = start_sequence_timeout_s(

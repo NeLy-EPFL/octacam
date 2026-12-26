@@ -2,6 +2,8 @@
 not arm.
 """
 
+import json
+
 import pytest
 from helpers import wait_until
 from test_triggerbox_board import PtyBoard
@@ -33,13 +35,13 @@ def start(tmp_path):
     """
     opened = []
 
-    def start(plugins, params):
+    def start(plugins, params, fps=50.0):
         manager = PluginManager(plugins)
         manager.setup_all()
         controller = RecordingController(
             CameraSystem(backend="fake"),
             RecordingSettings(
-                fps=50,
+                fps=fps,
                 duration_s=60,
                 save_dir=str(tmp_path / "take"),
                 trigger_source="managed",
@@ -91,6 +93,20 @@ def test_a_take_whose_board_does_not_arm_is_stopped(board, start):
     wait_until(lambda: not controller.recording_active, timeout=3)
     errors = [e["message"] for e in controller.events if e["level"] == "error"]
     assert errors[0] == "Recording stopped: the triggerbox did not arm"
+
+
+@pytest.mark.parametrize(("fps", "real"), [(12.5, 12), (29.97, 30), (60, 60)], ids=str)
+def test_a_take_says_the_rate_its_board_really_runs_at(
+    board, start, tmp_path, fps, real
+):
+    params = {"triggerbox": {"fps": round(fps), "duration_ms": 60_000}}
+    controller, result = start([TriggerboxPlugin(device=board.device)], params, fps)
+    assert result.ok
+    summary = tmp_path / "take" / "octacam_recording" / "recording_summary.json"
+    assert json.loads(summary.read_text())["fps_target"] == real
+    told = [e["message"] for e in controller.events if "cannot run at" in e["message"]]
+    assert bool(told) == (fps != real)
+    assert not told or told[0].endswith(f"this take runs at {real} fps")
 
 
 def test_an_unknown_plugin_name_is_a_usage_error():

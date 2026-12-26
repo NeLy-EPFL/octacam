@@ -301,6 +301,7 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         # (re)open arm it again. Not during a recording: they must not touch its train.
         self._preview_fps: int | None = None
         self._preview_armed = False
+        self._misfits: list[str] = []  # the last ones told (_tell_misfits)
 
     @classmethod
     def from_options(cls, options: dict) -> TriggerboxPlugin:
@@ -861,7 +862,54 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             len(arm.cameras),
             len(arm.lights),
         )
+        self._tell_misfits(arm, lights)
         return self._send_arm(arm, subject)
+
+    def _tell_misfits(self, arm: ArmSpec, lights: Sequence[LightChannel]) -> None:
+        """Warn, once per change, of an exposure that does not fit between the pulses
+        and of a pulse train that does not blink. A camera whose exposure cannot be
+        read is left out.
+        """
+        period_us = 1e6 / arm.fps
+        shortest = min((pulse for _pin, pulse, _delay in arm.cameras), default=None)
+        us = "\N{MICRO SIGN}s"
+        misfits = []
+        for name, _delay, exposure in self._camera_windows():
+            if exposure is None or shortest is None:
+                continue
+            if exposure > period_us:
+                misfits.append(
+                    f"{name}'s exposure ({exposure:.0f} {us}) is longer than a frame "
+                    f"at {arm.fps} fps ({period_us:.0f} {us}): it will miss pulses"
+                )
+            elif shortest >= exposure:
+                # Measured on a Grasshopper3 (TriggerOverlap = ReadOut).
+                misfits.append(
+                    f"the camera pulse ({shortest} {us}) is not shorter than {name}'s "
+                    f"exposure ({exposure:.0f} {us}): the camera may ignore the board "
+                    "and run at its own rate. Shorten pulse_us or lengthen the exposure"
+                )
+        for light in lights:
+            if light.mode != "pulse_train":
+                continue
+            if light.freq_hz <= 0:
+                misfits.append(
+                    f"the pulse train on {light.pin} has no freq_hz: no light"
+                )
+            elif light.pulse_us >= 1e6 / light.freq_hz:
+                misfits.append(
+                    f"the pulse train on {light.pin} stays on: its pulse "
+                    f"({light.pulse_us} {us}) is as long as its period at "
+                    f"{light.freq_hz:g} Hz"
+                )
+        for misfit in misfits:
+            if misfit in self._misfits:
+                continue
+            if self.controller is not None:
+                self.controller.event("warning", f"triggerbox: {misfit}")
+            else:
+                log.warning("triggerbox: %s", misfit)
+        self._misfits = misfits
 
     def _send_arm(self, arm: ArmSpec, subject: str) -> bool:
         """Arm and report any failure; whether the board runs. A failed write or a

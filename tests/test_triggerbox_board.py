@@ -165,3 +165,41 @@ def test_a_board_is_flashed_during_its_preview_but_not_during_a_take(board, plug
     assert plugin.link_status()["busy"] is True
     assert not plugin.flash_firmware().ok
     assert board.running
+
+
+def test_an_exposure_that_does_not_fit_the_pulses_is_told_once_per_change(plugin):
+    told = []
+    exposures = {"left": 5000.0, "right": 5000.0, "blind": None}
+    plugin.controller = SimpleNamespace(
+        recording_active=False,
+        event=lambda level, message: told.append((level, message)),
+        camera_system=[
+            SimpleNamespace(name=n, trigger_window_us=lambda n=n: (0.0, exposures[n]))
+            for n in exposures
+        ],
+    )
+    spec = {"fps": 80, "cameras": [{"pin": "D13", "pulse_us": 500}]}
+    plugin.on_preview_start(spec)
+    assert not told
+
+    exposures.update(left=400.0, right=20_000.0)
+    plugin.on_preview_start(spec)
+    plugin.on_preview_start(spec)
+    assert [level for level, _message in told] == ["warning", "warning"]
+    assert "is not shorter than left's exposure (400" in told[0][1]
+    assert "right's exposure (20000" in told[1][1]
+    assert "it will miss pulses" in told[1][1]
+
+
+@pytest.mark.parametrize(
+    ("freq_hz", "pulse_us", "told"),
+    [(10, 5000, None), (10, 100_000, "stays on"), (0, 5000, "no light")],
+)
+def test_a_pulse_train_that_does_not_blink_is_told(
+    plugin, caplog, freq_hz, pulse_us, told
+):
+    light = {"channel": 3, "mode": "pulse_train", "freq_hz": freq_hz}
+    plugin.on_preview_start({"fps": 80, "lights": [{**light, "pulse_us": pulse_us}]})
+    warnings = [m for m in caplog.messages if "the pulse train on D7" in m]
+    assert len(warnings) == (told is not None)
+    assert not told or told in warnings[0]
