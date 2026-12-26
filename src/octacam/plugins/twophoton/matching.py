@@ -1067,7 +1067,7 @@ def render_twophoton_manifest(
     -- `{folder.path: fly_folder_name}` for whichever unclaimed folders the
     caller has decided belong to a specific fly (same decision the sweep
     itself makes, shown here purely as a preview -- see
-    `cli._attribute_unclaimed_folder`); absent entries default to the
+    `sweep.attribute`); absent entries default to the
     generic bucket. *cut_offs* -- `{folder name: message}` for unclaimed
     ThorSync folders whose recording was cut off; a matched one carries its
     own `thorsync_cut_off` in the match entry. Both are listed up front
@@ -1227,7 +1227,7 @@ def _thorimage_base_name(name: str) -> str:
 
     Used only to derive a fly's *known* ThorImage prefix from its already-
     claimed matches -- an unclaimed candidate is compared against that prefix
-    with a direct `startswith` check (see `cli._attribute_unclaimed_folder`),
+    with a direct `startswith` check (see `sweep.attribute`),
     not by computing its own base name, so a same-session folder like
     `Fly1_Zstack_000` still correctly matches a known `Fly1` prefix even
     though its own base name would be `Fly1_Zstack`.
@@ -1260,7 +1260,7 @@ def _fly_prefix(name: str) -> str | None:
 def _thorimage_group_key(name: str) -> str:
     """The key used to group same-fly ThorImage folders when there's no
     *existing* claimed fly to attribute against at all (see
-    `cli._promote_generic_2p_only_flies`) -- the leading `Fly<N>` token
+    `reconcile.promote_generic`) -- the leading `Fly<N>` token
     when present, else the plain trailing-recording-number-stripped base
     name.
 
@@ -1271,7 +1271,7 @@ def _thorimage_group_key(name: str) -> str:
     `"Fly1_Zstack"` and `"Fly1"`, two different keys) -- confirmed via a
     real promotion run that split one such batch into two separate new Fly
     folders. `_fly_prefix` already exists as exactly this coarser,
-    modality-agnostic signal elsewhere (`_attribute_unclaimed_folder`'s own
+    modality-agnostic signal elsewhere (`sweep.attribute`'s own
     fallback), so grouping prefers it first and only falls back to
     `_thorimage_base_name` for a name with no `Fly<N>` token at all (a
     sync-correlated or otherwise non-Fly-prefixed name).
@@ -1290,7 +1290,7 @@ def _thorimage_detail(name: str) -> str:
 
     Used to fold a matched 2P folder's own detail into the reconciled
     `RecordingN_2P`/`RecordingN_Synced` directory name (see
-    `cli._reconcile_sessions`), so the surface-level name hints at what's
+    `reconcile.reconcile`), so the surface-level name hints at what's
     inside without opening it -- e.g. `Recording1_2P_Zstack` instead of a
     bare `Recording1_2P`.
     """
