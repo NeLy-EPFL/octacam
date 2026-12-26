@@ -872,6 +872,10 @@ class RecordingController:
         diag = self._diag_thread
         if diag is not None and diag.is_alive():
             diag.join(timeout=30)
+        # A start hook may still hang (a board's USB reset). When it returns, no
+        # preview may get its trigger back: nobody would stop it any more.
+        with self._lock:
+            self._set_state("idle")
         self.camera_system.close()
 
     # ---------------------------------------------------------- benchmark

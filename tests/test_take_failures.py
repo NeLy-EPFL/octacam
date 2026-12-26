@@ -580,8 +580,9 @@ class HeldStart(Plugin):
         self.calls.append("held stops")
 
 
+@pytest.mark.parametrize("closed", [False, True], ids=["running", "closed"])
 def test_a_start_that_outlasts_its_take_leaves_nothing_on(
-    fake_system, tmp_path, monkeypatch
+    fake_system, tmp_path, monkeypatch, closed
 ):
     monkeypatch.setattr(take_module, "START_HOOKS_TIMEOUT_S", 0.1)
     calls = []
@@ -619,12 +620,15 @@ def test_a_start_that_outlasts_its_take_leaves_nothing_on(
         # The hook still has the hardware: no other take may start.
         again = controller.start_recording(confirm_overwrite=True)
         assert again.status == StartResult.BUSY
+        if closed:
+            controller.close()
     finally:
         held.answered.set()
         start.join(10)
     # What it armed is stopped again, the next board was not armed at all, and the
-    # preview has its trigger back.
-    assert calls == [*ended, "held armed", "held stops", "board stops", "preview"]
+    # preview has its trigger back, unless octacam was closed meanwhile.
+    ended += ["held armed", "held stops", "board stops"]
+    assert calls == (ended if closed else [*ended, "preview"])
 
 
 def test_nothing_starts_moving_after_a_stop(fake_system, tmp_path):
