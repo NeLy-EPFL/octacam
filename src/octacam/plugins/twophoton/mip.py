@@ -28,6 +28,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from octacam.ffmpeg import find_ffmpeg
+from octacam.transcode import atomic_output
+
 log = logging.getLogger("octacam")
 
 MIP_FILENAMES = {
@@ -121,13 +124,10 @@ def find_zstacks(root: Path) -> Iterator[Path]:
 
 
 def _write_png(path: Path, rgb) -> None:
-    from octacam.ffmpeg import find_ffmpeg
-
     h, w, _ = rgb.shape
     # Temp then rename: a killed run must not leave a truncated PNG that the
     # next run's "all outputs exist" check would accept as done.
-    tmp = path.with_name(f".{path.stem}.partial.png")
-    try:
+    with atomic_output(path) as tmp:
         subprocess.run(
             [
                 find_ffmpeg(),
@@ -151,9 +151,6 @@ def _write_png(path: Path, rgb) -> None:
             input=rgb.tobytes(),
             check=True,
         )
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 def render_zstack_mips(
