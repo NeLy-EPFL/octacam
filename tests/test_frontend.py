@@ -2633,6 +2633,7 @@ def test_the_pages_own_remarks_are_not_the_takes_trouble(stubbed):
             "0 frames each",
         ),
     ],
+    ids=["saved", "unlike-cameras", "aborted-with-a-failure", "given-up"],
 )
 def test_the_take_bar_says_how_a_take_ended(stubbed, change, state, says):
     page = stubbed()

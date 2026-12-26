@@ -11,6 +11,9 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Added
 
+- 2-photon option `skip_folders` (default `["analysis"]`): folders at the top of the
+  destination that hold no recordings. Leaving out a large analysis folder saves over a
+  minute per run.
 - `pip` and `uv tool` installs of octacam now contain the board sketches, so `octacam
   flash` works without a clone. The plugins guide has a new section on flashing a board.
 - A misspelled option of the triggerbox, twophoton or flywheel plugin is warned about at
@@ -210,6 +213,11 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- 2-photon: sessions keep their `RecordingN` number. After you delete one, the others
+  keep their names. Only a session that started earlier and comes in later renumbers its
+  fly.
+- Reading a ThorSync recording takes about 120 MB of memory instead of 1 GB per 10
+  minutes recorded.
 - A recording with `trigger_source = "managed"` does not start when nothing can trigger
   the cameras (no trigger plugin, a board that is unplugged or has incompatible
   firmware, or "Arm with recording" off), and says what to do. If the board fails to arm
@@ -372,6 +380,25 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- 2-photon: a take is paired only with 2P data that started with it. A take ThorSync did
+  not record no longer gets the next take's data, which shifted the whole series by one.
+  If the clocks of the two computers are more than 30 s apart, octacam pairs by the
+  offset that fits the takes and warns.
+- 2-photon, with `delete_share_data`: a share folder is deleted only when every file of
+  it is in a copy compared by content and nothing changed since. A share that drops out,
+  a `SyncData` folder shared by two takes, and a ThorImage name used twice in a day no
+  longer lose data.
+- 2-photon: data of a recorded take you have not processed yet stays on the share, and
+  the log names the take. Before, it was filed as data without a take.
+- 2-photon: a copy that was cut short is finished by the next run, and so is a
+  renumbering or a delete on the share. A folder named `*.octacam-deleting` there is
+  already safe at the destination.
+- `octacam twophoton reconcile --all` no longer merges flies of different days.
+- `octacam twophoton reassemble` no longer replaces a complete stack by the few frames
+  left beside it.
+- A take stopped early in ThorImage and processed again on its own keeps the frame
+  timing it borrows from its day's completed takes.
+- The terminal keeps showing what you type after a synced 2-photon render.
 - "Overwrite?" now holds for the folder it names. Before, a folder that another browser
   chose in the meantime was overwritten instead.
 - A light edit just as a take starts can no longer replace the take's trigger with an
