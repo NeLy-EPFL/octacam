@@ -342,7 +342,13 @@ def record(
                 confirm_overwrite=True, plugin_params=plugin_params or None
             )
             if not result.ok:
-                sys.exit(f"Failed to start recording: {result.message}")
+                hint = (
+                    " (if another device triggers the cameras, add --no-plugins)"
+                    if settings.trigger_source == "external"
+                    and controller.get_settings().trigger_source == "managed"
+                    else ""
+                )
+                sys.exit(f"Failed to start recording: {result.message}{hint}")
             _drive_record_progress(controller, settings.duration_s)
             controller.join()
         finally:

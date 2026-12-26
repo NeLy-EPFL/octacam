@@ -63,7 +63,12 @@ from octacam.plugins.triggerbox.protocol import (
     TriggerboxLink,
     dim_duty,
 )
-from octacam.plugins.triggerbox.train import period_us, plan_train, pulse_count
+from octacam.plugins.triggerbox.train import (
+    _FW_DEFAULT_PULSE_US,
+    period_us,
+    plan_train,
+    pulse_count,
+)
 
 log = logging.getLogger("octacam")
 
@@ -892,7 +897,8 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         read is left out.
         """
         period_us = 1e6 / arm.fps
-        shortest = min((pulse for _pin, pulse, _delay in arm.cameras), default=None)
+        pulses = [pulse or _FW_DEFAULT_PULSE_US for _pin, pulse, _delay in arm.cameras]
+        shortest = min(pulses, default=None)
         us = "\N{MICRO SIGN}s"
         misfits = []
         for name, _delay, exposure in self._camera_windows():

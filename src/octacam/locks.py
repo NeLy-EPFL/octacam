@@ -48,7 +48,10 @@ def instance_lock(config_dir: Path) -> Iterator[None]:
     path = _lock_path(config_dir)
     try:
         # The handle outlives this block: it holds the lock.
-        handle = open(path, "a+")  # noqa: SIM115
+        try:
+            handle = open(path, "a+")  # noqa: SIM115
+        except PermissionError:  # another user made it: reading is enough to lock it
+            handle = open(path)  # noqa: SIM115
     except OSError as e:
         log.debug("Instance lock %s unavailable (%s); relying on camera lock", path, e)
         yield
@@ -59,10 +62,11 @@ def instance_lock(config_dir: Path) -> Iterator[None]:
         except OSError:
             handle.seek(0)
             raise RigInUse(handle.read().strip() or "unknown") from None
-        handle.seek(0)
-        handle.truncate()
-        handle.write(f"{os.getpid()}\n")
-        handle.flush()
+        if handle.writable():
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"{os.getpid()}\n")
+            handle.flush()
         yield
 
 

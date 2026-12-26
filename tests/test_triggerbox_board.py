@@ -167,7 +167,26 @@ def test_a_board_is_flashed_during_its_preview_but_not_during_a_take(board, plug
     assert board.running
 
 
-def test_an_exposure_that_does_not_fit_the_pulses_is_told_once_per_change(plugin):
+def test_a_flash_that_waited_for_the_port_leaves_a_new_take_alone(board, plugin):
+    plugin.controller = SimpleNamespace(recording_active=False, camera_system=[])
+    results = []
+    flash = threading.Thread(target=lambda: results.append(plugin.flash_firmware()))
+    asked = []
+    real = plugin.busy_reason
+    plugin.busy_reason = lambda: asked.append(1) or real()
+    with plugin.port_lock:  # a reconnect holds it
+        flash.start()
+        wait_until(lambda: asked)
+        plugin.controller.recording_active = True
+    flash.join(10)
+    assert not results[0].ok and "recording is active" in results[0].message
+    assert board.log == ["identify"]
+
+
+@pytest.mark.parametrize("pulse_us", [500, 0], ids=["set", "the firmware's"])
+def test_an_exposure_that_does_not_fit_the_pulses_is_told_once_per_change(
+    plugin, pulse_us
+):
     told = []
     exposures = {"left": 5000.0, "right": 5000.0, "blind": None}
     plugin.controller = SimpleNamespace(
@@ -178,7 +197,7 @@ def test_an_exposure_that_does_not_fit_the_pulses_is_told_once_per_change(plugin
             for n in exposures
         ],
     )
-    spec = {"fps": 80, "cameras": [{"pin": "D13", "pulse_us": 500}]}
+    spec = {"fps": 80, "cameras": [{"pin": "D13", "pulse_us": pulse_us}]}
     plugin.on_preview_start(spec)
     assert not told
 

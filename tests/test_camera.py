@@ -112,6 +112,45 @@ def test_a_file_saved_during_the_preview_keeps_the_image_size(previewing_system)
     assert (cam.width, cam.height) == (640, 480)
 
 
+@pytest.mark.parametrize("centered", [False, True])
+def test_a_file_saved_during_the_preview_keeps_the_image_position(
+    previewing_system, monkeypatch, centered
+):
+    # A streaming camera locks these nodes, and pylon leaves a locked one out. The
+    # emulated camera does neither, so this drops them from pylon's text.
+    from octacam.cameras import basler
+
+    cam = previewing_system.camera_at(0)
+    cam.set_geometry(width=640, height=480)
+    cam.stop()
+    cam.join()
+    cam.set_feature("OffsetX", 128)
+    cam.set_feature("OffsetY", 64)
+    get_node = cam.backend.get_node
+
+    def with_center(name, kind):  # nodes the emulated camera lacks
+        return centered if name == "CenterX" else get_node(name, kind)
+
+    monkeypatch.setattr(cam.backend, "get_node", with_center)
+    real = basler.pylon.FeaturePersistence.SaveToString
+
+    def streaming(nodemap):
+        lines = real(nodemap).splitlines(keepends=True)
+        return "".join(line for line in lines if not line.startswith("Offset"))
+
+    monkeypatch.setattr(basler.pylon.FeaturePersistence, "SaveToString", streaming)
+    saved = cam.save_params()
+    values = cam.backend.config_values(saved)
+    assert values["OffsetY"] == "64"
+    assert values.get("OffsetX") == (None if centered else "128")
+
+    cam.set_feature("OffsetX", 0)
+    cam.set_feature("OffsetY", 0)
+    cam.load_params(saved)
+    assert get_node("OffsetX", "int") == (0 if centered else 128)
+    assert get_node("OffsetY", "int") == 64
+
+
 def test_a_parameter_file_the_camera_refuses_is_named(previewing_system, tmp_path):
     previewing_system.stop()
     file = tmp_path / f"{EMULATED_SERIALS[0]}.pfs"

@@ -206,6 +206,8 @@ _STREAM_LOCKED = (
     ("BinningVertical", "int"),
     ("Width", "int"),
     ("Height", "int"),
+    ("OffsetX", "int"),
+    ("OffsetY", "int"),
     ("PixelFormat", "enum"),
     ("SensorReadoutMode", "enum"),
     ("AcquisitionBurstFrameCount", "int"),
@@ -331,10 +333,19 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
         """
         content = pylon.FeaturePersistence.SaveToString(self.raw.GetNodeMap())
         saved = self.config_values(content)
+        # A centered image has no offset to set: pylon refuses a file with one.
+        centered = {
+            f"Offset{axis}"
+            for axis in "XY"
+            if saved.get(f"Center{axis}") == "1"
+            or self.get_node(f"Center{axis}", "bool")
+        }
         added = [
             f"{name}\t{value}\n"
             for name, kind in _STREAM_LOCKED
-            if name not in saved and (value := self.get_node(name, kind)) is not None
+            if name not in saved
+            and name not in centered
+            and (value := self.get_node(name, kind)) is not None
         ]
         lines = content.splitlines(keepends=True)
         header = sum(1 for _ in itertools.takewhile(lambda x: x[0] == "#", lines))

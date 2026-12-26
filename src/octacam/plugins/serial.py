@@ -485,6 +485,9 @@ class SerialPlugin[L: SerialLink](Plugin):
                 "OCTACAM_ARDUINO_DIR to the folder that holds it",
             )
         with self.port_lock:
+            # A take may have started while this waited for the port.
+            if (busy := self.busy_reason()) is not None:
+                return fw.FlashResult(False, busy)
             device, reason = serial_ports.resolve_device(self.configured_device)
             if device is None:
                 return fw.FlashResult(False, reason)

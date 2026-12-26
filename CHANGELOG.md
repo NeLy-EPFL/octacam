@@ -432,10 +432,14 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - Changing the image size during a triggered or free-running preview no longer switches
   the preview to the software trigger.
 - Basler parameter files saved during the preview, also those saved with each recording,
-  now include the image size, binning and pixel format. Before, a relaunch from a
-  recording could use another image size.
+  now include the image size and position, binning and pixel format. Before, a relaunch
+  from a recording could use another part of the image.
 - A Basler left in another pixel format is set back to Mono8. Frames of a wrong format
   or size end that camera's recording with an error instead of giving a garbled video.
+- The warning about a camera pulse that is not shorter than the exposure also comes for
+  the firmware's own pulse length (`pulse_us` left out or 0).
+- Firmware is no longer written to a board on which a take has just started.
+- One octacam per rig also holds between two users of the computer.
 - A camera that refuses the exposure, gain or trigger input from its parameter file says
   so and names the value it keeps. A Basler file that cannot be loaded is named, instead
   of "the cameras may be in use".

@@ -386,6 +386,20 @@ def test_save_params_undoes_preview_software_trigger_source():
     assert values["TriggerSource"] == "Line0"
 
 
+def test_one_failed_read_of_the_trigger_input_changes_nothing(monkeypatch, caplog):
+    nm = FakeNodeMap()
+    nm.TriggerSource = FakeEnum("Line3")
+    backend, _cam = _open_backend(nm)
+    real = backend.get_node
+    monkeypatch.setattr(backend, "get_node", lambda *_args: None)
+    backend.load_params("")
+    backend._note_trigger_source()
+    monkeypatch.setattr(backend, "get_node", real)
+    backend.set_trigger_source(False)
+    assert nm.TriggerSource.value == "Line3"
+    assert "using Line" not in caplog.text
+
+
 def test_a_camera_left_on_software_gets_a_trigger_input_and_says_which(caplog):
     # An earlier session's preview left it on Software, and no file names an input: a
     # hardware trigger would never be heard.

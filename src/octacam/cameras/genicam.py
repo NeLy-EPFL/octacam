@@ -299,7 +299,9 @@ class GenICamBackend(CameraBackend):
             elif self._original_trigger_source is not None:
                 self.set_node("TriggerSource", "enum", self._original_trigger_source)
             else:
-                self._choose_trigger_input()
+                self._note_trigger_source()  # one failed read is no reason to guess
+                if self._original_trigger_source is None:
+                    self._choose_trigger_input()
         except BackendError as e:
             log.warning(
                 "Failed to set trigger source on camera %s: %s", self._serial, e
