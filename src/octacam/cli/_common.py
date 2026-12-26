@@ -8,6 +8,7 @@ import os
 import shlex
 import socket
 import sys
+import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -36,6 +37,28 @@ def stderr_console() -> Console:
     from rich.console import Console
 
     return Console(stderr=True)
+
+
+def log_as_job() -> None:
+    """Log as a detached job from here on: each message on one line, however long,
+    with its date and time, in the colors `octacam jobs attach` shows.
+    """
+    from rich.console import Console
+    from rich.logging import RichHandler
+    from rich.text import Text
+
+    class JobLogHandler(RichHandler):
+        def render(self, *, record, traceback, message_renderable):
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.created))
+            level = self.get_level_text(record)
+            return Text.assemble(
+                (when, "log.time"), " ", level, " ", message_renderable
+            )
+
+    # Far wider than any path: the log is a file, and rich would wrap it.
+    console = Console(stderr=True, width=10_000)
+    log.handlers.clear()
+    log.addHandler(JobLogHandler(console=console, markup=False))
 
 
 #: `-v/--verbose`, which every command takes.

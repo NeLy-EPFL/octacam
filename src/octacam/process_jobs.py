@@ -60,6 +60,8 @@ _STALE_STARTING_AGE_S = 30.0
 # Progress writes are throttled to this; transitions write at once.
 _STATUS_WRITE_MIN_INTERVAL_S = 1.0
 _FOLLOW_INTERVAL_S = 0.5
+# How long `jobs cancel` watches a job end: discarding the encodes takes a moment.
+CANCEL_WAIT_S = 10.0
 
 
 # ---------------------------------------------------------------------------
@@ -534,6 +536,10 @@ class JobLockError(RuntimeError):
 
 def worker_start(jd: Path) -> Worker:
     """Attach the current process to `jd` as its worker: lock + mark running."""
+    # `cancel` sends SIGINT, which a job started from a background shell script
+    # inherits as ignored (and would hand on to its ffmpegs).
+    with contextlib.suppress(ValueError):  # not on the main thread
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     status = read_status(jd) or JobStatus(job_id=jd.name)
     status.pid = os.getpid()
     status.state = RUNNING
@@ -699,6 +705,17 @@ def cancel(status: JobStatus) -> bool:
         return True
     except OSError:
         return False
+
+
+def wait_ended(status: JobStatus, timeout_s: float = CANCEL_WAIT_S) -> bool:
+    """Whether the job's worker is gone, waiting up to *timeout_s* for it."""
+    jd = job_dir(status.job_id)
+    deadline = time.monotonic() + timeout_s
+    while is_live(jd):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
 
 
 def pause(status: JobStatus) -> bool:

@@ -16,6 +16,7 @@ from typer.core import TyperCommand
 from octacam.cli._common import (
     Verbose,
     command,
+    log_as_job,
     positive,
     resolve_config_arg,
     stderr_console,
@@ -542,6 +543,8 @@ def process(
         and job_dir is None
         and stderr_console().is_terminal
     )
+    if job_dir is not None:
+        log_as_job()
     try:
         with process_jobs.worker(job_dir) as reporter:
             pipeline.run(
