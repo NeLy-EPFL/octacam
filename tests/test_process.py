@@ -351,6 +351,20 @@ def test_transcodes_run_side_by_side(tmp_path, monkeypatch, toml, raw_output, at
     assert _names(folder) == ["a.mp4", "bad.mkv", "c.mp4", "d.mp4"]
 
 
+def test_two_captures_of_one_name_never_both_go(tmp_path, monkeypatch):
+    # Both would become a.mp4: only the one that did may be deleted.
+    encodes = _Encodes(monkeypatch)
+    for name in ("a.mkv", "a.raw"):
+        (tmp_path / name).write_bytes(b"x")
+    thread, result = _in_thread(tmp_path, delete_source=True)
+    wait_until(lambda: encodes.running)
+    time.sleep(0.1)
+    encodes.release("a")
+    thread.join(20)
+    assert result == [None]
+    assert _names(tmp_path) == ["a.mp4", "a.raw"]
+
+
 def test_a_pause_waits_for_every_running_encode(tmp_path, monkeypatch):
     # The GUI and `jobs list` say "paused" once the machine is free, not before.
     encodes = _Encodes(monkeypatch)

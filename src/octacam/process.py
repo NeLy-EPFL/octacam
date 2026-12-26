@@ -401,7 +401,7 @@ def transcode_videos(
     """
     skipped = planned = 0
     outputs: dict[int, Path] = {}  # by job: encodes end in any order
-    running: dict[Future[Path], int] = {}
+    running: dict[Future[Path], int] = {}  # to its job
     progress = bar(len(jobs)) if bar else None
     reporter.begin_phase("transcode", len(jobs))
 
@@ -437,19 +437,24 @@ def transcode_videos(
             for index, job in enumerate(jobs, 1):
                 source = job.input_path
                 folder = source.parent
+                output = source.with_suffix(".mp4")
                 transcode = batch.configs[folder].transcode
                 if not options.dry_run:  # a dry run (often mid-session) never waits
                     # ffmpeg's own output would mix with another's.
                     limit = 1 if options.raw_output else transcode.jobs
                     while running and (
                         len(running) >= limit
+                        # A .raw beside a .mkv of the same name: the first one counts.
+                        or any(
+                            jobs[i - 1].input_path.with_suffix(".mp4") == output
+                            for i in running.values()
+                        )
                         or process_jobs.pause_reasons(reporter, options.ignore_capture)
                     ):
                         collect(timeout=1.0)
                     process_jobs.pause_gate(
                         reporter, unit="file", ignore_capture=options.ignore_capture
                     )
-                output = source.with_suffix(".mp4")
                 reporter.item_started(index, len(jobs), source)
                 stale = output.exists() and is_stale(output, source)
                 if stale:
