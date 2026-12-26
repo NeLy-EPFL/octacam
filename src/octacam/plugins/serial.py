@@ -332,9 +332,8 @@ class SerialPlugin[L: SerialLink](Plugin):
             log.info("%s: %s firmware %s", self.name, self.device, check.detail)
         elif check.state is S.OUTDATED:
             log.warning(
-                "%s: %s is out of date \N{EM DASH} %s; run `octacam flash` (or the "
-                "Flash "
-                "firmware button) to upload the current build. It still works.",
+                "%s: %s runs another build of its firmware \N{EM DASH} %s. It still "
+                "works; `octacam flash` or the Flash firmware button uploads this one.",
                 self.name,
                 self.device,
                 check.detail,
@@ -482,8 +481,8 @@ class SerialPlugin[L: SerialLink](Plugin):
         if self.needed_build is None:
             return fw.FlashResult(
                 False,
-                "the sketch source was not found; auto-flash is unavailable (flash "
-                "manually with arduino-cli, or set OCTACAM_ARDUINO_DIR)",
+                "the sketch source was not found: reinstall octacam, or set "
+                "OCTACAM_ARDUINO_DIR to the folder that holds it",
             )
         with self.port_lock:
             device, reason = serial_ports.resolve_device(self.configured_device)

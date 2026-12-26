@@ -39,9 +39,9 @@ _DEFAULT_FLASH_TIMEOUT_S = 300.0
 @dataclass(frozen=True)
 class FirmwareSpec:
     """What a plugin's board should run, and how to flash it. `sketch_dir`
-    holds `<sketch_dir.name>.ino`, as arduino-cli requires; None without a
-    source checkout (a wheel install), where a board is never classified by its
-    build or flashed.
+    holds `<sketch_dir.name>.ino`, as arduino-cli requires; without it (None) a
+    board is never classified by its build or flashed. `foreign_versions` are
+    protocol versions another firmware answers with under the same banner.
     """
 
     name: str
@@ -51,6 +51,7 @@ class FirmwareSpec:
     protocol_version: int
     build_define: str
     build_header: str = "fw_build_info.h"
+    foreign_versions: tuple[int, ...] = ()
 
     @property
     def main_ino(self) -> Path | None:
@@ -63,7 +64,7 @@ class FirmwareState(StrEnum):
     """How the firmware on the board relates to the sketch on disk."""
 
     CURRENT = "current"  # name + version + build all match: up to date
-    OUTDATED = "outdated"  # right name + version, different source (drift)
+    OUTDATED = "outdated"  # right name + version, another build (older or newer)
     WRONG_VERSION = "wrong_version"  # right name, wrong protocol version
     WRONG_BOARD = "wrong_board"  # a different firmware banner entirely
     UNIDENTIFIED = "unidentified"  # no banner (blank board? wrong board? wedged link?)
@@ -76,6 +77,7 @@ class FirmwareCheck:
     state: FirmwareState
     detail: str
     needed_build: str
+    older_protocol: bool = False  # WRONG_VERSION, and an older one of this sketch
 
     @property
     def needs_flash(self) -> bool:
@@ -84,10 +86,10 @@ class FirmwareCheck:
     @property
     def safe_to_auto_flash(self) -> bool:
         """Whether a reflash may skip the operator's confirmation: only for this
-        board on stale firmware. A blank or foreign board never may, since a
-        flash overwrites whatever it runs.
+        sketch in another build or an older protocol. A flash overwrites whatever
+        the board runs, so a blank or foreign board or a newer protocol never may.
         """
-        return self.state in (FirmwareState.OUTDATED, FirmwareState.WRONG_VERSION)
+        return self.state is FirmwareState.OUTDATED or self.older_protocol
 
     def to_dict(self) -> dict:
         return {
@@ -137,7 +139,7 @@ def sketch_fingerprint(
 
 def source_build(spec: FirmwareSpec) -> str | None:
     """The fingerprint of *spec*'s sketch on disk: the build a current board
-    reports. None without a source checkout or when the sketch cannot be read.
+    reports. None when the sketch is missing or cannot be read.
     """
     if spec.sketch_dir is None:
         return None
@@ -178,8 +180,8 @@ def classify(
     nv = spec.protocol_version
     prefix = spec.banner_prefix.upper()
 
-    def check(state: FirmwareState, detail: str) -> FirmwareCheck:
-        return FirmwareCheck(state, detail, needed_build)
+    def check(state: FirmwareState, detail: str, older: bool = False) -> FirmwareCheck:
+        return FirmwareCheck(state, detail, needed_build, older)
 
     if name is None:
         return check(
@@ -193,12 +195,15 @@ def classify(
             return check(
                 FirmwareState.WRONG_VERSION,
                 f"the board runs protocol v{version} but octacam speaks v{nv}",
+                older=version is not None
+                and version < nv
+                and version not in spec.foreign_versions,
             )
         if build != needed_build:
-            shown = build or "an older build (no fingerprint)"
+            shown = f"build {build}" if build else "an older build (no fingerprint)"
             return check(
                 FirmwareState.OUTDATED,
-                f"the board runs {shown}; the current source is {needed_build}",
+                f"the board runs {shown}, this octacam has build {needed_build}",
             )
         return check(FirmwareState.CURRENT, f"up to date (build {needed_build})")
     return check(
@@ -208,20 +213,18 @@ def classify(
 
 
 def resolve_sketch_dir(sketch_name: str) -> Path | None:
-    """The `arduino/<sketch_name>` folder of a source checkout
-    (`OCTACAM_ARDUINO_DIR` names the `arduino` dir instead), or None: the
-    wheel does not ship the sketches, and without one only flashing is lost.
+    """The folder of the sketch *sketch_name*, or None: in `OCTACAM_ARDUINO_DIR`, a
+    source checkout's `arduino/`, or the package's (an install's copy; in a checkout
+    its files are links into the former).
     """
-    candidates: list[Path] = []
+    package = Path(__file__).resolve().parent
+    folders = [package.parents[1] / "arduino", package / "arduino"]
     env = os.environ.get(_ENV_ARDUINO_DIR)
     if env:
-        candidates.append(Path(env) / sketch_name)
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        candidates.append(parent / "arduino" / sketch_name)
-    for c in candidates:
-        if (c / f"{sketch_name}.ino").is_file():
-            return c
+        folders.insert(0, Path(env))
+    for folder in folders:
+        if (folder / sketch_name / f"{sketch_name}.ino").is_file():
+            return folder / sketch_name
     return None
 
 
@@ -295,9 +298,8 @@ def preflight(spec: FirmwareSpec, cli: str | None) -> tuple[bool, str]:
     if ino is None or not ino.is_file():
         expected = f" (expected {ino})" if ino else ""
         return False, (
-            f"the {spec.name} sketch source was not found{expected}; auto-flash "
-            "needs a source checkout. Set OCTACAM_ARDUINO_DIR, or flash manually "
-            "with arduino-cli."
+            f"the {spec.name} sketch source was not found{expected}. Reinstall "
+            "octacam, or set OCTACAM_ARDUINO_DIR to the folder that holds it."
         )
     core = core_installed(cli, spec.fqbn)
     core_id = ":".join(spec.fqbn.split(":")[:2])

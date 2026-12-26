@@ -14,23 +14,9 @@ import typer
 from octacam.cli._common import Verbose, command, resolve_config_arg, stderr_console
 
 if TYPE_CHECKING:
-    from octacam.config import OctacamConfig
     from octacam.plugins.serial import SerialPlugin
 
 log = logging.getLogger("octacam")
-
-
-def _load_config_or_empty(config_dir: Path | None) -> OctacamConfig:
-    """Load a rig config if present, else the default (empty) one."""
-    from octacam.config import OctacamConfig, load_config_dir
-
-    if config_dir is None:
-        return OctacamConfig()
-    try:
-        return load_config_dir(config_dir)
-    except Exception as e:
-        log.debug("flash: could not load config at %s: %s", config_dir, e)
-        return OctacamConfig()
 
 
 def _flashable_plugins(plugins, only: str | None) -> list[SerialPlugin]:
@@ -98,8 +84,8 @@ def _flash_one(
             return 0 if prov.get("firmware_ok") else 1
         if prov.get("needed_build") is None:
             console.print(
-                "  Flash it manually with arduino-cli, or set OCTACAM_ARDUINO_DIR to "
-                "a checkout's arduino/ folder."
+                "  Reinstall octacam, or set OCTACAM_ARDUINO_DIR to the folder that "
+                "holds the sketch."
             )
         return 1
     if not prov.get("needs_flash"):
@@ -137,8 +123,8 @@ def _flash_one(
 def preflight_firmware(plugins, *, assume_yes: bool) -> None:
     """At record start, offer to reflash a stale board: prompt on a TTY unless
     `--yes`; under `--yes`, or headless with `auto_flash`, flash without
-    asking, but only a board known to run an old build of this sketch (never a
-    blank or foreign one); otherwise warn.
+    asking, but only a board running this sketch in another build or an older
+    protocol (`safe_to_auto_flash`); otherwise warn.
     """
     from octacam.plugins.serial import SerialPlugin
 
@@ -160,7 +146,7 @@ def preflight_firmware(plugins, *, assume_yes: bool) -> None:
         safe = bool(prov.get("safe_to_auto_flash"))
         auto = bool(prov.get("auto_flash"))
         msg = (
-            f"{p.name}: board firmware on {device} is out of date \N{EM DASH} "
+            f"{p.name}: the firmware on {device} is not this octacam's \N{EM DASH} "
             f"{prov.get('detail', '')}"
         )
         do_flash = False
@@ -279,11 +265,13 @@ def flash(
     from rich.console import Console
 
     from octacam import locks
+    from octacam.config import OctacamConfig, load_config_dir
 
     console = Console()
+    config = OctacamConfig()
     if config_dir is not None:
         config_dir = resolve_config_arg(config_dir)
-    config = _load_config_or_empty(config_dir)
+        config = load_config_dir(config_dir)
     if config_dir is None and not plugin and not config.plugins:
         raise typer.BadParameter(
             "give a rig config directory or --plugin <name>", param_hint="--plugin"

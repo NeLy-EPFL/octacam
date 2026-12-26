@@ -224,6 +224,7 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         banner_prefix=BANNER,
         protocol_version=PROTOCOL_VERSION,
         build_define="TRIGGERBOX_FW_BUILD",
+        foreign_versions=(3,),  # the opto firmware (see protocol.py)
     )
     default_device = DEFAULT_DEVICE
     reconnect_path = "/api/triggerbox/reconnect"

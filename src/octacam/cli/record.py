@@ -191,8 +191,8 @@ def record(
             "--yes",
             "-y",
             help="Before recording, reflash without asking a serial plugin's board "
-            "that runs an old build of its firmware (a blank or foreign board is "
-            "only warned about).",
+            "that runs another build of its firmware, or one with an older protocol "
+            "(a newer protocol, a blank or a foreign board is only warned about).",
         ),
     ] = False,
     force: Annotated[

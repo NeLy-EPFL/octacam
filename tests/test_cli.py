@@ -22,6 +22,7 @@ from octacam.cameras import BackendError, BackendUnavailable
 from octacam.cli import app
 from octacam.cli._common import browser_skip_reason, port_available, resolve_enabled
 from octacam.cli.wizard import _build_config_doc, _resolve_backend
+from octacam.config import ConfigError
 from octacam.firmware import FirmwareSpec
 from octacam.plugins.base import PluginManager
 from octacam.plugins.serial import SerialPlugin
@@ -2382,7 +2383,7 @@ def test_flash_without_the_sketch_never_calls_a_board_up_to_date(
     assert "source build: (not available)" in flat
     assert "? unknown \N{EM DASH} the sketch source was not found" in flat
     assert "up to date" not in flat
-    assert ("Flash it manually with arduino-cli" in flat) is (flags != ["--check"])
+    assert ("Reinstall octacam" in flat) is (flags != ["--check"])
     assert "uploaded build" not in flat
     assert fake_triggerbox.devices == ["/dev/x"]
 
@@ -2443,6 +2444,12 @@ def test_flash_reports_a_board_that_does_not_open():
     )
     assert result.exit_code == 1, result.output
     assert "could not open the board" in result.output
+
+
+def test_flash_reports_a_broken_config(tmp_path):
+    (tmp_path / "octacam_config.toml").write_text("[[plugins\n")
+    result = runner.invoke(app, ["flash", str(tmp_path), "--check"])
+    assert isinstance(result.exception, ConfigError)  # main: one line and exit 2
 
 
 @pytest.mark.parametrize(("plugin", "exit_code"), [("bogus", 1), ("", 0)])
@@ -2588,7 +2595,7 @@ def test_record_preflight_asks_on_a_tty_and_warns_of_an_unidentified_board(
     assert asked == ["Upload the current firmware to /dev/ttyACM0?"]
     assert plugin.flashed == (1 if answer else 0)
     err = " ".join(capsys.readouterr().err.split())
-    assert "board firmware on /dev/ttyACM0 is out of date" in err
+    assert "the firmware on /dev/ttyACM0 is not this octacam's" in err
     assert "the board sent no identity" in err
 
 
