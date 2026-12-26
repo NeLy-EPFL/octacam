@@ -794,6 +794,8 @@ input[type="radio"], input[type="checkbox"] { accent-color: var(--accent); }
   color: var(--text-dim);
 }
 
+#unsaved-note { text-align: center; color: var(--amber); }
+
 #footer-status {
   display: flex;
   align-items: center;

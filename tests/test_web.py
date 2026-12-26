@@ -834,9 +834,9 @@ def test_live_transform_is_baked_into_display_recording(client, tmp_path):
     r = client.put("/api/cameras/0/transform", json={"rotation_deg": 90})
     assert r.status_code == 200
     assert r.json()["transform"] == {
-        "rotation_deg": 90,
-        "flip_h": False,
-        "flip_v": False,
+        "scale_x": 1.0,
+        "scale_y": 1.0,
+        "rotation_deg": 90.0,
     }
 
     response = client.post("/api/recording/start", json={"confirm_overwrite": False})
@@ -1066,6 +1066,31 @@ def test_transform_endpoint_locked_while_recording(client):
     )
     blocked = client.put("/api/cameras/0/transform", json={"rotation_deg": 90})
     assert blocked.status_code == 409
+
+
+def test_system_gives_the_live_transform_beside_the_saved_one(tmp_path):
+    """What is recorded now, for every page; a scale's size, which a video cannot
+    hold, stays the config's, or the next save would rewrite it.
+    """
+    active = _config_dir(
+        tmp_path / "rig",
+        "".join(
+            f'[[cameras]]\nserial_number = "{s}"\nscale_x = 1.5\n'
+            for s in EMULATED_SERIALS
+        ),
+    )
+    controller, app = _save_client(tmp_path, active)
+    saved = {"scale_x": 1.5, "scale_y": 1.0, "rotation_deg": 0.0}
+    live = {"scale_x": -1.5, "scale_y": 1.0, "rotation_deg": 90.0}
+    try:
+        with TestClient(app) as client, client.websocket_connect("/api/ws") as ws:
+            client.put("/api/cameras/0/transform", json=live)
+            assert _next_message(ws, "camera_transform")["transform"] == live
+            first, second = client.get("/api/system").json()["cameras"]
+            assert (first["transform"], first["saved_transform"]) == (live, saved)
+            assert (second["transform"], second["saved_transform"]) == (saved, saved)
+    finally:
+        controller.close()
 
 
 # --------------------------------------------- camera parameters / config save
@@ -1633,6 +1658,20 @@ def test_consecutive_active_saves_patch_the_last_one(tmp_path):
                 for c in client.get("/api/system").json()["cameras"]
             ]
             assert transforms == [180.0, 90.0]
+    finally:
+        controller.close()
+
+
+def test_config_save_refuses_another_rigs_cameras(tmp_path):
+    # A page left open from another rig would write its cameras into this config.
+    active = _config_dir(tmp_path / "rig")
+    controller, app = _save_client(tmp_path, active)
+    cams = [{"serial": s} for s in (EMULATED_SERIALS[0], "0815-0009")]
+    try:
+        with TestClient(app) as client:
+            r = client.post("/api/config/save", json={"cameras": cams})
+            assert r.status_code == 409 and "0815-0009" in r.json()["detail"]
+            assert (active / "octacam_config.toml").read_text() == "[gui]\n"
     finally:
         controller.close()
 

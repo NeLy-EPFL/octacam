@@ -17,24 +17,26 @@ const DRAG_THRESHOLD = 4;
 const ZOOM_MAX = 8;
 const ZOOM_STEP = 1.15;
 const norm360 = (deg) => ((deg % 360) + 360) % 360;
+const VIEW_LOCKED =
+  "Rotation and flips are locked during a take: they are part of its video. " +
+  "Change them after it.";
 
-// A tile's displayed transform: the configured base composed with the
-// browser-only runtime rotate/flip, in the shape the server stores.
-function effectiveTransform(t) {
-  const b = t.cam.transform;
-  const r = t.runtime;
-  return {
-    scale_x: (b.scale_x || 1) * r.fx,
-    scale_y: (b.scale_y || 1) * r.fy,
-    rotation_deg: norm360((b.rotation_deg || 0) + r.rot),
-  };
-}
+// A display transform as the server stores it, with a 0 scale read as 1.
+const displayTransform = (v) => ({
+  scale_x: v.scale_x || 1,
+  scale_y: v.scale_y || 1,
+  rotation_deg: norm360(v.rotation_deg || 0),
+});
+const sameTransform = (a, b) =>
+  JSON.stringify(displayTransform(a)) === JSON.stringify(displayTransform(b));
 
 export class CameraGrid {
-  constructor(container, cameras, { onSelect, onRename, onViewChange } = {}) {
+  constructor(container, cameras, { onSelect, onRename, onViewChange, onTransform, notify } = {}) {
     this.container = container;
     this.onSelect = onSelect;
     this.onRename = onRename; // async (index, name) -> canonical name | null
+    this.onTransform = onTransform; // a shown or saved transform may have changed
+    this.notify = notify;
     // Called when the resolution/crop the server should send changes.
     this.onViewChange = onViewChange;
     this.tiles = [];
@@ -104,7 +106,11 @@ export class CameraGrid {
       droppedEl: root.querySelector(".tile-dropped"),
       failEl: root.querySelector(".tile-fail"),
       maxBtn: root.querySelector(".tile-max"),
-      runtime: { rot: 0, fx: 1, fy: 1 },
+      // cam.transform is what is shown; this is the server's, which recordings
+      // bake in. They differ only while an edit is on its way (_pushTransform).
+      serverTransform: cam.transform,
+      pushing: false,
+      pushAgain: false,
       // natW/natH: the decoded JPEG's size; sensorW/sensorH: the full sensor,
       // used for all layout math; crop*: the sensor rectangle the frame covers
       // (the whole sensor unless the server crops a zoomed tile).
@@ -315,8 +321,14 @@ export class CameraGrid {
     this._nameEdit?.finish(false);
   }
 
-  // op: {rotateDelta?, flipH?, flipV?, reset?}; scope: "all" | "selected"
+  // op: {rotateDelta?, flipH?, flipV?, reset?}; scope: "all" | "selected".
+  // `reset` goes back to the saved config's. Refused during a take, as the server
+  // would: the screen must not show what the videos do not have.
   applyView(op, scope) {
+    if (this._recording) {
+      this.notify?.("warning", VIEW_LOCKED);
+      return;
+    }
     const targets =
       scope === "all"
         ? this.tiles
@@ -324,29 +336,68 @@ export class CameraGrid {
           ? [this.tiles[this.selected]]
           : [];
     for (const t of targets) {
-      const r = t.runtime;
-      if (op.reset) {
-        r.rot = 0;
-        r.fx = 1;
-        r.fy = 1;
-      } else {
-        r.rot = (r.rot + (op.rotateDelta || 0)) % 360;
-        if (op.flipH) r.fx = -r.fx;
-        if (op.flipV) r.fy = -r.fy;
-      }
-      this._applyTransform(t);
-      this._layoutCanvas(t);
+      const v = displayTransform(op.reset ? t.cam.saved_transform : t.cam.transform);
+      v.rotation_deg = norm360(v.rotation_deg + (op.rotateDelta || 0));
+      if (op.flipH) v.scale_x = -v.scale_x;
+      if (op.flipV) v.scale_y = -v.scale_y;
+      this._showTransform(t, v);
       this._pushTransform(t);
     }
-    // A rotate/flip changes which sensor region a zoomed tile shows: re-request
-    // its crop, or the tile shows the old orientation's region.
-    if (targets.length) this._notifyView();
   }
 
-  // Mirror the on-screen transform to the server so a "display"-form recording
-  // bakes in what is shown. Fire-and-forget: a 409 while recording is ignored.
-  _pushTransform(t) {
-    request("PUT", `/api/cameras/${t.index}/transform`, effectiveTransform(t));
+  // Send a tile's transform to the server, which bakes it into recordings and
+  // tells every browser. One request at a time, the newest edit last; a refused
+  // one goes back to the server's.
+  async _pushTransform(t) {
+    t.pushAgain = true;
+    if (t.pushing) return;
+    t.pushing = true;
+    while (t.pushAgain) {
+      t.pushAgain = false;
+      const r = await request("PUT", `/api/cameras/${t.index}/transform`, t.cam.transform, {
+        action: "Rotating or flipping",
+        notify: this.notify,
+      });
+      if (!r) break;
+      if (r.transform) t.serverTransform = r.transform;
+    }
+    t.pushAgain = false;
+    t.pushing = false;
+    this._showTransform(t, t.serverTransform);
+  }
+
+  // The server's transform of a camera, changed here or in another browser.
+  applyTransform(index, transform) {
+    const t = this.tiles[index];
+    if (!t) return;
+    t.serverTransform = transform;
+    if (!t.pushing) this._showTransform(t, transform);
+  }
+
+  // The /api/system camera list again, after a reconnect or a save.
+  applySystem(cameras) {
+    for (const c of cameras) {
+      const t = this.tiles[c.index];
+      if (!t) continue;
+      t.cam.saved_transform = c.saved_transform;
+      this.applyTransform(c.index, c.transform);
+    }
+  }
+
+  _showTransform(t, transform) {
+    t.cam.transform = transform;
+    this._applyTransform(t);
+    this._layoutCanvas(t);
+    // It changes which sensor region a zoomed tile shows: re-request its crop.
+    this._notifyView();
+    this.onTransform?.();
+  }
+
+  // The cameras whose rotation or flips the config on disk does not have.
+  unsavedTransforms() {
+    return this.tiles
+      .filter((t) => !sameTransform(t.cam.transform, t.cam.saved_transform))
+      .map((t) => t.cam.name);
   }
 
   handleFrame(frame) {
@@ -428,7 +479,7 @@ export class CameraGrid {
   }
 
   _applyTransform(t) {
-    const { scale_x: sx, scale_y: sy, rotation_deg: deg } = effectiveTransform(t);
+    const { scale_x: sx, scale_y: sy, rotation_deg: deg } = displayTransform(t.cam.transform);
     // The canvas holds the crop. Offset it in pre-rotation sensor space
     // (innermost; CSS applies the rightmost function first) so the rotate/flip
     // still pivots about the sensor center, then zoom and pan in screen space.
@@ -451,7 +502,7 @@ export class CameraGrid {
     const bw = t.body.clientWidth;
     const bh = t.body.clientHeight;
     if (!bw || !bh) return;
-    const eff = effectiveTransform(t);
+    const eff = displayTransform(t.cam.transform);
     const theta = (eff.rotation_deg * Math.PI) / 180;
     const effW = sw * Math.abs(eff.scale_x);
     const effH = sh * Math.abs(eff.scale_y);
@@ -542,7 +593,7 @@ export class CameraGrid {
     if (!k || !sw || !sh) return null;
     const bw = t.body.clientWidth;
     const bh = t.body.clientHeight;
-    const { scale_x: sx, scale_y: sy, rotation_deg: deg } = effectiveTransform(t);
+    const { scale_x: sx, scale_y: sy, rotation_deg: deg } = displayTransform(t.cam.transform);
     const rad = -(deg * Math.PI) / 180; // inverse
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
@@ -725,15 +776,14 @@ export class CameraGrid {
 
   // ------------------------------------------------ display-param capture
 
-  // Per-camera display state for saving: base transform composed with the
-  // browser-only runtime rotate/flip, plus the current layout fractions.
+  // Per-camera display state for saving: the transform and the layout fractions.
   getDisplayParams() {
     return this.tiles.map((t) => {
       const l = t.cam.layout;
       return {
         serial: t.cam.serial,
         name: t.cam.name,
-        ...effectiveTransform(t),
+        ...displayTransform(t.cam.transform),
         window_x: l.window_x,
         window_y: l.window_y,
         window_width: l.window_width,
@@ -743,16 +793,5 @@ export class CameraGrid {
         center_y: !!t.cam.center_y,
       };
     });
-  }
-
-  // After a save, fold runtime into the base so the persisted transform isn't
-  // double-applied; the on-screen result is unchanged.
-  commitRuntime() {
-    for (const t of this.tiles) {
-      t.cam.transform = effectiveTransform(t);
-      t.runtime = { rot: 0, fx: 1, fy: 1 };
-      this._applyTransform(t);
-      this._layoutCanvas(t);
-    }
   }
 }

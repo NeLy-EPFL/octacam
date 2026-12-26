@@ -25,9 +25,11 @@ import http.server
 import json
 import socketserver
 import threading
+import types
 from pathlib import Path
 
 import pytest
+from helpers import wait_until
 
 pytest.importorskip("playwright.sync_api")
 
@@ -889,6 +891,7 @@ window.__pushWs = (obj) => {
 
 def _system_payload(*, ready, plugins=None):
     payload = {
+        "session": "s1",
         "version": "test",
         "update": None,
         "ready": ready,
@@ -920,6 +923,11 @@ def _system_payload(*, ready, plugins=None):
                     "window_height": -1.0,
                 },
                 "transform": {"scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0},
+                "saved_transform": {
+                    "scale_x": 1.0,
+                    "scale_y": 1.0,
+                    "rotation_deg": 0.0,
+                },
                 "center_x": False,
                 "center_y": False,
             }
@@ -2438,3 +2446,218 @@ def test_users_are_picked_and_added_from_the_record_tab(static_server, browser):
         )
     finally:
         page.close()
+
+
+# --------------------------------------------------- the page on a real server
+
+
+@pytest.fixture
+def live(tmp_path):
+    """`live(**kwargs)` serves the real app on fake cameras, as `octacam gui` does,
+    and returns its `url`, `controller`, `app`, `config_dir` and `stop()`.
+    """
+    import uvicorn
+
+    from octacam.cameras import CameraSystem
+    from octacam.config import RecordingSettings, load_config_dir
+    from octacam.controller import RecordingController
+    from octacam.plugins.base import PluginManager
+    from octacam.web.app import create_app
+
+    running = []
+
+    def serve(
+        serials=("FAKE-0", "FAKE-1"), *, config="", port=0, plugins=(), **settings
+    ):
+        config_dir = tmp_path / "-".join(serials)
+        config_dir.mkdir(exist_ok=True)
+        if not (config_dir / "octacam_config.toml").exists():
+            names = "".join(
+                f'[[cameras]]\nserial_number = "{s}"\nname = "{s}-name"\n'
+                for s in serials
+            )
+            (config_dir / "octacam_config.toml").write_text(
+                f'backend = "fake"\n{config}\n{names}'
+            )
+        config = load_config_dir(config_dir)
+        system = CameraSystem.for_config(config, config_dir)
+        values = {"fps": 50.0, "duration_s": 60.0, "save_dir": str(tmp_path / "001")}
+        controller = RecordingController(
+            system,
+            RecordingSettings(**{**values, **settings}),
+            PluginManager(list(plugins)),
+            config_dir=config_dir,
+        )
+        controller.start_preview()
+        app = create_app(controller, config)
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                port=port,
+                log_level="warning",
+                ws="websockets-sansio",
+                timeout_graceful_shutdown=2,
+            )
+        )
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        wait_until(lambda: server.started, timeout=10)
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        def stop():
+            if server.should_exit:
+                return
+            server.should_exit = True
+            thread.join(10)
+            controller.close()
+
+        rig = types.SimpleNamespace(
+            url=f"http://127.0.0.1:{port}",
+            port=port,
+            controller=controller,
+            app=app,
+            config_dir=config_dir,
+            stop=stop,
+        )
+        running.append(rig)
+        return rig
+
+    yield serve
+    for rig in running:
+        rig.stop()
+
+
+def _open(browser, rig) -> Page:
+    """The rig's page, connected, with its tiles."""
+    page = browser.new_page()
+    page.goto(f"{rig.url}/", wait_until="domcontentloaded")
+    page.wait_for_selector("#conn-state.online")
+    page.wait_for_selector("#grid .tile")
+    return page
+
+
+def _shown_rotation(page: Page, index: int = 0) -> str:
+    return page.evaluate(
+        "(i) => document.querySelectorAll('#grid canvas')[i].style.transform"
+        ".match(/rotate\\((-?\\d+)deg/)[1]",
+        index,
+    )
+
+
+def _wait_for_rotation(page: Page, deg: int) -> None:
+    page.wait_for_function(
+        "(deg) => document.querySelector('#grid canvas').style.transform"
+        ".includes(`rotate(${deg}deg)`)",
+        arg=deg,
+    )
+
+
+def _click(page: Page, selector: str) -> None:
+    """Click a control in a tab that need not be the open one."""
+    page.eval_on_selector(selector, "e => e.click()")
+
+
+def test_a_rotation_is_the_servers_in_every_browser_and_is_said_to_be_unsaved(
+    live, browser
+):
+    """Recordings bake in the server's rotation: every page must show that one."""
+    rig = live()
+    one, two = _open(browser, rig), _open(browser, rig)
+    assert one.eval_on_selector("#unsaved-note", "e => e.offsetParent === null")
+
+    _click(one, "#rotate-cw")
+    _wait_for_rotation(two, 90)  # the other browser
+    assert "FAKE-0-name" in one.text_content("#unsaved-note")
+    one.reload()
+    one.wait_for_selector("#grid .tile")
+    _wait_for_rotation(one, 90)  # and this one, after a reload
+    assert rig.controller.camera_system.cameras[0].display_transform.rotation_deg == 90
+
+    # Reset goes back to the config's, which a save makes this one.
+    one.click("#save-config-btn")
+    one.click("#save-confirm")
+    for page in (one, two):
+        page.wait_for_selector("#unsaved-note", state="hidden")
+    _click(two, "#rotate-cw")
+    _wait_for_rotation(one, 180)
+    _click(two, "#view-reset")
+    _wait_for_rotation(one, 90)
+    for page in (one, two):
+        page.close()
+
+
+def test_a_rotation_during_a_take_is_refused_on_screen_too(live, browser):
+    """The running video cannot have it, and the page must not show it, nor carry
+    it on screen only into the next take.
+    """
+    rig = live()
+    page = _open(browser, rig)
+    page.click("#record-button")
+    page.wait_for_function(
+        "() => document.getElementById('record-button').textContent"
+        " === 'Stop recording'"
+    )
+    page.click("[data-tab=view]")
+    assert page.is_disabled("#rotate-cw")
+    assert page.is_visible("#view-locked")
+    page.keyboard.press("r")  # the shortcut does not go through the button
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent"
+        ".includes('part of its video')"
+    )
+    assert _shown_rotation(page) == "0"
+
+    rig.controller.stop_recording()
+    page.wait_for_function("() => !document.getElementById('rotate-cw').disabled")
+    page.keyboard.press("r")
+    _wait_for_rotation(page, 90)
+    wait_until(
+        lambda: (
+            rig.controller.camera_system.cameras[0].display_transform.rotation_deg == 90
+        )
+    )
+    page.close()
+
+
+def test_a_refused_rotation_goes_back_to_the_servers(live, browser, monkeypatch):
+    # A take another browser just started: this page does not know yet.
+    rig = live()
+    page = _open(browser, rig)
+
+    def refuse(*args):
+        raise RuntimeError("Camera transforms are locked while recording")
+
+    monkeypatch.setattr(rig.controller, "set_camera_transform", refuse)
+    _click(page, "#rotate-cw")
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent.includes('are locked')"
+    )
+    _wait_for_rotation(page, 0)
+    page.close()
+
+
+def test_a_page_left_open_reloads_for_another_octacam_run(live, browser):
+    """Its camera names, layout and light program are the old run's: a Save or an
+    edit would put them into the new run's config.
+    """
+    first = live()
+    page = _open(browser, first)
+    dialogs = []
+    page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+    page.click("#record-button")  # so that leaving the page would ask
+    page.wait_for_function(
+        "() => document.getElementById('record-button').textContent"
+        " === 'Stop recording'"
+    )
+    first.stop()
+    page.wait_for_selector("#banner:not(.hidden)")
+
+    second = live(("FAKE-1",), port=first.port)
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('#grid .tile-name')]
+            .map((e) => e.textContent).join() === 'FAKE-1-name'""",
+        timeout=15000,
+    )
+    assert page.get_attribute("#version", "title") == str(second.config_dir)
+    assert dialogs == []
+    page.close()

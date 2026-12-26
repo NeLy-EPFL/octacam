@@ -260,7 +260,9 @@
           </span>
         </div>
         <button type="button" id="view-reset" class="btn wide"
-          title="Clear all rotation and flips for the selected camera">Reset</button>
+          title="Go back to the rotation and flips saved in the config, for the selected camera">Reset</button>
+        <span id="view-locked" class="hint" hidden>Rotation and flips are part of the
+          video, so they are locked during a take.</span>
         <label class="center" title="Overlay centering crosshairs on every preview tile">
           <input type="checkbox" id="display-cross"> Display cross</label>
       </fieldset>
@@ -305,6 +307,8 @@
 
     <div id="events"></div>
     <div id="footer">
+      <div id="unsaved-note" class="hidden"
+        title="Recordings use the rotation on screen, but octacam starts with the config's again. Keep this one with the Save button below."></div>
       <div id="footer-status">
         <span id="version"></span>
         <span id="conn-state" title="Live connection status to the octacam server"></span>

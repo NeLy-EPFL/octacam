@@ -2,7 +2,9 @@
 
 import dataclasses
 import logging
+import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -11,8 +13,13 @@ import octacam
 from octacam import process_jobs, updates
 from octacam.config import ConfigError, OctacamConfig, find_config_file, parse_config
 from octacam.controller import RecordingController
+from octacam.transform import DisplayTransform
 from octacam.web.hub import Hub
 from octacam.writer import FORMATS
+
+if TYPE_CHECKING:
+    from octacam.cameras.base import Camera
+    from octacam.config import CameraConfig
 
 log = logging.getLogger("octacam")
 
@@ -28,6 +35,30 @@ def require_config_dir(config_dir: str | Path | None) -> Path:
     if not config_dir:
         raise HTTPException(400, "No config directory is set for this session")
     return Path(config_dir)
+
+
+def saved_transform(config: CameraConfig | None) -> dict[str, float]:
+    """The display transform the active config holds for a camera."""
+    return {
+        "scale_x": config.scale_x if config else 1.0,
+        "scale_y": config.scale_y if config else 1.0,
+        "rotation_deg": config.rotation_deg if config else 0.0,
+    }
+
+
+def live_transform(camera: Camera, config: CameraConfig | None) -> dict[str, float]:
+    """The display transform `camera`'s recordings bake in now, in config terms.
+    The camera knows only flips and quarter turns: the size of a scale and an
+    angle between those stay the config's, or the next save would rewrite them.
+    """
+    saved, live = saved_transform(config), camera.display_transform
+    if live == DisplayTransform.from_scale_rotation(**saved):
+        return saved
+    return {
+        "scale_x": (abs(saved["scale_x"]) or 1.0) * (-1 if live.flip_h else 1),
+        "scale_y": (abs(saved["scale_y"]) or 1.0) * (-1 if live.flip_v else 1),
+        "rotation_deg": float(live.rotation_deg),
+    }
 
 
 @dataclasses.dataclass(eq=False)
@@ -48,6 +79,9 @@ class AppState:
     plugin_web: dict[str, Path]
     # The config keys the launch's --set gave: choosing a user keeps them.
     pinned: frozenset[str] = frozenset()
+    # Names this server run: a page left open from another one, whose cameras and
+    # rig may differ, sees it change and reloads.
+    session: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
     # The update banner's notice; None until the background check returns.
     update_notice: updates.UpdateNotice | None = None
     # Set by POST /api/shutdown ("Shut down & process"); cli.gui's teardown then
@@ -71,6 +105,10 @@ class AppState:
             log.error("Saved config did not parse back; keeping the live one: %s", e)
             return
         self.controller.camera_system.apply_display_config(self.config.cameras)
+
+    def camera_configs(self) -> dict[str, CameraConfig]:
+        """The active config's cameras by serial."""
+        return {c.serial_number: c for c in self.config.cameras}
 
     def refresh_jobs(self) -> bool:
         """Re-read the detached processing jobs into `jobs`; True when it
@@ -116,7 +154,7 @@ class AppState:
         (no cameras) until the init thread attaches them and pushes a fresh one.
         """
         controller = self.controller
-        config_by_serial = {c.serial_number: c for c in self.config.cameras}
+        config_by_serial = self.camera_configs()
         cameras = []
         for index, camera in enumerate(controller.camera_system):
             camera_config = config_by_serial.get(camera.serial_number)
@@ -136,14 +174,9 @@ class AppState:
                             "window_height",
                         )
                     },
-                    "transform": {
-                        key: getattr(camera_config, key) if camera_config else default
-                        for key, default in (
-                            ("scale_x", 1.0),
-                            ("scale_y", 1.0),
-                            ("rotation_deg", 0.0),
-                        )
-                    },
+                    # What is recorded now, and what a relaunch starts with.
+                    "transform": live_transform(camera, camera_config),
+                    "saved_transform": saved_transform(camera_config),
                     # So a save covers cameras whose Camera tab was never opened.
                     "center_x": camera.center_x,
                     "center_y": camera.center_y,
@@ -160,6 +193,7 @@ class AppState:
                 web["css"] = f"/plugins/{name}/{name}.css"
             entry["web"] = web
         return {
+            "session": self.session,
             "version": octacam.__version__,
             "update": self.update_notice.as_dict() if self.update_notice else None,
             # Detached `octacam process` jobs (refresh_jobs), also pushed live
