@@ -4,6 +4,7 @@ command group), logging, and the process-wide setup every command shares.
 
 import logging
 import resource
+import sys
 from typing import Annotated
 
 import typer
@@ -26,6 +27,18 @@ from octacam.cli._common import stderr_console
 log = logging.getLogger("octacam")
 
 
+class _PlainHandler(logging.Handler):
+    """One line per message for a log file or a pipe, where rich would cut lines (and
+    the paths in them) at 80 columns.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            print(self.format(record), file=sys.stderr, flush=True)
+        except Exception:
+            self.handleError(record)
+
+
 def _setup_logging() -> None:
     """Route the "octacam" logger through rich on stderr at INFO (`-v` lowers it
     to DEBUG), keeping stdout clean for machine-readable output (`record`'s video
@@ -33,13 +46,18 @@ def _setup_logging() -> None:
     """
     from rich.logging import RichHandler
 
-    handler = RichHandler(
-        console=stderr_console(),
-        show_time=False,
-        show_path=False,
-        markup=False,
-        rich_tracebacks=True,
-    )
+    handler: logging.Handler
+    if stderr_console().is_terminal:
+        handler = RichHandler(
+            console=stderr_console(),
+            show_time=False,
+            show_path=False,
+            markup=False,
+            rich_tracebacks=True,
+        )
+    else:
+        handler = _PlainHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)-8s %(message)s"))
     logger = logging.getLogger("octacam")
     logger.handlers.clear()
     logger.addHandler(handler)

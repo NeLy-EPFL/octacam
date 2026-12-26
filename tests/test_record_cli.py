@@ -187,3 +187,11 @@ def test_a_rate_or_duration_that_is_not_positive_is_a_usage_error(tmp_path, opti
     result = runner.invoke(app, ["record", str(tmp_path), option, "0"])
     assert result.exit_code == 2
     assert "must be greater than 0" in result.output
+
+
+def test_a_log_without_a_terminal_keeps_each_message_on_its_line(tmp_path):
+    folder = tmp_path / ("deep" * 30) / "001"
+    lines = _record(_rig(tmp_path), "--out", str(folder)).stderr.splitlines()
+    about_summary = [line for line in lines if "recording_summary.json" in line]
+    assert about_summary and all(str(folder) in line for line in about_summary)
+    assert all(line == line.rstrip() for line in lines)

@@ -34,11 +34,7 @@ def stderr_console() -> Console:
     """
     from rich.console import Console
 
-    console = Console(stderr=True)
-    if console.is_terminal:
-        return console
-    # In a log file, a line cut at 80 columns splits the paths in it.
-    return Console(stderr=True, width=10_000)
+    return Console(stderr=True)
 
 
 #: `-v/--verbose`, which every command takes.
