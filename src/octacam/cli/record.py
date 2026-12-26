@@ -224,6 +224,7 @@ def record(
     from octacam.users import recording_user, settings_for_user
 
     config_dir = resolve_config_arg(config_dir)
+    lock_rig(ctx, config_dir)
     config = with_sets(load_config_dir(config_dir), sets)
 
     check_user(config, user)
@@ -250,7 +251,6 @@ def record(
 
     warn_if_transcoding()
 
-    lock_rig(ctx, config_dir)
     system = open_rig(config, config_dir)
     # Until the controller owns the cameras, every exit closes them.
     try:
