@@ -173,9 +173,15 @@ class TwoPhotonSteps(ProcessSteps):
             failed += swept.failed
             self._renders += [_Render(d, s, settings) for d, s in swept.renders]
 
+        days = {
+            target.dest_root / dest.relative_to(target.dest_root).parts[0]
+            for f in target.folders
+            if (dest := ctx.dests.get(f)) is not None
+            and dest.is_relative_to(target.dest_root)
+        }
         # A take paired without ThorSync is aligned on the trigger board's clock
-        # (its box in ThorImage unticked); the run's other takes lend their
-        # periods to a stopped-early one.
+        # (its box in ThorImage unticked); its day's other takes, in this run or
+        # not, lend their periods to a stopped-early one.
         from octacam.plugins.twophoton.board_sync import write_board_syncs
 
         no_thorsync = write_board_syncs(
@@ -183,6 +189,11 @@ class TwoPhotonSteps(ProcessSteps):
                 {d for f in target.folders if (d := ctx.dests.get(f)) is not None}
                 | {r.dest for r in self._renders if r.settings is settings}
             ),
+            references=[
+                t.path
+                for t in index.takes
+                if any(day in t.path.parents for day in days)
+            ],
             dry_run=options.dry_run,
         )
         # Their AirFlow channel is missing too: airflow_control's logged commands.
@@ -191,12 +202,6 @@ class TwoPhotonSteps(ProcessSteps):
 
             attach_airflow_commands(no_thorsync, log_dir, dry_run=options.dry_run)
 
-        days = {
-            target.dest_root / dest.relative_to(target.dest_root).parts[0]
-            for f in target.folders
-            if (dest := ctx.dests.get(f)) is not None
-            and dest.is_relative_to(target.dest_root)
-        }
         fly_dirs = {dest.parent for f in target.folders if (dest := ctx.dests.get(f))}
         if settings.reconcile_recordings:
             from octacam.plugins.twophoton.reconcile import reconcile_flies
