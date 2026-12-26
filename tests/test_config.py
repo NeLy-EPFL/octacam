@@ -144,6 +144,16 @@ def test_next_take_of_a_name_without_a_number():
     assert third.relative_directory == "261110/Fly1/anti-reflectionV1_003"
 
 
+def test_next_take_of_a_folder_inside_the_take():
+    settings = RecordingSettings(
+        record_directory="/data/001", relative_directory="261226/Fly1/001/behavior"
+    )
+    assert settings.next_take().save_dir == "/data/001/261226/Fly1/002/behavior"
+    # Not below another folder: then it is an experiment's name.
+    settings = dataclasses.replace(settings, relative_directory="123/Fly1")
+    assert settings.next_take().relative_directory == "123/Fly1_002"
+
+
 def test_outdated_date_is_only_a_date_since_the_launch():
     launched, today = datetime.date(2026, 12, 10), datetime.date(2026, 12, 11)
     assert outdated_date("261210_CsChrimson/004", launched, today) == "261210"

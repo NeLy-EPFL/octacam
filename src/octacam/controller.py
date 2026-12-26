@@ -34,9 +34,9 @@ from octacam.config import (
     outdated_date,
     safe_segment,
 )
-from octacam.disk_space import FreeSpace, free_bytes, nearest_existing
+from octacam.disk_space import FreeSpace, answers, free_bytes, nearest_existing
 from octacam.plugins.base import PluginManager
-from octacam.recording_format import RECORDING_INFO_DIRNAME, holds_take
+from octacam.recording_format import RECORDING_INFO_DIRNAME
 from octacam.take import (
     DeliveryProfile,
     Take,
@@ -223,6 +223,13 @@ class RecordingController:
     @property
     def recording_active(self) -> bool:
         return self._state in ("waiting", "recording", "finishing")
+
+    @property
+    def take_will_end(self) -> bool:
+        """True while a take runs that ends by itself (see `Take.will_end`)."""
+        if self._state == "waiting":
+            return self._take is not None and self._take.will_end
+        return self.recording_active
 
     @property
     def diagnosing(self) -> bool:
@@ -563,8 +570,10 @@ class RecordingController:
         confirm_overwrite: bool = False,
         plugin_params: dict | None = None,
     ) -> StartResult:
-        # Warm the NVENC probe off the lock: the resolve under it reuses the cache.
         pre = self._settings
+        if not answers(pre.save_dir):
+            return StartResult(StartResult.ERROR, self._no_answer(pre.save_dir))
+        # Warm the NVENC probe off the lock: the resolve under it reuses the cache.
         if pre.save_method == "nvenc":
             with contextlib.suppress(Exception):
                 resolve_capture_formats(
@@ -746,15 +755,24 @@ class RecordingController:
 
     def start_at_free_take(self) -> None:
         """At launch: move on to the first take number that is not recorded yet (the
-        config's template always starts at its own, usually 001).
+        config's template always starts at its own, usually 001). A folder that does
+        not answer keeps it: the GUI must open, to pick another one.
         """
+        if not answers(self._settings.save_dir):
+            log.warning("%s", self._no_answer(self._settings.save_dir))
+            return
         with self._lock:
             first = self._settings
-            self._settings = first.first_free_take(
-                lambda folder: holds_take(folder) or session_cache.was_recorded(folder)
-            )
+            self._settings = first.first_free_take(session_cache.is_taken)
             if self._settings.save_dir != first.save_dir:
                 log.info("Next take: %s", self._settings.save_dir)
+
+    @staticmethod
+    def _no_answer(save_dir: str) -> str:
+        return (
+            f"The recording folder does not answer: {save_dir} (is its network "
+            "connection down?)"
+        )
 
     def _warn_outdated_date(self, settings: RecordingSettings) -> None:
         """A GUI left open overnight still names its takes after yesterday."""
@@ -951,7 +969,7 @@ class RecordingController:
             "recording_id": recording_id,
             "recordings_made": self._recordings_made,
             "save_dir": settings.save_dir,
-            "disk_free_bytes": self._free_space.get(settings.save_dir) or 0,
+            "disk_free_bytes": self._free_space.get(settings.save_dir),
             "settings": dataclasses.asdict(settings),
             "cameras": [
                 _camera_status(camera, camera.serial_number in failed)

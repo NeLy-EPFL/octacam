@@ -497,7 +497,12 @@ class RecordingSettings:
             )
         following = increment_take_number(relative)
         if following == relative:
-            following = f"{relative.rstrip('/ ')}_002"
+            # Fly1/001/behavior: the folder above is the take.
+            above, _, name = relative.rstrip("/ ").rpartition("/")
+            if re.search(r"/\d{3}$", above):
+                following = f"{increment_take_number(above)}/{name}"
+            else:
+                following = f"{relative.rstrip('/ ')}_002"
         new = dataclasses.replace(self, relative_directory=following)
         new.save_dir = new._composed_save_dir()
         return new

@@ -11,6 +11,8 @@ import pytest
 from helpers import camera_stats, wait_until
 from test_pulse_accounting import FPS, INFO_DIR, PERIOD_NS, Board, fake_system
 
+import octacam.controller as controller_module
+import octacam.take as take_module
 import octacam.writer as writer_module
 from octacam import disk_space
 from octacam.cameras import BackendError
@@ -19,7 +21,7 @@ from octacam.cameras.take import FetchBackoff
 from octacam.check import check_recording
 from octacam.config import RecordingSettings
 from octacam.controller import RecordingController
-from octacam.plugins.base import PluginManager
+from octacam.plugins.base import Plugin, PluginManager
 from octacam.pulses import PulseClock
 from octacam.recording_format import is_provisional
 from octacam.take import Take, check_sync
@@ -62,8 +64,12 @@ def _record(system, tmp_path, board, during=None, **overrides):
         fps=FPS,
         duration_s=board.count / FPS,
         save_dir=str(save_dir),
-        trigger_source="managed",
-        **{"save_method": "raw", "save_frame_timestamps": True, **overrides},
+        **{
+            "trigger_source": "managed",
+            "save_method": "raw",
+            "save_frame_timestamps": True,
+            **overrides,
+        },
     )
     controller = RecordingController(
         system, settings, plugins=PluginManager([board]), auto_preview=False
@@ -174,6 +180,124 @@ def test_an_overwritten_take_keeps_no_old_timestamps(fake_system, tmp_path):
     assert not old.exists()
 
 
+def test_a_slow_arm_does_not_cut_the_take(fake_system, tmp_path, monkeypatch):
+    monkeypatch.setattr(take_module, "STARTED_FAIL_AFTER_S", 0.2)
+    monkeypatch.setattr(take_module, "START_HOOKS_TIMEOUT_S", 0.1)
+
+    class SlowBoard(FailingBoard):
+        def on_recording_start(self, params):
+            time.sleep(2.5)  # past both limits and the priming
+            super().on_recording_start(params)
+
+    board = SlowBoard(fake_system, {}, count=50)
+    _dir, summary, _check, errors = _record(fake_system, tmp_path, board)
+    assert _frames(summary) == {"FAKE-0": 50, "FAKE-1": 50}
+    assert not errors
+
+
+def test_a_dead_camera_does_not_hold_a_take_a_plugin_ends(fake_system, tmp_path):
+    class Microscope(FailingBoard):
+        generates_trigger = False
+        trigger_train = Plugin.trigger_train
+
+        def take_ceiling_s(self, params):
+            return 3600.0
+
+        def _train(self):
+            super()._train()
+            self.controller.finish_recording("board", pulses=self.count)
+
+    board = Microscope(fake_system, {"FAKE-1": 0}, count=20)
+    _dir, summary, _check, errors = _record(
+        fake_system, tmp_path, board, trigger_source="external"
+    )
+    assert _frames(summary) == {"FAKE-0": 20, "FAKE-1": 0}
+    assert any("No frame from FAKE-1" in message for _t, message in errors)
+
+
+# ----------------------------------------------------------------- silence
+
+
+class _Monitored:
+    """What `Take._report_silence` reads, at a time of the test's choosing."""
+
+    def __init__(self, clock, ceiling=None):
+        self.clock, self.ceiling, self._heard = clock, ceiling, {}
+        self.settings = SimpleNamespace(fps=100.0)
+        self.events, self.told = [], set()
+        self.cameras = {
+            name: SimpleNamespace(
+                name=name,
+                frames=0,
+                last_frame_at=0.0,
+                error=None,
+                tracker=SimpleNamespace(complete=False),
+            )
+            for name in ("A", "B")
+        }
+
+    def _event(self, _level, message):
+        self.events.append(message)
+
+    def run(self, frames, polls):
+        """Deliver `frames` (time, camera), polling at `polls`; the new messages."""
+
+        def tell(kind, name, level, message):
+            if (kind, name) not in self.told:
+                self.told.add((kind, name))
+                self._event(level, message)
+
+        self.events.clear()
+        frames = sorted(frames)
+        for now in polls:
+            while frames and frames[0][0] <= now:
+                at, name = frames.pop(0)
+                self.cameras[name].last_frame_at = at
+                self.cameras[name].frames += 1
+            Take._report_silence(
+                self,  # type: ignore[arg-type]
+                list(self.cameras.values()),
+                now,
+                self.told,
+                tell,
+            )
+        return list(self.events)
+
+
+def _train(start, stop, cameras=(("A", 0.0), ("B", 0.024))):
+    count = round((stop - start) * 100)
+    return [
+        (start + i / 100 + lag, name) for i in range(count) for name, lag in cameras
+    ]
+
+
+def test_a_pausing_microscope_is_no_dead_camera():
+    # Camera B's frames come 24 ms after A's (measured on the 2-photon rig).
+    clock = PulseClock(PERIOD_NS, None, "external", fill=False)
+    polls = [i / 100 for i in range(700)]  # every moment between the last frames too
+    take = _Monitored(clock)
+    assert take.run(_train(0, 2) + _train(5, 7), polls) == []
+
+
+def test_every_outage_of_a_take_is_reported():
+    take = _Monitored(PulseClock(10_000_000, 10_000, "managed"))
+    polls = [i / 5 for i in range(5 * 9)]
+    messages = take.run(_train(0, 1) + _train(4, 5), polls)
+    assert [m.split(":")[0] for m in messages] == [
+        "No camera delivered a frame for 1 s",
+        "The trigger is back",
+        "No camera delivered a frame for 1 s",
+    ]
+    # One camera does not come back.
+    messages = take.run(_train(9, 12, [("A", 0.0)]), [9 + i / 5 for i in range(15)])
+    assert [m.split(".")[0] for m in messages] == [
+        "The trigger is back: the cameras deliver frames again",
+        "Camera B delivered no frame for 1 s",
+    ]
+    messages = take.run(_train(12, 13), [12 + i / 5 for i in range(5)])
+    assert messages == ["Camera B delivers frames again"]
+
+
 # ------------------------------------------------------------------ verdict
 
 
@@ -216,6 +340,7 @@ def test_a_disk_that_will_not_last_is_announced():
     take = SimpleNamespace(
         countdown_started=100.0,
         deadline=700.0,
+        ceiling=None,
         _free_at_start=50e9,
         settings=SimpleNamespace(save_dir="/data"),
         _free_space=SimpleNamespace(get=lambda _folder: free["now"]),
@@ -227,6 +352,40 @@ def test_a_disk_that_will_not_last_is_announced():
     assert message is not None and "full in about 6 min" in message
     take.deadline = 500.0
     assert trouble(take, 200.0) is None  # type: ignore[arg-type]
+
+
+def test_a_take_without_a_known_end_is_warned_late():
+    # ThorImage ends it: the hour of its ceiling is not its length.
+    free = {"now": 90e9}
+    take = SimpleNamespace(
+        countdown_started=100.0,
+        deadline=3700.0,
+        ceiling=("twophoton", 3600.0),
+        _free_at_start=100e9,
+        settings=SimpleNamespace(save_dir="/data"),
+        _free_space=SimpleNamespace(get=lambda _folder: free["now"]),
+    )
+    trouble = Take._disk_trouble
+    assert trouble(take, 200.0) is None  # type: ignore[arg-type]  # 15 min left
+    free["now"] = 20e9
+    message = trouble(take, 900.0)  # type: ignore[arg-type]
+    assert message is not None and message.endswith("about 3 min (20 GB free)")
+
+
+def test_a_filling_disk_is_announced_during_a_take(fake_system, tmp_path, monkeypatch):
+    left = {"bytes": 2_000_000_000}
+
+    def shrinking(_path):
+        left["bytes"] -= 100_000_000
+        return left["bytes"]
+
+    monkeypatch.setattr(disk_space, "free_bytes", shrinking)
+    monkeypatch.setattr(disk_space.FreeSpace, "MAX_AGE_S", 0.0)
+    monkeypatch.setattr(take_module, "DISK_RATE_AFTER_S", 0.3)
+    board = FailingBoard(fake_system, {})
+    _dir, summary, _check, errors = _record(fake_system, tmp_path, board)
+    assert any("before this take ends" in message for _t, message in errors)
+    assert summary["sync"]["ok"] is True
 
 
 def test_a_hung_folder_does_not_block_the_free_space_readout(monkeypatch):
@@ -241,8 +400,41 @@ def test_a_hung_folder_does_not_block_the_free_space_readout(monkeypatch):
     started = time.monotonic()
     assert space.get("/mnt/hung") is None
     assert time.monotonic() - started < 2
+    # The operator moves on to another folder.
+    monkeypatch.setattr(disk_space, "free_bytes", lambda _path: 8)
+    assert space.get("/data") == 8
     mounted.set()
-    wait_until(lambda: space.get("/mnt/hung") == 7)
+    wait_until(lambda: space.get("/mnt/hung") is not None)
+
+
+def test_a_folder_that_does_not_answer_keeps_octacam_usable(
+    fake_system, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(controller_module, "answers", lambda _path: False)
+    folder = str(tmp_path / "rec" / "001")
+    controller = RecordingController(
+        fake_system, RecordingSettings(save_dir=folder), auto_preview=False
+    )
+    controller.start_at_free_take()
+    result = controller.start_recording()
+    assert not result.ok and "does not answer" in result.message
+    assert controller.state == "idle"
+
+
+def test_a_folder_that_dies_during_a_take_does_not_hold_octacam(
+    fake_system, tmp_path, monkeypatch
+):
+    unmounted = threading.Event()
+    monkeypatch.setattr(take_module, "FILES_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(
+        Take, "_write_timestamps", lambda _self, _stats: unmounted.wait(30)
+    )
+    try:
+        board = FailingBoard(fake_system, {}, count=20)
+        _dir, _summary, _check, errors = _record(fake_system, tmp_path, board)
+    finally:
+        unmounted.set()
+    assert any("folder does not answer" in message for _t, message in errors)
 
 
 # ------------------------------------------------------------ hanging writer
@@ -298,12 +490,40 @@ def test_the_fps_readout_of_a_silent_camera_is_zero(monkeypatch):
 def test_fetches_that_fail_at_once_are_slowed_down():
     stop = threading.Event()
     backoff = FetchBackoff("x", stop)
-    calls, started = 0, time.monotonic()
-    while time.monotonic() - started < 0.5:
-        backoff.before()
-        backoff.after(delivered=False)
-        calls += 1
-    assert calls < 60
+
+    def fetches(for_s, takes_s=0.0):
+        calls, started = 0, time.monotonic()
+        while time.monotonic() - started < for_s:
+            backoff.before()
+            time.sleep(takes_s)
+            backoff.after(delivered=False)
+            calls += 1
+        return calls
+
+    # A fast camera can deliver a burst of incomplete frames.
+    assert fetches(0.15, takes_s=0.001) > 50
+    fetches(0.5)
+    assert fetches(0.5) < 15
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_an_unplugged_camera_takes_no_whole_cpu(fake_system, tmp_path, recording):
+    backend = next(c for c in fake_system if c.serial_number == "FAKE-1").backend
+    calls = []
+
+    def unplugged(*_args):
+        calls.append(time.monotonic())
+
+    if recording:
+        backend.retrieve_external = unplugged
+        _record(fake_system, tmp_path, FailingBoard(fake_system, {}, count=50))
+    else:
+        backend.retrieve_freerun = unplugged
+        fake_system.start_preview("free_running", FPS)
+        time.sleep(1)
+        fake_system.stop()
+    late = [t for t in calls if t > calls[0] + 0.5]
+    assert 0 < len(late) < 30 * (late[-1] - late[0])
 
 
 def test_one_unplugged_camera_does_not_end_the_preview(fake_system):

@@ -14,6 +14,8 @@ import pytest
 from helpers import wait_until
 
 from octacam.cli._common import pick_port
+from octacam.cli._signals import stop_after_hangup
+from octacam.recording_format import is_provisional
 
 RIG = """backend = "fake"
 [record]
@@ -95,6 +97,9 @@ def test_kill_ends_the_take_and_writes_its_summary(gui, tmp_path):
 
 
 def test_a_closed_terminal_lets_the_take_run_to_its_end(gui, tmp_path):
+    recorded = tmp_path / "data" / "take"
+    recorded.mkdir(parents=True)
+    (recorded / "FAKE-0.raw").write_bytes(b"")
     process, terminal = gui(duration=4)
     os.close(terminal)
     process.send_signal(signal.SIGHUP)  # what the kernel sends a terminal's session
@@ -104,3 +109,96 @@ def test_a_closed_terminal_lets_the_take_run_to_its_end(gui, tmp_path):
     summary = _summary(tmp_path)
     assert summary["completed"] is True
     assert summary["cameras"][0]["frames"] == 120
+    # The launch moved on from the folder that holds a take.
+    assert (tmp_path / "data" / "take_002" / "octacam_recording").exists()
+
+
+@pytest.fixture
+def record(tmp_path, monkeypatch):
+    """Start `octacam record` without a terminal; returns once it says `until`."""
+    monkeypatch.setenv("OCTACAM_FAKE_CAMERAS", "FAKE-0")
+    started = []
+
+    def start(until, **changes):
+        rig = RIG.format(data=tmp_path / "data", duration=60)
+        for old, new in changes.items():
+            rig = rig.replace(f'"{old}"', f'"{new}"')
+        (tmp_path / "octacam_config.toml").write_text(rig)
+        log = tmp_path / "log"
+        with open(log, "w") as out:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "octacam", "record", str(tmp_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=out,
+                start_new_session=True,
+            )
+        started.append(process)
+        wait_until(lambda: until in log.read_text(), timeout=30, interval=0.05)
+        return process
+
+    yield start
+    for process in started:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+def test_more_signals_do_not_cut_the_end_of_a_headless_take(record, tmp_path):
+    process = record(until="Recording (recording)")
+    for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGTERM, signal.SIGINT):
+        process.send_signal(number)
+        time.sleep(0.02)
+    process.wait(timeout=20)
+    summary = _summary(tmp_path)
+    assert not is_provisional(summary)
+    assert summary["cameras"][0]["frames"] > 0
+
+
+def test_a_take_that_waits_for_its_trigger_ends_with_the_terminal(record):
+    process = record(until="Waiting for the external trigger", software="external")
+    process.send_signal(signal.SIGHUP)
+    process.wait(timeout=20)
+
+
+TEARDOWN = """
+import signal, sys, time
+from octacam.cli._signals import hold_signals, stop_on_signals
+stop_on_signals()
+try:
+    print("running", flush=True)
+    time.sleep(30)
+finally:
+    hold_signals()
+    print("tearing down", flush=True)
+    time.sleep(float(sys.argv[1]))
+    print("board off", flush=True)
+"""
+
+
+@pytest.mark.parametrize(
+    ("teardown_s", "signals", "finished"), [(0.6, 3, True), (30, 6, False)]
+)
+def test_a_teardown_ends_unless_it_is_given_up(teardown_s, signals, finished):
+    process = subprocess.Popen(
+        [sys.executable, "-c", TEARDOWN, str(teardown_s)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    assert process.stdout is not None
+    assert process.stdout.readline() == "running\n"
+    for _ in range(signals):
+        process.send_signal(signal.SIGTERM)
+        time.sleep(0.1)
+    rest = process.communicate(timeout=20)[0]
+    assert ("board off" in rest) is finished
+
+
+def test_under_nohup_a_closed_terminal_changes_nothing():
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        stop_after_hangup(lambda: False)
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, before)

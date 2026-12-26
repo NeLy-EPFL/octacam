@@ -1096,10 +1096,14 @@ def test_doctor_rejects_an_unknown_backend_and_a_set_without_a_rig():
 def test_doctor_checks_the_rig_as_set_changes_it(emulated_rig, tmp_path):
     (tmp_path / "octacam_config.toml").write_text("[record]\nfps = 50\n")
     changed = tmp_path / "elsewhere"
+    (changed / "001").mkdir(parents=True)
+    (changed / "001" / "cam.mkv").write_bytes(b"")
     args = ["doctor", str(tmp_path), "--json", "--set", f"record.directory={changed}"]
+    args += ["--set", "record.relative_directory=001"]
     sections = json.loads(runner.invoke(app, args).stdout)["sections"]
     texts = [item["text"] for section in sections for item in section["findings"]]
-    assert f"next recording \N{RIGHTWARDS ARROW} {changed}" in texts
+    # The number a take would get: 001 is recorded.
+    assert f"next recording \N{RIGHTWARDS ARROW} {changed}/002" in texts
 
 
 def test_doctor_gpu_encoding_drops_save_method_hint(monkeypatch):

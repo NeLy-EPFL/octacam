@@ -93,7 +93,7 @@ save_timestamps = false
 | `save_method` | `"ffmpeg"` | `ffmpeg` (video encoded on the CPU), `nvenc` (H.264 encoded on an NVIDIA GPU) or `raw` (a `.raw` byte dump per camera). |
 | `ffmpeg_params` | ultrafast x264, see above | Encoder args used at record time. octacam writes Mono8 frames as full-range 4:2:0 (`yuv420p`, neutral chroma), so the pixel values are unchanged. An older `-pix_fmt gray` (monochrome 4:0:0) is also written as `yuv420p` for libx264/libx265, because NVIDIA hardware decoders (VLC's default on an NVIDIA machine) show 4:0:0 H.264 as flat gray frames. Frames with an odd width or height stay 4:0:0, since 4:2:0 can't encode them. |
 | `nvenc_params` | `-c:v h264_nvenc -preset p5 -tune hq -rc vbr -cq 16 -bf 0 -pix_fmt yuv420p` | Encoder args used at record time with `save_method = "nvenc"`. |
-| `max_nvenc_sessions` | what the GPU allows | How many cameras to encode on the GPU at once; the others are encoded on the CPU. `octacam doctor <config_dir>` prints what the GPU allows. |
+| `max_nvenc_sessions` | what the GPU allows | How many cameras to encode on the GPU at once; the others are encoded on the CPU. With `save_method = "nvenc"`, `octacam doctor <config_dir>` prints what the GPU allows. |
 | `writer_queue_size` | `64` | Frames each camera may have waiting for its encoder. More rides out a longer stall and takes more memory (this many frames per camera). |
 | `save_transformed` | `true` | Bake each camera's rotation/flips into the file (see [Recording](recording.md#transformed-vs-raw-frames)). |
 | `save_timestamps` | `false` | Also write a single compressed per-frame timestamp file (`timestamps.npz`, in the recording's `octacam_recording/` subfolder) covering all cameras. |

@@ -25,7 +25,7 @@ from octacam.cli._common import (
     warn_if_transcoding,
     with_sets,
 )
-from octacam.cli._signals import stop_on_terminate, survive_hangup
+from octacam.cli._signals import hold_signals, stop_after_hangup, stop_on_signals
 from octacam.cli.flash import preflight_firmware
 
 log = logging.getLogger("octacam")
@@ -219,6 +219,7 @@ def record(
     from octacam import session_cache
     from octacam.config import RecordingSettings, load_config_dir, override_keys
     from octacam.controller import RecordingController
+    from octacam.disk_space import answers
     from octacam.plugins import build_plugins
     from octacam.recording_format import holds_take
     from octacam.users import recording_user, settings_for_user
@@ -239,11 +240,14 @@ def record(
         # Bypasses the template; the summary's relative_directory falls back to
         # the folder name.
         settings = settings.with_save_dir(str(out))
+    if not answers(settings.save_dir):
+        sys.exit(
+            f"The recording folder does not answer: {settings.save_dir} (is its "
+            "network connection down?)"
+        )
     pinned = override_keys(sets) & {"record.directory", "record.relative_directory"}
     if out is None and not pinned:
-        settings = settings.first_free_take(
-            lambda folder: holds_take(folder) or session_cache.was_recorded(folder)
-        )
+        settings = settings.first_free_take(session_cache.is_taken)
 
     if initials:
         _say_who_records(
@@ -256,8 +260,9 @@ def record(
 
     warn_if_transcoding()
 
-    stop_on_terminate()
-    survive_hangup()
+    controller: RecordingController | None = None
+    stop_on_signals()
+    stop_after_hangup(lambda: controller is not None and controller.take_will_end)
     system = open_rig(config, config_dir)
     # Until the controller owns the cameras, every exit closes them.
     try:
@@ -338,6 +343,7 @@ def record(
             _drive_record_progress(controller, settings.duration_s)
             controller.join()
         finally:
+            hold_signals()
             # close() joins the monitor (which writes the summary and timestamps),
             # then closes the cameras; system.close() would race the monitor on a
             # Ctrl-C and lose them.

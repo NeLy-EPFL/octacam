@@ -112,30 +112,40 @@ class FetchBackoff:
     do: spinning on them takes a whole CPU and makes the other cameras miss pulses.
     """
 
-    # A fetch that waited at all took longer than this.
+    # Fetches that wait for a frame take longer than this on average.
     INSTANT_S = 0.002
-    # A healthy camera can fail a few in a row (incomplete frames).
-    TOLERATED = 20
+    # A healthy camera can fail for a moment (incomplete frames).
+    TOLERATED_S = 0.25
     PAUSE_S = 0.05
 
     def __init__(self, serial: str, stop: threading.Event):
         self._serial = serial
         self._stop = stop
-        self._failures = 0
         self._started = 0.0
+        self._failing_since: float | None = None
+        self._average = 0.0  # of the last ten or so: one fetch can be held up
+        self._told = False
 
     def before(self) -> None:
         self._started = time.monotonic()
 
     def after(self, delivered: bool) -> None:
-        if delivered or time.monotonic() - self._started > self.INSTANT_S:
-            self._failures = 0
+        now = time.monotonic()
+        self._average += (now - self._started - self._average) / 10
+        if delivered:
+            self._failing_since, self._told = None, False
             return
-        self._failures += 1
-        if self._failures == self.TOLERATED:
+        if self._failing_since is None:
+            self._failing_since = now
+        if (
+            self._average > self.INSTANT_S
+            or now - self._failing_since < self.TOLERATED_S
+        ):
+            return
+        if not self._told:
+            self._told = True
             log.error("Camera %s: every fetch fails; is it unplugged?", self._serial)
-        if self._failures >= self.TOLERATED:
-            self._stop.wait(self.PAUSE_S)
+        self._stop.wait(self.PAUSE_S)
 
 
 def max_tail_fill(period_ns: int) -> int:

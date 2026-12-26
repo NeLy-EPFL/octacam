@@ -310,7 +310,9 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 - **`kill` and a closed terminal ended octacam in the middle of a take**, without a
   summary and with the trigger board still running. `kill` now ends it like Ctrl-C; a
-  closed terminal, or a lost SSH connection, lets the take finish first.
+  closed terminal, or a lost SSH connection, lets the take finish first (under `nohup`
+  octacam goes on). A second signal while octacam is stopping no longer cuts that
+  short; five of them quit at once.
 - **Ctrl-C during `octacam benchmark` left it running** with the cameras in use.
 - The update check took the placeholder on PyPI for a release.
 - Log lines are no longer cut at 80 columns when they go to a file.
@@ -320,13 +322,13 @@ Releases are tagged `vX.Y.Z`; install a specific one with
   a camera that ended earlier keeps its short video, and the take is not in sync.
 - **A dead video writer, or more than 5% repeated frames, fails the take's sync
   check** (and so `octacam check`). A dead writer is reported when it happens.
-- **A take never waits forever for a camera.** With a software or board trigger it
-  records the cameras that answer and ends with its train.
+- **A take never waits forever for a camera.** Once the trigger is there, it records
+  the cameras that answer; only the wait for an external trigger has no limit.
 - **A camera that is unplugged before Start is named in the error**, and the other
   cameras keep their preview. An unplugged camera no longer takes a whole CPU, which
   made the other cameras miss pulses.
-- A hanging encoder or network folder no longer blocks Stop or shutting down; a
-  finished take that is being written can no longer be marked as aborted.
+- A hanging encoder or network folder no longer blocks Stop or shutting down, and a
+  take is refused when its folder does not answer; a finished take that is being written can no longer be marked as aborted.
 - The grid lasts as long as the longest video; a camera that ended early turns black.
 - A take recorded into an existing folder no longer keeps the old timestamps, and a
   summary that cannot be written (a full disk) is reported.

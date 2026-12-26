@@ -31,7 +31,7 @@ from octacam.cli._common import (
     warn_if_transcoding,
     with_sets,
 )
-from octacam.cli._signals import stop_after_hangup, stop_on_terminate
+from octacam.cli._signals import hold_signals, stop_after_hangup, stop_on_signals
 
 log = logging.getLogger("octacam")
 
@@ -332,8 +332,8 @@ def gui(
                 args=(browser_url, host, port),
                 daemon=True,
             ).start()
-        stop_on_terminate()
-        stop_after_hangup(lambda: controller.recording_active)
+        stop_on_signals()
+        stop_after_hangup(lambda: controller.take_will_end)
         # ws_ping_timeout: the keepalive socket also carries the preview, and over a
         # slow `ssh -L` tunnel congestion outlasts the default 20 s pong wait and
         # kills a live GUI (1011); the default ping interval still reaps dead
@@ -348,6 +348,7 @@ def gui(
             ws_ping_timeout=60.0,
         )
     finally:  # Ctrl+C, /api/shutdown and errors all land here
+        hold_signals()
         log.info(
             "Shutting down \N{EM DASH} finalizing recordings and releasing "
             "cameras\N{HORIZONTAL ELLIPSIS}"

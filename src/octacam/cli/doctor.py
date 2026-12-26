@@ -572,13 +572,15 @@ def _doctor_gpu_encoding(report: _Report, cfg) -> None:
 def _doctor_config(report: _Report, config_dir: Path, sets: list[str] | None):
     import tomllib
 
+    from octacam import session_cache
     from octacam.config import (
+        RecordingSettings,
         captured_warnings,
         find_config_file,
         load_config_dir,
         resolve_dir_template,
-        resolve_save_path,
     )
+    from octacam.disk_space import answers
 
     report.section(f"Config ({config_dir})")
     cfg_file = find_config_file(config_dir)
@@ -607,10 +609,10 @@ def _doctor_config(report: _Report, config_dir: Path, sets: list[str] | None):
     if sets:
         cfg = with_sets(cfg, sets)
         report.add("info", f"checked with --set {' --set '.join(sets)}")
-    report.add(
-        "info",
-        f"next recording \N{RIGHTWARDS ARROW} {resolve_save_path(cfg.record).save_dir}",
-    )
+    settings = RecordingSettings.from_config(cfg)
+    if answers(settings.save_dir):
+        settings = settings.first_free_take(session_cache.is_taken)
+    report.add("info", f"next recording \N{RIGHTWARDS ARROW} {settings.save_dir}")
     if cfg.transfer and cfg.transfer.directory:
         report.add(
             "info",
@@ -654,15 +656,23 @@ def _doctor_cameras_vs_config(
 
 def _doctor_storage(report: _Report, cfg) -> None:
     from octacam.config import resolve_dir_template, resolve_save_path
+    from octacam.disk_space import answers
 
     report.section("Storage & transfer")
+    silent = "does not answer (is its network connection down?)"
     save_dir = Path(resolve_save_path(cfg.record).save_dir)
-    _report_free_space(report, save_dir, "record dir")
+    if answers(save_dir):
+        _report_free_space(report, save_dir, "record dir")
+    else:
+        report.add("error", f"record dir {save_dir} {silent}")
     transfer = cfg.transfer
     if transfer is None or not transfer.directory:
         report.add("info", "no [transfer] destination configured")
         return
     dest = Path(resolve_dir_template(transfer.directory))
+    if not answers(dest):
+        report.add("warn", f"transfer dest {dest} {silent}")
+        return
     if not dest.exists():
         report.add(
             "warn",

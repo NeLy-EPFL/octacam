@@ -75,7 +75,7 @@ src/octacam/
   serial_ports.py   serial-port detection, USB bus-reset recovery
   updates.py        the read-only update notice
   users.py          who records: [users.<initials>], paths suggested from the others'
-  disk_space.py     free space, asked on a thread so a hung mount never blocks
+  disk_space.py     free space, and whether a folder answers, without blocking
   trigger.py        precise periodic callback timer (the software trigger's pace)
   cameras/          backends (below): base.py (CameraBackend, Camera), take.py (CameraTake,
                     CameraStats), system.py, registry.py, genicam.py, one module per backend

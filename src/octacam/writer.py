@@ -13,6 +13,7 @@ outside the GIL; RawVideoWriter dumps them for `octacam process` to transcode
 
 import logging
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -61,6 +62,16 @@ DEFAULT_FFMPEG_PARAMS = (
 NVENC_H264_PARAMS = (
     "-c:v h264_nvenc -preset p5 -tune hq -rc vbr -cq 16 -bf 0 -pix_fmt yuv420p"
 )
+
+
+def _reap(proc: subprocess.Popen) -> int:
+    """A killed encoder's exit code. One that writes to a dead network folder does not
+    even end when killed, and is left behind.
+    """
+    try:
+        return proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        return -signal.SIGKILL
 
 
 def _write_all(file, frame) -> None:
@@ -394,7 +405,7 @@ class FfmpegVideoWriter(AsyncFrameWriter):
             if proc.stdin is not None:
                 proc.stdin.close()
             proc.kill()
-            proc.wait()
+            _reap(proc)
 
     def _close_sink(self):
         proc = self._proc
@@ -416,7 +427,7 @@ class FfmpegVideoWriter(AsyncFrameWriter):
                 FINALIZE_TIMEOUT_S,
             )
             proc.kill()
-            returncode = proc.wait()
+            returncode = _reap(proc)
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=2)
             self._stderr_thread = None

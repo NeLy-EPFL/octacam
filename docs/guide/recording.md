@@ -37,8 +37,9 @@ also past takes that `octacam process` has moved away. When the folder you name 
 In a script there is nobody to ask, so it records nothing and exits with 1 unless you
 pass `--force`.
 
-Ctrl-C, or `kill`, ends the take early and writes its summary. Closing the terminal lets
-the take run to its end.
+Ctrl-C, or `kill`, ends the take early and writes its summary; give it a few seconds.
+Closing the terminal lets the take run to its end. A take that still waits for an external
+trigger ends with the terminal.
 
 ## Recording outputs
 
@@ -105,8 +106,9 @@ On a trigger train octacam drives itself (`trigger_source = "software"` or
   `pulse_index` in the timestamps is the frame-to-pulse map. Lower the fps or
   resolution, use a faster encoder, or raise `record.writer_queue_size`.
 - The recording **stops on the train's pulse count**: every camera ends on the
-  train's last pulse (a camera that missed the last pulses is padded to it), not
-  on its own frame count.
+  train's last pulse, not on its own frame count. A camera that missed at most the
+  last 10 pulses, or the last second, is padded to it. One that stopped earlier keeps
+  its shorter video, and the take is not in sync.
 - Before the train, the cameras are **primed** with a few sacrificial pulses,
   camera lines only, lights dark, whose frames are discarded. A FLIR
   Grasshopper3 ignores the first two triggers after its acquisition starts; without

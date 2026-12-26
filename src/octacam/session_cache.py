@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from octacam.files import atomic_write_text, flock_held
+from octacam.recording_format import holds_take
 
 log = logging.getLogger("octacam")
 
@@ -179,6 +180,11 @@ def was_recorded(folder: Path) -> bool:
     """
     known = str(folder.resolve())
     return any(entry["folder"] == known for entry in _read_entries())
+
+
+def is_taken(folder: Path) -> bool:
+    """Whether a new take must not go to `folder`: one is there, or was."""
+    return holds_take(folder) or was_recorded(folder)
 
 
 def last_folder() -> Path | None:
