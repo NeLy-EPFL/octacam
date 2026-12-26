@@ -46,7 +46,8 @@ DISPLAY_FIELDS = (
 # ----------------------------------------------------------------- serialization
 
 
-def _toml_escape(value: str) -> str:
+def toml_string(value: str) -> str:
+    """`value` as a quoted TOML basic string."""
     out = []
     for ch in value:
         if ch == "\\":
@@ -74,7 +75,7 @@ def _toml_value(value: object) -> str:
     if isinstance(value, float):
         return repr(value)
     if isinstance(value, str):
-        return _toml_escape(value)
+        return toml_string(value)
     # The loader reads an unquoted date-like value as a date (_scalar_str).
     if isinstance(value, (datetime.datetime, datetime.date)):
         return value.isoformat()

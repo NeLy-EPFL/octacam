@@ -13,7 +13,7 @@
 > its own quirks and the always-present `pycameleon` floor covers the general
 > GenICam-USB3 camera better. The mentions below are preserved as accurate
 > history; the current backend set is basler / flir / spinnaker / pycameleon
-> (+ fake). See [Camera backends](guide/backends.md).
+> (+ fake). See [Camera backends](../docs/guide/backends.md).
 >
 > **Update (2026-07):** PySpin now ships cp310–cp314 wheels (Spinnaker 4.4), so
 > the `flir` (PySpin) tier no longer drops out on modern Python — it is the

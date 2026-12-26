@@ -28,13 +28,10 @@ from octacam.config import (
     find_config_file,
     parse_config,
 )
+from octacam.config_writer import toml_string
 from octacam.files import atomic_write_text
 
 log = logging.getLogger("octacam")
-
-
-def _toml_string(value: str) -> str:
-    return json.dumps(value)  # a JSON string is a valid TOML basic string
 
 
 def user_block(
@@ -47,15 +44,13 @@ def user_block(
     """The TOML lines declaring one user."""
     lines = ["", f"[users.{initials}]"]
     if name:
-        lines.append(f"name = {_toml_string(name)}")
-    lines.append(f"transfer_directory = {_toml_string(transfer_directory)}")
+        lines.append(f"name = {toml_string(name)}")
+    lines.append(f"transfer_directory = {toml_string(transfer_directory)}")
     for plugin, options in sorted((plugins or {}).items()):
         values = {k: v for k, v in options.items() if v}
         if values:
             lines += ["", f"[users.{initials}.{plugin}]"]
-            lines += [
-                f"{k} = {_toml_string(str(v))}" for k, v in sorted(values.items())
-            ]
+            lines += [f"{k} = {toml_string(str(v))}" for k, v in sorted(values.items())]
     return "\n".join(lines) + "\n"
 
 

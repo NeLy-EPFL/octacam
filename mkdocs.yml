@@ -87,10 +87,6 @@ nav:
   - CLI reference: cli.md
   - Citing and credits: citing.md
 
-# Design notes kept beside the docs but not published in the nav.
-not_in_nav: |
-  plan-spinnaker-c-backend.md
-
 extra:
   # Versioned docs: the header shows a version dropdown driven by mike's
   # versions.json at the gh-pages root (see .github/workflows/docs.yml).

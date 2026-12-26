@@ -4,11 +4,13 @@ Proves the shared controller/grab-loop/writer/timestamps path works end to end
 without PYLON_CAMEMU, driven by the same software-trigger timer as the real rig.
 """
 
+import datetime
 import json
 
 import pytest
 from helpers import wait_until
 
+from octacam import session_cache
 from octacam.cameras import CameraSystem
 from octacam.config import RecordingSettings
 from octacam.controller import RecordingController, StartResult
@@ -88,6 +90,55 @@ def test_all_cameras_capture_the_same_frame_count(fake_system, tmp_path):
     # Every camera captured the same number, and none exceeded the intended cap.
     assert len(set(counts)) == 1, counts
     assert counts[0] == 50, counts  # round(50 fps * 1.0 s)
+
+
+def _settings(directory, relative):
+    return RecordingSettings(
+        fps=50.0,
+        duration_s=0.2,
+        save_dir=str(directory / relative),
+        record_directory=str(directory),
+        relative_directory=relative,
+        save_method="raw",
+    )
+
+
+def test_a_launch_starts_at_the_first_take_not_recorded_yet(fake_system, tmp_path):
+    (tmp_path / "Fly1" / "001").mkdir(parents=True)
+    (tmp_path / "Fly1" / "001" / "camera.mp4").touch()
+    # `process` moved this one to the server.
+    session_cache.record_recording(tmp_path / "Fly1" / "002", "s")
+    (tmp_path / "Fly1" / "003").mkdir()  # empty: nothing to lose
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "Fly1/001"), auto_preview=False
+    )
+    controller.start_at_free_take()
+    assert controller.snapshot()["settings"]["relative_directory"] == "Fly1/003"
+
+
+def test_a_take_after_midnight_warns_about_yesterdays_folder(
+    fake_system, tmp_path, monkeypatch
+):
+    from octacam import controller as controller_module
+
+    launched, today = datetime.date(2026, 12, 10), datetime.date(2026, 12, 11)
+    monkeypatch.setattr(controller_module, "_today", lambda: launched)
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "261210/Fly1/001"), auto_preview=False
+    )
+    warnings = []
+    controller.add_listener(
+        lambda kind, payload: (
+            warnings.append(payload["message"])
+            if kind == "event" and payload["level"] == "warning"
+            else None
+        )
+    )
+    monkeypatch.setattr(controller_module, "_today", lambda: today)
+    assert controller.start_recording().ok
+    controller.join(timeout=20)
+    (warning,) = [w for w in warnings if "261210" in w]
+    assert "today is 261211" in warning
 
 
 def test_writer_queue_size_reaches_each_writer(fake_system, tmp_path):

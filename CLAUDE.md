@@ -897,5 +897,5 @@ in the project's agent memory (`~/.claude/projects/-home-tlam-octacam/memory/`) 
 backend migration, benchmark design, FLIR frame-rate, preview/trigger-source,
 adaptive preview, camera-tab node map, firmware auto-flash, and the triggerbox
 plugin. This file is the durable summary; those are the source of record for
-"why". `design/refactor-plan.md` holds the module ownership map and the "Keep"
+"why". `design/keep.md` is the
 list of load-bearing behavior a refactor must preserve.
