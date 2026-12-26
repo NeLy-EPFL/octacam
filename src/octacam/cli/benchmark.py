@@ -157,6 +157,15 @@ def _render_benchmark(report) -> None:
                 style="bold green",
             )
         )
+    elif r.software_only and r.bottleneck != diag.ENCODE:
+        console.print(
+            Text(
+                f"  ? {r.target_fps:g} fps was not reached with software triggers, "
+                "which are slower than this rig's own: measure the free run "
+                "(without --no-freerun) for a verdict",
+                style="bold yellow",
+            )
+        )
     else:
         console.print(
             Text(
@@ -420,8 +429,8 @@ def benchmark(
     else:
         _render_benchmark(report)
 
-    # The verdict comes from a software-trigger trial. Hardware-triggered cameras
-    # overlap exposure and transfer, so on an external rig it is only a lower
-    # bound, not a failure.
-    if not report.achievable and settings.trigger_source != "external":
+    # A software-trigger trial is only a lower bound for a rig its board triggers;
+    # an encoder that is too slow is too slow for both.
+    bound_only = report.software_only and report.bottleneck != diag.ENCODE
+    if not report.achievable and not bound_only:
         raise typer.Exit(1)

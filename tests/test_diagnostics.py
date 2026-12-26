@@ -432,10 +432,41 @@ def test_diagnose_external_trigger_skips_max_search(fake_system):
     # max-fps sweep is meaningless for a hardware-clocked rig and is skipped.
     assert report.ceilings is not None
     assert report.measured_max_fps is None
-    assert any("external hardware trigger" in n for n in report.notes)
+    assert any("records with a hardware trigger" in n for n in report.notes)
     # ...but the free-run ceiling still gives the external rig a hardware max.
     assert report.ceilings.freerun_fps
     assert report.hardware_max_fps is not None
+
+
+@pytest.mark.parametrize("source", ["managed", "external"])
+def test_a_hardware_triggered_rig_is_judged_by_its_free_run(
+    fake_system, monkeypatch, source
+):
+    # A software trigger is slower than the board: its failure says nothing here.
+    def ceiling(fps):
+        return lambda cameras, *a, **k: {c.serial_number: fps for c in cameras}
+
+    monkeypatch.setattr(dg, "measure_grab_ceiling", ceiling(20.0))
+    monkeypatch.setattr(dg, "measure_grab_ceiling_solo", ceiling(20.0))
+    settings = RecordingSettings(fps=60.0, trigger_source=source)
+
+    def verdict(free_run_fps, **kwargs):
+        monkeypatch.setattr(dg, "measure_freerun_ceiling", ceiling(free_run_fps))
+        return dg.diagnose(
+            fake_system,
+            settings,
+            target_fps=60.0,
+            duration_s=0.3,
+            sink="null",
+            **kwargs,
+        )
+
+    assert verdict(100.0).achievable
+    slow = verdict(40.0)
+    assert not slow.achievable
+    assert slow.bottleneck != dg.NONE
+    assert not slow.software_only
+    assert verdict(100.0, measure_freerun=False).software_only
 
 
 # --------------------------------------------------------------- free-run ceiling

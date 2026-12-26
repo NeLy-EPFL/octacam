@@ -28,6 +28,7 @@ longer window.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import math
 import os
@@ -279,6 +280,9 @@ class DiagnosticReport:
     drop_rate: float  # worst camera's drop rate at target
     achievable: bool
     bottleneck: str
+    # A hardware-triggered rig whose verdict comes from software triggers, as no free
+    # run was measured: what fails there may work with the rig's own trigger.
+    software_only: bool = False
     ceilings: Ceilings | None = None
     predicted_max_fps: float = 0.0
     measured_max_fps: float | None = None  # the stable software-trigger max
@@ -315,6 +319,7 @@ class DiagnosticReport:
             "drop_rate": round(self.drop_rate, 5),
             "achievable": self.achievable,
             "bottleneck": self.bottleneck,
+            "software_only": self.software_only,
             "bottleneck_label": self.bottleneck_label,
             "ceilings": self.ceilings.to_dict() if self.ceilings else None,
             "predicted_max_fps": _finite(self.predicted_max_fps),
@@ -1023,9 +1028,17 @@ def _classify(
     ceilings: Ceilings,
     outcome: TrialOutcome,
     throughput_total: float = 0.0,
+    *,
+    free_run_achievable: bool | None = None,
 ) -> tuple[bool, str, list[str]]:
-    """Return `(achievable, bottleneck, recommendations)` for the target fps."""
-    achievable = outcome.passed
+    """Return `(achievable, bottleneck, recommendations)` for the target fps.
+
+    *free_run_achievable*: what the free-run trial said, for a rig whose cameras a
+    board or an external source triggers; `ceilings.grab_fps` are then the free-run
+    ones.
+    """
+    hardware = free_run_achievable is not None
+    achievable = outcome.passed if free_run_achievable is None else free_run_achievable
     grab_min = ceilings.grab_min
     encode_min = ceilings.encode_min
     recs: list[str] = []
@@ -1063,7 +1076,8 @@ def _classify(
     elif bottleneck == ACQUISITION:
         rec = (
             "Acquisition-bound: the camera cannot deliver frames fast enough "
-            f"(\N{ALMOST EQUAL TO}{grab_min:.0f} fps software-trigger ceiling). "
+            f"(\N{ALMOST EQUAL TO}{grab_min:.0f} fps "
+            f"{'free-run' if hardware else 'software-trigger'} ceiling). "
             "Shorten the exposure, "
             "raise DeviceLinkThroughputLimit, shrink the ROI, or use an external "
             "hardware trigger (which overlaps exposure with transfer)."
@@ -1163,7 +1177,9 @@ def diagnose(
     cameras = list(system)
     target_fps = target_fps if target_fps is not None else settings.fps
     record_form = settings.record_form
-    external = settings.trigger_source == "external"
+    # Triggered by a board or an external source: the free-run trials are the ones that
+    # count, since such cameras overlap exposure and transfer as free-running ones do.
+    hardware = settings.trigger_source in ("external", "managed")
     queue_size = settings.writer_queue_size  # as the record path's writers
 
     serials = [c.serial_number for c in cameras]
@@ -1193,7 +1209,7 @@ def diagnose(
 
     run_freerun = measure_freerun
     run_encode = video_format is not None
-    run_search = find_max and not external
+    run_search = find_max and not hardware
     # Solo ceilings tell a transfer-bound rig from a host-bound one (>=2 cameras).
     run_solo = len(cameras) >= 2
     solo_warmup = 0.3
@@ -1254,27 +1270,34 @@ def diagnose(
         drop_rate=0.0,
         achievable=False,
         bottleneck=NONE,
+        software_only=hardware,
     )
 
     if not cameras:
         report.notes.append("No cameras are open; nothing to diagnose.")
         return report
 
-    # Everything but the free-run runs on software triggers; an external rig's
-    # rate is set by its source, so its software max search is skipped.
-    if external:
+    if system.incomplete:
+        report.notes.append(
+            f"Only {len(cameras)} of {len(system.requested_serial_numbers)} configured "
+            "cameras are open: the whole rig needs more than was measured here."
+        )
+
+    # Everything but the free-run runs on software triggers; a hardware-triggered
+    # rig's rate is set by its source, so its software max search is skipped.
+    if hardware:
         if run_freerun:
             report.notes.append(
-                "This rig records with an external hardware trigger. The "
+                "This rig records with a hardware trigger. The "
                 "software-triggered acquisition ceiling below is a lower bound; the "
                 "free-run ceiling is the external-trigger-equivalent acquisition rate "
                 "(free-run overlaps exposure with transfer the same way), so the "
-                "hardware max is derived from it. The software max-fps search is "
-                "skipped \N{EM DASH} the production rate is set by the external source."
+                "hardware max and the verdict come from it. The software max-fps "
+                "search is skipped."
             )
         else:
             report.notes.append(
-                "This rig records with an external hardware trigger, so the "
+                "This rig records with a hardware trigger, so the "
                 "acquisition ceiling below is a software-triggered lower bound and "
                 "the software max-fps search is skipped. Enable the free-run ceiling "
                 "to estimate the external-trigger acquisition rate."
@@ -1370,6 +1393,20 @@ def diagnose(
             sustained = min(t.achieved_fps * (1 - t.drop_rate) for t in fr.trials)
             if sustained > 0:
                 report.hardware_max_fps = sustained
+
+    if hardware and report.hardware_max_fps is not None:
+        report.software_only = False
+        report.achievable, report.bottleneck, report.recommendations = _classify(
+            target_fps,
+            dataclasses.replace(ceilings, grab_fps=freerun_fps),
+            outcome,
+            report.throughput_mbps_total,
+            free_run_achievable=report.hardware_max_fps
+            >= target_fps * ACHIEVE_FRACTION,
+        )
+        report.recommendations += _load_recommendations(
+            report.system_cpu_percent, report.load_per_core
+        )
 
     # --- empirical stable max-fps search (software trigger) ---
     if run_search and not _cancelled(cancel):
