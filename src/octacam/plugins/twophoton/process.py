@@ -173,22 +173,22 @@ class TwoPhotonSteps(ProcessSteps):
             failed += swept.failed
             self._renders += [_Render(d, s, settings) for d, s in swept.renders]
 
-        days = {
-            target.dest_root / dest.relative_to(target.dest_root).parts[0]
-            for f in target.folders
-            if (dest := ctx.dests.get(f)) is not None
-            and dest.is_relative_to(target.dest_root)
-        }
         # A take paired without ThorSync is aligned on the trigger board's clock
         # (its box in ThorImage unticked); its day's other takes, in this run or
         # not, lend their periods to a stopped-early one.
         from octacam.plugins.twophoton.board_sync import write_board_syncs
 
+        takes = sorted(
+            {d for f in target.folders if (d := ctx.dests.get(f)) is not None}
+            | {r.dest for r in self._renders if r.settings is settings}
+        )
+        days = {
+            target.dest_root / take.relative_to(target.dest_root).parts[0]
+            for take in takes
+            if take.is_relative_to(target.dest_root)
+        }
         no_thorsync = write_board_syncs(
-            sorted(
-                {d for f in target.folders if (d := ctx.dests.get(f)) is not None}
-                | {r.dest for r in self._renders if r.settings is settings}
-            ),
+            takes,
             references=[
                 t.path
                 for t in index.takes
