@@ -153,7 +153,9 @@ def test_a_reconnected_board_runs_the_preview_again(board, plugin):
 
 
 def test_a_board_is_flashed_during_its_preview_but_not_during_a_take(board, plugin):
-    plugin.controller = SimpleNamespace(recording_active=False, camera_system=[])
+    plugin.controller = SimpleNamespace(
+        starting=False, recording_active=False, camera_system=[]
+    )
     plugin.on_preview_start({"fps": 50})
     assert plugin.link_status()["busy"] is False
 
@@ -168,7 +170,9 @@ def test_a_board_is_flashed_during_its_preview_but_not_during_a_take(board, plug
 
 
 def test_a_flash_that_waited_for_the_port_leaves_a_new_take_alone(board, plugin):
-    plugin.controller = SimpleNamespace(recording_active=False, camera_system=[])
+    plugin.controller = SimpleNamespace(
+        starting=False, recording_active=False, camera_system=[]
+    )
     results = []
     flash = threading.Thread(target=lambda: results.append(plugin.flash_firmware()))
     asked = []
@@ -190,6 +194,7 @@ def test_an_exposure_that_does_not_fit_the_pulses_is_told_once_per_change(
     told = []
     exposures = {"left": 5000.0, "right": 5000.0, "blind": None}
     plugin.controller = SimpleNamespace(
+        starting=False,
         recording_active=False,
         event=lambda level, message: told.append((level, message)),
         camera_system=[
