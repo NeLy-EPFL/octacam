@@ -318,6 +318,39 @@ def test_latest_thorsync_limit_reads_the_newest_sync_folder(tmp_path):
     assert latest_thorsync_limit(tmp_path / "missing") is None
 
 
+@pytest.mark.parametrize("chunk", [1, 7, 64, 1000])
+def test_an_episode_read_piece_by_piece_has_the_same_edges(
+    tmp_path, monkeypatch, chunk
+):
+    from octacam.plugins.twophoton import signals
+
+    level = np.random.default_rng(1).integers(0, 2, (300, 1), dtype=np.uint32)
+    level[0] = level[-1] = 1  # high from the start and to the end
+    monkeypatch.setattr(signals, "_CHUNK_SAMPLES", chunk)
+    with h5py.File(tmp_path / "lines.h5", "w") as f:
+        rises, falls = signals._edges(f.create_dataset("line", data=level))
+    before = [0, *level[:-1, 0]]
+    assert rises == [i for i in range(300) if level[i, 0] and not before[i]]
+    assert falls == [i for i in range(300) if before[i] and not level[i, 0]]
+
+
+def test_an_episode_without_its_settings_is_not_remembered(tmp_path):
+    # The share dropped as they were read: kept, its captures stayed misplaced in
+    # time, and a take in a shared episode never got it.
+    folder = _make_sync_folder(
+        tmp_path,
+        capture_on_ranges=[(100, 1900)],
+        cameras_pulse_starts=[200],
+        frameout_pulse_starts=[],
+        write_settings=False,
+    )
+    (segment,) = read_capture_segments(folder) or []
+    assert segment.sample_rate is None
+    (folder / "ThorRealTimeDataSettings.xml").write_text(SETTINGS_XML)
+    (segment,) = read_capture_segments(folder) or []
+    assert segment.sample_rate == 100_000.0
+
+
 def test_an_episode_is_read_once_across_runs(tmp_path, monkeypatch):
     # 23 s per 0.6 GB episode over the share, asked by every run: the segments
     # are cached on disk, keyed by the file's path, size and mtime.
