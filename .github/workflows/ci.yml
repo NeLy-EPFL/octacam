@@ -61,6 +61,36 @@ jobs:
       - name: Frontend tests
         run: uv run --locked --group frontend pytest tests/test_frontend.py
 
+  # `uv tool install .` takes the newest version of every dependency, not uv.lock's, so
+  # this is what a rig runs after an update.
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+      - name: Install as the docs say
+        run: uv tool install .
+      - name: Record with a fake camera, then process the take
+        working-directory: ${{ runner.temp }}
+        env:
+          OCTACAM_FAKE_CAMERAS: FAKE-0
+        run: |
+          mkdir rig
+          cat > rig/octacam_config.toml <<'EOF'
+          backend = "fake"
+          [record]
+          directory = "data"
+          relative_directory = "001"
+          duration = 1.0
+          fps = 30
+          EOF
+          octacam doctor rig
+          octacam record rig
+          octacam check data
+          octacam process --last
+          ls -l data/001/*.mp4
+
   docs:
     runs-on: ubuntu-latest
     steps:
