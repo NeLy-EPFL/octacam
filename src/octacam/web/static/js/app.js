@@ -225,6 +225,14 @@ async function main() {
     record.setWriterFailure(failed);
   }
 
+  // The Ready strip checks these folders.
+  let folders = null;
+  function checkFolders(before, s) {
+    const now = JSON.stringify([s.record_directory || s.save_dir, s.transfer_directory]);
+    if (before !== null && now !== before) ready.refresh();
+    return now;
+  }
+
   function handleJson(msg) {
     if (reloading) return;
     switch (msg.type) {
@@ -253,12 +261,14 @@ async function main() {
         grid?.setRecording(recordingActive);
         cameraTab?.setRecording(recordingActive);
         viewTab?.setRecording(recordingActive);
+        ready.setRecording(recordingActive);
         if (Array.isArray(msg.cameras)) applyCameraStats(msg.cameras);
         break;
       case "settings":
         record.applySettings(msg);
         benchmark.applySettings(msg);
         usersPanel?.applySettings(msg);
+        folders = checkFolders(folders, msg);
         break;
       case "diagnostics":
         benchmark.applyReport(msg);

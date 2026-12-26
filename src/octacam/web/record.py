@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
 from octacam.controller import StartResult
+from octacam.web.background import answer_or_504
 from octacam.web.state import AppState, StrictModel
 
 
@@ -86,12 +87,13 @@ def router(state: AppState) -> APIRouter:
 
     @api.post("/api/save-dir/validate")
     def validate_save_dir(payload: SaveDirValidateRequest):
-        return controller.validate_save_dir(payload.path)
+        path = payload.path
+        return answer_or_504(path, lambda: controller.validate_save_dir(path))
 
     @api.post("/api/browse")
     def browse(payload: BrowseRequest | None = None):
-        payload = payload or BrowseRequest()
-        return controller.browse_directory(payload.path)
+        path = (payload or BrowseRequest()).path
+        return answer_or_504(path, lambda: controller.browse_directory(path))
 
     @api.post("/api/recording/start")
     def start_recording(payload: RecordingStartRequest | None = None):

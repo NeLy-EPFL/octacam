@@ -2,8 +2,10 @@
 
 import json
 import logging
+import threading
 import time
 import tomllib
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +16,7 @@ from octacam import users
 from octacam.cameras import CameraSystem
 from octacam.cli import app
 from octacam.config import (
+    PluginConfig,
     RecordingSettings,
     apply_overrides,
     find_config_file,
@@ -370,8 +373,6 @@ def test_the_gui_keeps_an_explicit_transfer_directory(rig, tmp_path):
 def test_a_hung_nas_does_not_stall_the_user_list(client, monkeypatch):
     # Tommy's review: the cache bounded how often the scan ran, not whether a
     # request waited on it; a hung CIFS mount blocked one request every 20 s.
-    import threading
-
     import octacam.web.users as web_users
 
     monkeypatch.setattr(web_users, "DISCOVER_WAIT_S", 0.2)
@@ -388,3 +389,103 @@ def test_a_hung_nas_does_not_stall_the_user_list(client, monkeypatch):
     assert listing["discovered"] == []  # no scan finished yet
     release.set()
     wait_until(lambda: client.get("/api/users").json()["discovered"] == ["ZZ"])
+
+
+@pytest.fixture
+def hung(monkeypatch):
+    """The folders that do not answer: add one to the set to hang it. All answer
+    again at the end.
+    """
+    folders: set[str] = set()
+    release = threading.Event()
+    calls: list[str] = []
+    answer = users.path_status
+
+    def path_status(path):
+        calls.append(path)
+        if path in folders:
+            release.wait(30)
+        return answer(path)
+
+    monkeypatch.setattr(users, "path_status", path_status)
+    yield SimpleNamespace(folders=folders, release=release, calls=calls)
+    release.set()
+
+
+def _check_of(client, label, **params) -> dict:
+    answer = client.get("/api/ready", params=params).json()
+    return next(c for c in answer["checks"] if c["label"] == label)
+
+
+def test_a_hung_share_is_named_and_holds_neither_a_request_nor_the_others(
+    client, rig, hung, monkeypatch
+):
+    import octacam.web.users as web_users
+
+    monkeypatch.setattr(web_users, "CHECK_WAIT_S", 0.2)
+    monkeypatch.setattr(web_users, "HUNG_AFTER_S", 0.5)
+    destination = str(rig[1] / "MD" / "BallPushing_Imaging")
+    hung.folders.add(destination)
+    client.post("/api/users/select", json={"initials": "MD"})
+    began = time.monotonic()
+    answer = client.get("/api/ready").json()
+    assert answer["pending"]
+    assert _check_of(client, "Recording disk")["status"] in ("ok", "warn")
+    for _ in range(3):  # each asked anew: still one thread for the folder
+        client.get("/api/ready", params={"refresh": True})
+    assert time.monotonic() - began < 5.0
+    assert hung.calls.count(destination) == 1
+    time.sleep(0.3)
+    check = _check_of(client, "Transfer destination")
+    assert check["status"] == "warn" and "no answer" in check["detail"]
+
+    # Another folder is not kept waiting by the one that hangs.
+    client.put("/api/settings", json={"transfer_directory": str(rig[1])})
+    hung.release.set()
+    wait_until(lambda: _check_of(client, "Transfer destination")["status"] == "ok")
+
+
+def test_a_hung_plugin_check_does_not_hold_the_strip(client, monkeypatch):
+    import octacam.web.users as web_users
+    from octacam import plugins as plugins_mod
+
+    monkeypatch.setattr(web_users, "CHECK_WAIT_S", 0.2)
+    release = threading.Event()
+
+    class Hung:
+        @staticmethod
+        def doctor(_options, _config, _config_dir):
+            release.wait(10)
+            return [("ok", "fine")]
+
+    monkeypatch.setattr(plugins_mod, "plugin_class", lambda _name: Hung)
+    config = client.app.state.app_state.config
+    monkeypatch.setattr(config, "plugins", [PluginConfig(name="twophoton")])
+    began = time.monotonic()
+    answer = client.get("/api/ready").json()
+    assert time.monotonic() - began < 3.0
+    release.set()
+    assert answer["pending"]
+    wait_until(lambda: not client.get("/api/ready").json()["pending"])
+
+
+def test_a_folder_the_operator_asks_about_gets_an_answer_from_a_hung_share(
+    client, rig, hung, monkeypatch
+):
+    from octacam.web import background
+
+    monkeypatch.setattr(background, "ANSWER_WAIT_S", 0.2)
+    hung.folders.add(str(rig[1]))
+    reply = client.get("/api/paths/status", params={"path": str(rig[1])})
+    assert reply.status_code == 504
+    assert "does not answer" in reply.json()["detail"]
+
+
+def test_the_strip_judges_a_folder_as_the_start_does(client, tmp_path):
+    # Created with its parents at the start.
+    client.put("/api/settings", json={"record_directory": str(tmp_path / "a/b/c")})
+    assert _check_of(client, "Recording disk")["status"] in ("ok", "warn")
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+    client.put("/api/settings", json={"record_directory": str(locked / "x")})
+    assert _check_of(client, "Recording disk")["status"] == "error"

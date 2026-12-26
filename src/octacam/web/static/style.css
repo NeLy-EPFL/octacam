@@ -1509,7 +1509,16 @@ details.adv-group[open] > summary.adv-group-head { margin-bottom: 6px; }
 .ready-strip--warn { border-left-color: var(--amber); }
 .ready-strip--error { border-left-color: var(--red, #f85149); }
 .ready-head { display: flex; align-items: center; gap: 6px; }
-.ready-summary { flex: 1 1 auto; }
+.ready-summary {
+  flex: 1 1 auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
 .ready-refresh { padding: 0 6px; }
 .ready-list { margin: 6px 0 0; padding: 0; list-style: none; }
 .ready-item { display: flex; gap: 6px; padding: 1px 0; line-height: 1.4; }

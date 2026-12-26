@@ -2759,3 +2759,61 @@ def test_typing_a_light_value_is_not_interrupted_by_another_browsers_edit(
     page.evaluate("() => document.activeElement.blur()")
     _wait_for_light_mode(page, "continuous")
     page.close()
+
+
+def test_a_readiness_check_that_hangs_holds_one_connection_of_the_page(live, browser):
+    """The browser opens six connections to the server: checks that never answer
+    must leave the ones that Stop needs.
+    """
+    rig = live()
+    page = _open(browser, rig)
+    held = []
+    page.route("**/api/ready*", lambda route: held.append(route))
+    for _ in range(10):
+        page.evaluate("() => document.querySelector('.ready-refresh').click()")
+    page.wait_for_timeout(300)
+    assert len(held) == 1
+    # Given up after a few seconds; then what was asked meanwhile, once.
+    wait_until(lambda: page.wait_for_timeout(100) or len(held) == 2, timeout=10)
+    page.close()
+
+
+def test_the_ready_strip_follows_the_folder_and_leaves_during_a_take(
+    live, browser, tmp_path
+):
+    rig = live()
+    page = _open(browser, rig)
+    page.wait_for_selector("#ready-strip:not([hidden])")
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+    page.evaluate(
+        "(dir) => fetch('/api/settings', {method: 'PUT',"
+        " headers: {'Content-Type': 'application/json'},"
+        " body: JSON.stringify({record_directory: dir})})",
+        str(locked / "x"),
+    )
+    page.wait_for_function(
+        "() => document.getElementById('ready-strip').textContent"
+        ".includes('cannot be created or written')"
+    )
+    # Its details open from the keyboard, and stay focused.
+    page.focus(".ready-summary")
+    page.keyboard.press("Enter")
+    page.wait_for_function(
+        "() => document.activeElement.getAttribute('aria-expanded') === 'true'"
+    )
+    page.evaluate(
+        "(dir) => fetch('/api/settings', {method: 'PUT',"
+        " headers: {'Content-Type': 'application/json'},"
+        " body: JSON.stringify({record_directory: dir})})",
+        str(tmp_path / "ok"),
+    )
+    page.wait_for_function(
+        "() => !document.getElementById('ready-strip').className.includes('--error')"
+    )
+    _click(page, "#record-button")
+    page.wait_for_selector("#ready-strip", state="hidden")
+    wait_until(lambda: rig.controller.state == "recording", timeout=10)
+    rig.controller.stop_recording()
+    page.wait_for_selector("#ready-strip:not([hidden])")
+    page.close()

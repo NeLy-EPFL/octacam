@@ -141,9 +141,11 @@ export class Modal {
 }
 
 // fetch wrapper: returns {ok, status, data} where data is the parsed JSON
-// body (or null). Network errors propagate as exceptions.
-export async function api(method, url, body) {
+// body (or null). Network errors, and no answer within `timeoutMs` when given,
+// propagate as exceptions.
+export async function api(method, url, body, { timeoutMs } = {}) {
   const opts = { method };
+  if (timeoutMs) opts.signal = AbortSignal.timeout(timeoutMs);
   if (body !== undefined) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
@@ -160,10 +162,10 @@ export async function api(method, url, body) {
 
 // api() for a caller that only needs the outcome: the JSON body on success
 // ({} when empty), else null after notify("error", "<action> failed: ...").
-export async function request(method, url, body, { action, notify } = {}) {
+export async function request(method, url, body, { action, notify, timeoutMs } = {}) {
   let r;
   try {
-    r = await api(method, url, body);
+    r = await api(method, url, body, { timeoutMs });
   } catch {
     notify?.("error", `${action} failed: server unreachable`);
     return null;
