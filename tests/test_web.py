@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from helpers import wait_until
+from starlette.websockets import WebSocketDisconnect
 
 from octacam.cameras import CameraSystem
 from octacam.config import OctacamConfig, RecordingSettings
@@ -1091,6 +1092,35 @@ def test_system_gives_the_live_transform_beside_the_saved_one(tmp_path):
             assert (second["transform"], second["saved_transform"]) == (saved, saved)
     finally:
         controller.close()
+
+
+def test_another_web_page_can_neither_drive_octacam_nor_watch_it(client):
+    foreign = {"Origin": "http://evil.example"}
+    assert client.post("/api/recording/start", headers=foreign).status_code == 403
+    assert _state(client) == "preview"
+    with (
+        pytest.raises(WebSocketDisconnect),
+        client.websocket_connect("/api/ws", headers=foreign),
+    ):
+        pass
+    own = {"Origin": "http://testserver"}
+    assert client.post("/api/diagnostics/cancel", headers=own).status_code == 202
+    with client.websocket_connect("/api/ws", headers=own):
+        pass
+
+
+def test_a_loopback_server_answers_only_to_this_machines_names(tmp_path):
+    controller = RecordingController(
+        CameraSystem.pending("fake"), RecordingSettings(save_dir=str(tmp_path / "001"))
+    )
+    with TestClient(create_app(controller, OctacamConfig(), loopback=True)) as client:
+        for host, status in (
+            ("localhost:8765", 200),
+            ("127.0.0.1:9000", 200),  # through `ssh -L 9000:127.0.0.1:8765`
+            ("evil.example", 403),
+        ):
+            answer = client.get("/api/state", headers={"Host": host})
+            assert answer.status_code == status, host
 
 
 # --------------------------------------------- camera parameters / config save

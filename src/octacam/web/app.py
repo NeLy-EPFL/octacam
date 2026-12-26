@@ -13,10 +13,13 @@ import signal
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
-from fastapi.responses import Response
+from fastapi.responses import PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.websockets import WebSocketClose
 
 import octacam
 from octacam import config_writer
@@ -43,6 +46,39 @@ class _NoCacheStaticFiles(StaticFiles):
         return response
 
 
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+class _OwnPagesOnly:
+    """ASGI middleware refusing what another web page sends. A browser lets any
+    page POST here and open the WebSocket (so stop a take, or watch the cameras),
+    but names that page in `Origin`; without one it is no page (curl, a script).
+    `loopback`: the server is bound to this machine alone, so another `Host` is a
+    foreign domain name pointed at it.
+    """
+
+    def __init__(self, app, loopback: bool):
+        self.app = app
+        self.loopback = loopback
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            headers = Headers(scope=scope)
+            host, origin = headers.get("host", "").lower(), headers.get("origin")
+            own = origin is None or origin.lower().split("://")[-1] == host
+            if self.loopback and urlsplit(f"//{host}").hostname not in LOOPBACK_HOSTS:
+                own = False
+            if not own:
+                refuse = (
+                    PlainTextResponse("Not from octacam's own page", 403)
+                    if scope["type"] == "http"
+                    else WebSocketClose(1008)
+                )
+                await refuse(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def _default_shutdown() -> None:
     """SIGINT ourselves: uvicorn shuts down gracefully, then cli.gui's `finally`
     releases the hardware.
@@ -56,11 +92,13 @@ def create_app(
     shutdown_callback: Callable[[], None] = _default_shutdown,
     user: str | None = None,
     pinned: frozenset[str] = frozenset(),
+    loopback: bool = False,
 ) -> FastAPI:
     """The GUI's app for `controller`, serving the plugins it was built with
     and saving to its config dir. *user* (`--user`) is chosen at start, else
     the last user of this rig on this machine. *pinned*: the config keys the
-    launch's `--set` gave, which choosing a user keeps.
+    launch's `--set` gave, which choosing a user keeps. *loopback*: the server
+    listens on this machine alone (see `_OwnPagesOnly`).
     """
     config_dir = str(controller.config_dir or "")
     hub = Hub()
@@ -106,6 +144,7 @@ def create_app(
 
     app = FastAPI(title="octacam", version=octacam.__version__, lifespan=lifespan)
     app.state.app_state = state  # read by cli.gui
+    app.add_middleware(_OwnPagesOnly, loopback=loopback)
     # GUI load never waits on the PyPI check.
     threading.Thread(
         target=state.refresh_update_notice,
