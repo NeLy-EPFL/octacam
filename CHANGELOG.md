@@ -462,6 +462,8 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - A Basler with a GigE or other non-USB interface no longer loses most frames in a
   triggered recording. octacam cannot detect its missed pulses, and warns about it.
 - `octacam flash` with a config that cannot be read shows the config error.
+- octacam no longer crashes on a computer where USB cannot be used (a virtual machine or
+  a container): it says so and goes on without USB cameras.
 - A rotated camera was shown unrotated after a page reload or in a second browser, and a
   rotation tried during a take stayed on screen although the videos did not have it.
 - A page left open from an earlier octacam could show, and save, the old rig's cameras.

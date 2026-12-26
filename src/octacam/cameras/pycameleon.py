@@ -326,9 +326,18 @@ def read_model(cam) -> str | None:
 
 
 def enumerate_pycameleon(requested_serials: list[str] | None = None):
-    """`[(serial, PyCameleonCamera)]` in `select_serials` order."""
+    """`[(serial, PyCameleonCamera)]` in `select_serials` order. None where libusb
+    cannot run (a container or virtual machine without USB): pycameleon panics there,
+    and this floor of the cascade must not take the other backends down with it.
+    """
     p = _pycameleon()
-    cams = p.enumerate_cameras()
+    try:
+        cams = p.enumerate_cameras()
+    except BaseException as e:  # a Rust panic is no Exception, and not importable
+        if type(e).__name__ != "PanicException":
+            raise
+        log.warning("pycameleon finds no camera: USB cannot be used here (%s)", e)
+        return []
     if not cams:
         return []
     log.debug("pycameleon enumerated %d camera(s)", len(cams))

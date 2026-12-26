@@ -1053,6 +1053,27 @@ def test_enumerate_backend_resolves_model_via_backend_read_model(monkeypatch):
     ]
 
 
+def test_a_computer_without_usb_has_no_pycameleon_camera(monkeypatch, caplog):
+    # libusb cannot start in a container or a virtual machine. The Rust panic is no
+    # Exception, and ended `octacam doctor` and every launch with `auto`.
+    import octacam.cameras.pycameleon as pcmod
+    from octacam.cli._common import enumerate_backend
+
+    panic = type("PanicException", (BaseException,), {})
+
+    def enumerate_cameras():
+        raise panic("Can't init Global usb context, error Other")
+
+    monkeypatch.setattr(
+        pcmod, "pycameleon", SimpleNamespace(enumerate_cameras=enumerate_cameras)
+    )
+    assert enumerate_backend("pycameleon") == []
+    assert "USB cannot be used here" in caplog.text
+    panic = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        enumerate_backend("pycameleon")
+
+
 def test_doctor_groups_cameras_by_model_including_non_basler(emulated_rig, monkeypatch):
     # The grouping half of the change: same-model cameras (including a non-basler
     # tier's, now that every backend surfaces a model) render as a single grouped
