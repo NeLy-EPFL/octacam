@@ -167,10 +167,22 @@ def with_sets(config: OctacamConfig, sets: list[str] | None) -> OctacamConfig:
         raise typer.BadParameter(str(exc), param_hint="'--set'") from None
 
 
+def _known_plugins(names: list[str] | None) -> list[str] | None:
+    from octacam.plugins import PLUGIN_NAMES, canonical_name
+
+    for name in names or []:
+        if canonical_name(name) not in PLUGIN_NAMES:
+            raise typer.BadParameter(
+                f"unknown plugin {name!r}; expected one of {', '.join(PLUGIN_NAMES)}"
+            )
+    return names
+
+
 EnabledPlugins = Annotated[
     list[str] | None,
     typer.Option(
         "--plugin",
+        callback=_known_plugins,
         help="Enable a plugin (repeatable); adds to the config's `plugins` "
         "(e.g. --plugin flywheel). See `octacam doctor`.",
     ),
@@ -330,8 +342,9 @@ def camera_open_error(e: Exception) -> str:
     BackendError or BackendUnavailable).
     """
     from octacam.cameras import BackendUnavailable
+    from octacam.cameras.base import ParameterFileError
 
-    if isinstance(e, BackendUnavailable):
+    if isinstance(e, (BackendUnavailable, ParameterFileError)):
         return str(e)
     return (
         f"Could not open the cameras: {e}. They may already be in use by another "
@@ -339,6 +352,26 @@ def camera_open_error(e: Exception) -> str:
         "can open "
         "them at a time."
     )
+
+
+def rig_in_use(config_dir: Path, holder: str) -> str:
+    """The message for a rig another octacam (process *holder*) has."""
+    return (
+        f"Another octacam (pid {holder}) is already running for this config "
+        f"({config_dir}). Open its GUI in a browser, or stop it first."
+    )
+
+
+def lock_rig(ctx: typer.Context, config_dir: Path) -> None:
+    """Own the rig until the command ends, or exit naming who does: opening its trigger
+    board would cut a take the other one records.
+    """
+    from octacam import locks
+
+    try:
+        ctx.with_resource(locks.instance_lock(config_dir))
+    except locks.RigInUse as e:
+        sys.exit(rig_in_use(config_dir, e.holder))
 
 
 def open_rig(

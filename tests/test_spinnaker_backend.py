@@ -386,15 +386,23 @@ def test_save_params_undoes_preview_software_trigger_source():
     assert values["TriggerSource"] == "Line0"
 
 
-def test_save_params_keeps_software_when_that_is_the_configured_source():
-    # A genuinely software-triggered rig (no hardware source to restore) is left
-    # untouched, so the normalization never fights an intentional Software config.
+def test_a_camera_left_on_software_gets_a_trigger_input_and_says_which(caplog):
+    # An earlier session's preview left it on Software, and no file names an input: a
+    # hardware trigger would never be heard.
     nm = FakeNodeMap()
     nm.TriggerSource = FakeEnum("Software")
     backend, _cam = _open_backend(nm)
-    backend.load_params("TriggerSource\tSoftware\n")  # captures _original = Software
-    values = dict(parse_config(backend.save_params()))
-    assert values["TriggerSource"] == "Software"
+    backend.load_params("TriggerSource\tSoftware\n")
+    assert "TriggerSource" not in dict(parse_config(backend.save_params()))
+
+    backend.set_trigger_source(False)
+    assert nm.TriggerSource.value == "Line0"
+    assert "using Line0" in caplog.text
+    # The next hardware take keeps it, and a file saved from now on names it.
+    backend.set_trigger_source(True)
+    backend.set_trigger_source(False)
+    assert caplog.text.count("using Line0") == 1
+    assert dict(parse_config(backend.save_params()))["TriggerSource"] == "Line0"
 
 
 def test_load_params_skips_unavailable_nodes(caplog):

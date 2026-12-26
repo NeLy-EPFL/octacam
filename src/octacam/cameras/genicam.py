@@ -11,6 +11,8 @@ octacam from `CONFIG_NODES` because the GS3's own `StoreToBag` keeps only
 ~18 streamable nodes (not Gain, Exposure or the trigger chain). `set_node` must
 raise `BackendError`, never a raw SDK exception: `apply_config`'s
 best-effort skip rests on it, and a leak turns one refused value into a dead rig.
+(pylon loads a Basler's `.pfs`, all or nothing: there one refused value is an error
+that names the file.)
 """
 
 import logging
@@ -207,6 +209,8 @@ class GenApi(ABC):
 # SFNC spells the rate gate AcquisitionFrameRateEnable, the GS3 ...Enabled (plus an
 # Auto enum); both are written.
 _FRAME_RATE_ENABLES = ("AcquisitionFrameRateEnable", "AcquisitionFrameRateEnabled")
+# TriggerSource's hardware inputs, in the order `_choose_trigger_input` tries them.
+_TRIGGER_INPUTS = ("Line0", "Line1", "Line2", "Line3", "Line4")
 
 
 class GenICamBackend(CameraBackend):
@@ -218,7 +222,9 @@ class GenICamBackend(CameraBackend):
 
     def __init__(self, serial: str):
         super().__init__(serial)
-        # TriggerSource as load_params left it: what a save restores.
+        # The trigger input load_params left the camera on, which a hardware trigger
+        # and a save restore. None when it is unknown: "Software" is only what an
+        # earlier session's preview or take left behind.
         self._original_trigger_source: str | None = None
 
     @abstractmethod
@@ -236,6 +242,15 @@ class GenICamBackend(CameraBackend):
             log.debug(
                 "Could not set %s = %s on camera %s: %s", name, value, self._serial, e
             )
+
+    def _set_mono8(self) -> None:
+        """Mono8, so a frame is the 2-D uint8 array the GRAY8 writer takes. A camera
+        keeps the format another program or a parameter file set.
+        """
+        try:
+            self.set_node("PixelFormat", "enum", "Mono8")
+        except BackendError as e:
+            log.warning("Could not set Mono8 on camera %s: %s", self._serial, e)
 
     def _size(self, name: str) -> int:
         value = self.get_node(name, "int")
@@ -283,10 +298,36 @@ class GenICamBackend(CameraBackend):
                 self.set_node("TriggerSource", "enum", "Software")
             elif self._original_trigger_source is not None:
                 self.set_node("TriggerSource", "enum", self._original_trigger_source)
+            else:
+                self._choose_trigger_input()
         except BackendError as e:
             log.warning(
                 "Failed to set trigger source on camera %s: %s", self._serial, e
             )
+
+    def _note_trigger_source(self) -> None:
+        source = self.get_node("TriggerSource", "enum")
+        self._original_trigger_source = None if source == "Software" else source
+
+    def _choose_trigger_input(self) -> None:
+        """Listen on the camera's first line: the trigger input of a Grasshopper3
+        (Line0) and of a Basler ace (Line1), but a guess for another camera.
+        """
+        for line in _TRIGGER_INPUTS:
+            try:
+                self.set_node("TriggerSource", "enum", line)
+            except BackendError:
+                continue
+            self._original_trigger_source = line
+            log.warning(
+                "Camera %s: its parameter file does not say which input the trigger "
+                "is wired to; using %s. If that is wrong, set TriggerSource in the "
+                "file.",
+                self._serial,
+                line,
+            )
+            return
+        log.warning("Camera %s: found no hardware trigger input", self._serial)
 
     def begin_software_trigger_preview(self) -> None:
         self._arm_frame_trigger("Software")
@@ -313,8 +354,9 @@ class GenICamBackend(CameraBackend):
 
     def load_params(self, config_str: str) -> None:
         if config_str:
+            self._cap_frame_rate(None)  # a preview's cap would limit the exposure
             apply_config(self, config_str)
-        self._original_trigger_source = self.get_node("TriggerSource", "enum")
+        self._note_trigger_source()
 
     def save_params(self) -> str:
         model = self.get_node("DeviceModelName", "string")
@@ -478,9 +520,48 @@ _HEADER = (
 _ROI_PAIRS = (("Width", "OffsetX"), ("Height", "OffsetY"))
 _ROI_OFFSET_NODES = frozenset(offset for _size, offset in _ROI_PAIRS)
 
-# A refused geometry write keeps the previous ROI, so the recording comes out the
-# wrong size: a warning, not the debug line of an absent node.
-_LOUD_NODES = frozenset({"Width", "Height", "OffsetX", "OffsetY"})
+# Settings that decide what is recorded: a camera keeps the previous session's value
+# when it refuses one, which is a warning and not the debug line of an absent node.
+_LOUD_NODES = frozenset(
+    {
+        "Width",
+        "Height",
+        "OffsetX",
+        "OffsetY",
+        "ExposureTime",
+        "Gain",
+        "TriggerSource",
+        "TriggerActivation",
+    }
+)
+# While the first is on, the camera sets the second itself and refuses a write.
+_AUTO_NODES = {"ExposureTime": "ExposureAuto", "Gain": "GainAuto"}
+
+
+def _warn_of_refusal(
+    backend: GenICamBackend, name: str, kind: str, value: str, e: BackendError
+) -> None:
+    """Tell of a setting the camera did not take from its parameter file, unless it has
+    no such setting or is already on that value.
+    """
+    actual = backend.get_node(name, kind)
+    auto = _AUTO_NODES.get(name)
+    if (
+        name not in _LOUD_NODES
+        or actual is None
+        or _render(kind, actual) == value
+        or (auto and backend.get_node(auto, "enum") not in (None, "Off"))
+    ):
+        log.debug("Skipping %s on camera %s: %s", name, backend.serial_number, e)
+        return
+    log.warning(
+        "Camera %s refused %s = %s from its parameter file and keeps %s: %s",
+        backend.serial_number,
+        name,
+        value,
+        _render(kind, actual),
+        e,
+    )
 
 
 def _roi_offsets_last(
@@ -555,17 +636,7 @@ def apply_config(backend: GenICamBackend, text: str) -> None:
         try:
             backend.set_node(name, kind, _parse_value(kind, value))
         except BackendError as e:
-            if name in _LOUD_NODES:
-                log.warning(
-                    "Camera %s rejected %s = %s (%s) \N{EM DASH} it keeps its current "
-                    "geometry, so this recording may not be the configured size",
-                    serial,
-                    name,
-                    value,
-                    e,
-                )
-            else:
-                log.debug("Skipping %s on camera %s: %s", name, serial, e)
+            _warn_of_refusal(backend, name, kind, value, e)
         except (ValueError, TypeError) as e:
             log.debug("Bad value for %s on camera %s: %r (%s)", name, serial, value, e)
 
@@ -605,16 +676,16 @@ def normalize_trigger_source(text: str, original_source: str | None) -> str:
 
     A software-trigger preview sets the camera's TriggerSource to Software; saved
     into the file, a later hardware-triggered recording would wait forever for a
-    software trigger. A no-op without a hardware source to restore. Basler's
-    counterpart is `octacam.cameras.basler._normalize_pfs_triggers`.
+    software trigger. Without a hardware source to restore the line is left out.
+    Basler's counterpart is `octacam.cameras.basler._normalize_pfs_triggers`.
     """
-    if not original_source or original_source == "Software":
-        return text
     out = []
     for line in text.splitlines():
         if not line.startswith("#") and "\t" in line:
             name, _, value = line.partition("\t")
             if name.strip() == "TriggerSource" and value.strip() == "Software":
+                if original_source is None:
+                    continue
                 line = f"{name}\t{original_source}"
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")

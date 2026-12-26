@@ -131,7 +131,7 @@ $ octacam record [OPTIONS] [config_dir]
 * `-f, --fps <float>`: Frame rate (default: the config's `record.fps`).
 * `-d, --duration <float>`: Recording duration in seconds (default: the config's `record.duration` and `record.duration_unit`). Given here, it is exact: a plugin that would end the take itself does not.
 * `-o, --out <path>`: Save directory, overriding the config's templated `record.directory` and `record.relative_directory`.
-* `-y, --yes`: Before recording, reflash without asking a serial plugin's board that runs an old build of its firmware (a blank or foreign board is only warned about).
+* `-y, --yes`: Before recording, reflash without asking a serial plugin's board that runs another build of its firmware, or one with an older protocol (a newer protocol, a blank or a foreign board is only warned about).
 * `-F, --force`: Overwrite a take in the save directory, and record with cameras missing, without asking. Without a terminal to ask on, both are refused.
 * `--plugin <str>`: Enable a plugin (repeatable); adds to the config's `plugins` (e.g. --plugin flywheel). See `octacam doctor`.
 * `--no-plugins`: Disable all plugins for this launch, ignoring the config.

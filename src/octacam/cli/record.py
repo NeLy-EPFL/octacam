@@ -17,6 +17,7 @@ from octacam.cli._common import (
     Verbose,
     check_user,
     command,
+    lock_rig,
     open_rig,
     positive,
     resolve_config_arg,
@@ -145,6 +146,7 @@ def _drive_record_progress(controller, duration_s: float) -> None:
 
 @command
 def record(
+    ctx: typer.Context,
     config_dir: Annotated[
         Path,
         typer.Argument(
@@ -190,8 +192,8 @@ def record(
             "--yes",
             "-y",
             help="Before recording, reflash without asking a serial plugin's board "
-            "that runs an old build of its firmware (a blank or foreign board is "
-            "only warned about).",
+            "that runs another build of its firmware, or one with an older protocol "
+            "(a newer protocol, a blank or a foreign board is only warned about).",
         ),
     ] = False,
     force: Annotated[
@@ -225,6 +227,7 @@ def record(
     from octacam.users import recording_user, settings_for_user
 
     config_dir = resolve_config_arg(config_dir)
+    lock_rig(ctx, config_dir)
     config = with_sets(load_config_dir(config_dir), sets)
 
     check_user(config, user)

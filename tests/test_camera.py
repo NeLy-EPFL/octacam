@@ -1,9 +1,12 @@
 """Camera sensor-parameter read/set/save tests (pure-unit + emulator)."""
 
+import re
+
 import pytest
 
-from octacam.cameras import CameraSystem
+from octacam.cameras import BackendError, CameraSystem
 from octacam.cameras.basler import _normalize_pfs_triggers
+from octacam.cli._common import camera_open_error
 
 EMULATED_SERIALS = ["0815-0000", "0815-0001"]
 
@@ -30,10 +33,10 @@ def test_normalize_pfs_triggers_only_touches_frame_start():
     assert "ExposureTime\t600.0" in out
 
 
-def test_normalize_pfs_triggers_keeps_source_when_unknown():
-    src = "TriggerSource\t{TriggerSelector=FrameStart}\tSoftware\n"
-    # original_source unknown -> leave the source line alone (only mode resets)
-    assert "Software" in _normalize_pfs_triggers(src, None)
+def test_normalize_pfs_triggers_never_saves_a_software_source():
+    line = "TriggerSource\t{TriggerSelector=FrameStart}\t"
+    assert "TriggerSource" not in _normalize_pfs_triggers(line + "Software\n", None)
+    assert line + "Line3" in _normalize_pfs_triggers(line + "Line3\n", None)
 
 
 # ------------------------------------------------- emulator integration
@@ -91,6 +94,56 @@ def test_save_params_round_trips_and_normalizes_trigger(previewing_system):
     # reloads cleanly through the existing load path
     cam.load_params(pfs)
     assert abs(cam.read_param("exposure")["value"] - 2222.0) < 1.0
+
+
+def test_a_file_saved_during_the_preview_keeps_the_image_size(previewing_system):
+    cam = previewing_system.camera_at(0)
+    cam.set_geometry(width=640, height=480)
+    assert cam.backend.is_grabbing()
+    values = cam.backend.config_values(cam.save_params())
+    assert (values["Width"], values["Height"]) == ("640", "480")
+    assert values["PixelFormat"] == "Mono8"
+
+    saved = cam.save_params()
+    cam.set_geometry(width=1024, height=1024)
+    cam.stop()
+    cam.join()
+    cam.load_params(saved)
+    assert (cam.width, cam.height) == (640, 480)
+
+
+def test_a_parameter_file_the_camera_refuses_is_named(previewing_system, tmp_path):
+    previewing_system.stop()
+    file = tmp_path / f"{EMULATED_SERIALS[0]}.pfs"
+    params = previewing_system.camera_at(0).save_params()
+    file.write_text(re.sub(r"(?m)^(ExposureTime\b.*\t).*$", r"\g<1>99999999", params))
+    with pytest.raises(BackendError) as refused:
+        previewing_system.load_config(tmp_path)
+    message = camera_open_error(refused.value)
+    assert message.startswith(
+        f"Camera {EMULATED_SERIALS[0]} refused its parameter file {file}: "
+    )
+    assert "ExposureTime" in message
+    assert "in use" not in message
+
+
+def test_basler_records_mono8_whatever_the_camera_or_its_file_says(
+    previewing_system, caplog
+):
+    cam = previewing_system.camera_at(0)
+    pfs = cam.save_params()
+    cam.stop()
+    cam.join()
+
+    # As pylon Viewer may have left the camera.
+    cam.backend.set_node("PixelFormat", "enum", "Mono16")
+    cam.open()
+    assert cam.read_feature("PixelFormat")["value"] == "Mono8"
+
+    assert "PixelFormat\tMono8\n" in pfs
+    cam.load_params(pfs.replace("PixelFormat\tMono8", "PixelFormat\tMono16"))
+    assert cam.read_feature("PixelFormat")["value"] == "Mono8"
+    assert "asks for Mono16" in caplog.text
 
 
 def test_save_all_params_covers_every_camera(previewing_system):

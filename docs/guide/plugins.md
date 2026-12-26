@@ -110,6 +110,8 @@ Every output is chosen at run time from the config — no reflashing to rewire:
   dimmed pin can't also be a camera line or light: the board refuses such an
   arm while the level is above 0.
 
+Keep `pulse_us` shorter than every camera's exposure (some cameras otherwise run at their own rate) and the exposure shorter than a frame. The board runs whole frame rates only: a take set to 29.97 fps runs, and is saved, at 30. octacam warns about all three.
+
 ```toml
 [[plugins]]
 name = "triggerbox"
@@ -139,7 +141,7 @@ lights = [ { channel = 1, pin = "D10", mode = "strobe", duty_mode = "auto" } ]
 dim = [ { pin = "D9", percent = 40 } ]
 ```
 
-The level a recording started under is saved in its config snapshot. Dim outputs need the protocol v4 firmware (`TRIGGERBOX 4`); octacam offers to flash an older board as usual.
+The level a recording started under is saved in its config snapshot. Dim outputs need the protocol v4 firmware (`TRIGGERBOX 4`): [flash](#flash-the-board) an older board.
 
 The board remembers its dim pins and drives them at full from power-up until octacam connects and sets their level, so the white LEDs are on at full as soon as the trigger board has power: flies in the arena see full white (about 5,000 lux) until then, which matters for CsChrimson flies.
 
@@ -160,6 +162,38 @@ the stall and re-arm. If recovery still fails, power-cycle or replug the board.
 
 These plugins talk to their Arduino over serial via pyserial, which ships with
 octacam.
+
+## Flash the board
+
+A new board needs octacam's firmware once, and again when an update changes it. The sketches come with octacam; the compiler does not. Install [arduino-cli](https://arduino.github.io/arduino-cli/latest/installation/) and your board's core, once per machine:
+
+```bash
+arduino-cli core update-index
+arduino-cli core install arduino:esp32   # triggerbox (Arduino Nano ESP32)
+arduino-cli core install arduino:avr     # twophoton (Mega 2560), flywheel (Uno)
+```
+
+Then flash with the board plugged in and octacam's GUI closed:
+
+```bash
+octacam flash <config_dir>                                # the boards a rig's config names
+octacam flash --plugin triggerbox --device /dev/ttyACM0   # one board, without a config
+octacam flash <config_dir> --check                        # only say what each board runs
+```
+
+octacam asks before it flashes. From then on it compares the board's firmware with its own at every start, and the board's tab in the GUI offers **Flash firmware** when they differ. "Differs" can also mean that the board is newer than this octacam.
+
+If the upload to a Nano ESP32 fails with `LIBUSB_ERROR_ACCESS`, let your user write to it, then replug the board:
+
+```bash
+sudo tee /etc/udev/rules.d/71-nano-esp32.rules <<'EOF'
+SUBSYSTEM=="usb", ATTR{idVendor}=="2341", MODE="0666"
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", MODE="0666"
+EOF
+sudo udevadm control --reload
+```
+
+Two environment variables override what octacam finds: `OCTACAM_ARDUINO_CLI` is the path of `arduino-cli`, and `OCTACAM_ARDUINO_DIR` a folder with your own version of the sketches.
 
 ## Finding the serial device
 

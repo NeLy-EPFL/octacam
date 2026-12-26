@@ -192,6 +192,7 @@ class CameraTake:
         self.last_frame_at = 0.0  # monotonic, when the last counted frame came
         self.error: str | None = None  # what ended the record loop early
         self.frame_size: tuple[int, int] | None = None
+        self._frame_shape = (0, 0)  # (rows, columns) the camera delivers
         self._backend = camera.backend
         self._display = camera.frame_for_display
         self._transform = camera.display_transform
@@ -241,6 +242,7 @@ class CameraTake:
         was launched.
         """
         sensor = (self._backend.width(), self._backend.height())
+        self._frame_shape = (sensor[1], sensor[0])
         self.frame_size = self._transform.output_size(*sensor) if self._bake else sensor
         if not self.writer.open(save_path, fps, self.frame_size):
             log.error("Failed to open video writer for: %s", save_path)
@@ -355,8 +357,16 @@ class CameraTake:
             self._finish()
 
     def _on_frame(self, array: np.ndarray, timestamp: int) -> None:
-        """Discard a priming or stray frame, else record it."""
+        """Discard a priming or stray frame, else record it. A frame of another format
+        or size would garble the video: it ends the loop.
+        """
         host_ns = time.monotonic_ns()
+        if array.shape != self._frame_shape or array.dtype != np.uint8:
+            height, width = self._frame_shape
+            raise ValueError(
+                f"its frames are {array.dtype} {array.shape}, not Mono8 "
+                f"{width}\N{MULTIPLICATION SIGN}{height}"
+            )
         if not self._armed.is_set():  # an answer to a priming trigger
             self._count_primed(timestamp)
             return

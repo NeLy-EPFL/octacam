@@ -48,7 +48,11 @@ class SerialLink:
     def open(self, device: str, baud: int) -> None:
         with self._lifecycle_lock:
             self._close_locked()
-            self._serial = serial.Serial(device, baud, timeout=0.2, write_timeout=1)
+            # Exclusive (an flock): a second octacam on this board would answer for it
+            # and cancel the run of a take.
+            self._serial = serial.Serial(
+                device, baud, timeout=0.2, write_timeout=1, exclusive=True
+            )
             self._buf = bytearray()
             self._reader_stop.clear()
             self._reader = threading.Thread(
@@ -328,9 +332,8 @@ class SerialPlugin[L: SerialLink](Plugin):
             log.info("%s: %s firmware %s", self.name, self.device, check.detail)
         elif check.state is S.OUTDATED:
             log.warning(
-                "%s: %s is out of date \N{EM DASH} %s; run `octacam flash` (or the "
-                "Flash "
-                "firmware button) to upload the current build. It still works.",
+                "%s: %s runs another build of its firmware \N{EM DASH} %s. It still "
+                "works; `octacam flash` or the Flash firmware button uploads this one.",
                 self.name,
                 self.device,
                 check.detail,
@@ -391,18 +394,37 @@ class SerialPlugin[L: SerialLink](Plugin):
             )
 
     def report_error(self, msg: str) -> None:
-        """Log a link or arm failure and show it in the GUI: otherwise the
-        cameras just wait, with no visible cause.
+        """Tell the operator of a link or arm failure: otherwise the cameras just
+        wait, with no visible cause. The board's tab shows the message its state
+        push carries; without a state topic, the event list does.
         """
-        log.error("%s: %s", self.name, msg)
+        message = f"{self.name}: {msg}"
+        if self.state_topic is None and self.controller is not None:
+            self.controller.event("error", message)  # logs it too
+        else:
+            log.error(message)
         self.last_error = msg
         self._push_state()
+
+    def _on_link_broken(self) -> None:
+        """The port died under the reader. A take goes on: a board that kept its
+        power runs its train without the host, and a trigger that stopped is the
+        take's to notice.
+        """
+        self.board_state = "idle"
+        self.report_error(
+            f"the board on {self.device} disconnected: check its USB cable, then "
+            "press Reconnect in its tab"
+        )
 
     # ------------------------------------------------------------ firmware
 
     def busy_reason(self) -> str | None:
         """Why the board cannot be flashed now (it is in use), or None."""
         return None
+
+    def _before_flash(self) -> None:
+        """Stop what the board runs: the upload starts next, then an `_open`."""
 
     def firmware_provisioning(self) -> dict:
         """The firmware picture for `octacam flash` and the GUI."""
@@ -444,9 +466,7 @@ class SerialPlugin[L: SerialLink](Plugin):
     ) -> fw.FlashResult:
         """Upload the current firmware, then reopen and re-identify; never raises."""
         result = self._flash(on_line)
-        if result.ok:
-            self.board_state = "idle"  # the board rebooted after the upload
-        else:
+        if not result.ok:
             self.last_error = result.message
         self._push_state()
         return result
@@ -461,13 +481,14 @@ class SerialPlugin[L: SerialLink](Plugin):
         if self.needed_build is None:
             return fw.FlashResult(
                 False,
-                "the sketch source was not found; auto-flash is unavailable (flash "
-                "manually with arduino-cli, or set OCTACAM_ARDUINO_DIR)",
+                "the sketch source was not found: reinstall octacam, or set "
+                "OCTACAM_ARDUINO_DIR to the folder that holds it",
             )
         with self.port_lock:
             device, reason = serial_ports.resolve_device(self.configured_device)
             if device is None:
                 return fw.FlashResult(False, reason)
+            self._before_flash()
             self._link.close()
             log.info(
                 "firmware: flashing %s (build %s) to %s \N{HORIZONTAL ELLIPSIS}",
@@ -487,7 +508,9 @@ class SerialPlugin[L: SerialLink](Plugin):
                 "firmware: %s",
                 result.message,
             )
-            try:  # the board reboots after an upload
+            if result.ok:
+                self.board_state = "idle"  # the board reboots after an upload
+            try:
                 serial_ports.wait_for_device(device, 8.0)
             except Exception:
                 log.debug("firmware: wait_for_device raised", exc_info=True)

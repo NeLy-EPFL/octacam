@@ -279,11 +279,7 @@ class FlirBackend(NodeMapBackend[FlirBinding]):
             self._stream_nodemap = api.stream_nodemap(self._cam)
         except BackendError as e:
             log.debug("No TL stream node map on camera %s: %s", self._serial, e)
-        # Mono8, so a frame is the 2-D uint8 array the GRAY8 writer takes.
-        try:
-            self.set_node("PixelFormat", "enum", "Mono8")
-        except BackendError as e:
-            log.warning("Could not set Mono8 on camera %s: %s", self._serial, e)
+        self._set_mono8()
         self._maximize_link_throughput()
 
     def _maximize_link_throughput(self) -> None:

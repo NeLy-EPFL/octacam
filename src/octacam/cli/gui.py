@@ -28,6 +28,7 @@ from octacam.cli._common import (
     pick_port,
     resolve_config_arg,
     resolve_enabled,
+    rig_in_use,
     warn_if_transcoding,
     warn_of_interrupted_takes,
     with_sets,
@@ -216,11 +217,8 @@ def gui(
     rig_lock = contextlib.ExitStack()
     try:
         rig_lock.enter_context(locks.instance_lock(config_dir))
-    except locks.RigInUse:
-        sys.exit(
-            f"Another octacam instance is already running for this config "
-            f"({config_dir}). Open its GUI in a browser, or stop it first."
-        )
+    except locks.RigInUse as e:
+        sys.exit(rig_in_use(config_dir, e.holder))
 
     port = pick_port(host, port, DEFAULT_PORT)
 

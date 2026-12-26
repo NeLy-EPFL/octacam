@@ -14,7 +14,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from octacam.cameras.base import WRITER_QUEUE_SIZE, BackendError, Camera
+from octacam.cameras.base import (
+    WRITER_QUEUE_SIZE,
+    BackendError,
+    Camera,
+    ParameterFileError,
+)
 from octacam.cameras.registry import (
     BackendSpec,
     BackendUnavailable,
@@ -275,7 +280,13 @@ class CameraSystem:
             config_path = directory / f"{camera.serial_number}.{camera.extension}"
             if config_path.exists():
                 log.info("Loading parameters for camera: %s", camera.serial_number)
-                camera.load_params(config_path.read_text())
+                try:
+                    camera.load_params(config_path.read_text())
+                except BackendError as e:
+                    raise ParameterFileError(
+                        f"Camera {camera.serial_number} refused its parameter file "
+                        f"{config_path}: {e}"
+                    ) from e
             else:
                 camera.load_params("")
                 log.warning("Parameters file not found at %s", config_path)

@@ -1,5 +1,5 @@
 // The base of every plugin tab (a serial board): the link-status block with
-// its port picker and Reconnect button, and the "firmware out of date — Flash
+// its port picker and Reconnect button, and the "another firmware build — Flash
 // firmware" banner, followed by the plugin's own markup. Plugin modules import
 // this by the absolute path "/js/serial.js" (a relative one resolves under
 // /plugins/<name>/).
@@ -199,7 +199,7 @@ export class SerialTab {
         "firmware. Flash the current firmware?";
     } else {
       this.fwMsg.textContent =
-        `Board firmware is out of date${fw.neededBuild ? ` (current build ${fw.neededBuild})` : ""}` +
+        `Board firmware is not this octacam's${fw.neededBuild ? ` (current build ${fw.neededBuild})` : ""}` +
         ` — flash the current firmware?`;
     }
     this.fwBtn.disabled = !fw.canFlash || this.flashing;

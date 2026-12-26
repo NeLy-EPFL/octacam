@@ -296,6 +296,20 @@ def test_a_capped_free_run_writes_every_rate_node_it_has():
     ]
 
 
+def test_a_parameter_file_is_applied_without_the_previews_rate_cap():
+    # The cap limits the exposure to its frame period.
+    camera = Recorder(
+        **_trigger_nodes(),
+        AcquisitionFrameRateEnable=N("bool", True),
+        ExposureTime=N("float", 1000.0),
+    )
+    camera.load_params("ExposureTime\t20000\n")
+    assert camera.writes == [
+        ("AcquisitionFrameRateEnable", False),
+        ("ExposureTime", 20000.0),
+    ]
+
+
 def test_a_free_run_the_camera_refuses_reports_false():
     mode = N("enum", "On")
     mode.refuse = True

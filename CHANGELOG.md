@@ -11,6 +11,13 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Added
 
+- `pip` and `uv tool` installs of octacam now contain the board sketches, so `octacam
+  flash` works without a clone. The plugins guide has a new section on flashing a board.
+- A misspelled option of the triggerbox, twophoton or flywheel plugin is warned about at
+  start and in `octacam doctor`, instead of being ignored.
+- The triggerbox warns when its camera pulse is not shorter than a camera's exposure
+  (some cameras then run at their own rate), when an exposure is longer than a frame,
+  and when a pulse train light would stay on or off.
 - A bar above the cameras, on every tab, shows the running take: time left, lost frames,
   how long the disk will last, the worst message so far, and **Stop**. The time left is
   also in the browser tab's title. Afterwards the bar says where the take was saved, how
@@ -202,6 +209,22 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- A recording with `trigger_source = "managed"` does not start when nothing can trigger
+  the cameras (no trigger plugin, a board that is unplugged or has incompatible
+  firmware, or "Arm with recording" off), and says what to do. If the board fails to arm
+  after the start, the recording stops at once.
+- `octacam record` and `octacam benchmark` refuse to start while another octacam uses
+  the same rig config, and name its process. A trigger board can be open in one octacam
+  only, also when two configs share it.
+- `octacam record --yes` and `auto_flash` never replace firmware with a newer protocol,
+  or the closed-loop firmware, without asking. A board whose firmware differs is said to
+  run another build, since it may be the newer one.
+- The trigger board can be flashed from its tab while the preview runs; the preview's
+  trigger starts again afterwards.
+- Basler recordings hold 64 images instead of 10 while the computer is busy, so a stall
+  of a few tenths of a second no longer loses frames. This takes about 150 MB of memory
+  per 1920x1200 camera.
+- `--plugin` with an unknown name is an error, no longer a warning.
 - Rotation and flips are the same in every browser and are locked during a take, since
   they are part of its video.
 - The triggerbox tab shows one light program, the server's, in every browser. A take
@@ -344,6 +367,27 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- A trigger board that is unplugged is reported in the GUI and the log, with what to do.
+  After a reconnect the preview's trigger runs again.
+- A take whose frame rate the trigger board cannot run (12.5 or 29.97 fps, for example)
+  says at which rate it really runs, and its videos and summary carry that rate.
+- Changing the image size during a triggered or free-running preview no longer switches
+  the preview to the software trigger.
+- Basler parameter files saved during the preview, also those saved with each recording,
+  now include the image size, binning and pixel format. Before, a relaunch from a
+  recording could use another image size.
+- A Basler left in another pixel format is set back to Mono8. Frames of a wrong format
+  or size end that camera's recording with an error instead of giving a garbled video.
+- A camera that refuses the exposure, gain or trigger input from its parameter file says
+  so and names the value it keeps. A Basler file that cannot be loaded is named, instead
+  of "the cameras may be in use".
+- A camera left on the software trigger by an earlier session is no longer saved that
+  way, and uses a hardware input in triggered recordings. octacam warns which input it
+  chose when the parameter file names none.
+- A flywheel command that does not reach its board is reported.
+- A Basler with a GigE or other non-USB interface no longer loses most frames in a
+  triggered recording. octacam cannot detect its missed pulses, and warns about it.
+- `octacam flash` with a config that cannot be read shows the config error.
 - A rotated camera was shown unrotated after a page reload or in a second browser, and a
   rotation tried during a take stayed on screen although the videos did not have it.
 - A page left open from an earlier octacam could show, and save, the old rig's cameras.

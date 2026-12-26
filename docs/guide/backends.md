@@ -73,6 +73,8 @@ To run without hardware, use Basler's built-in emulator:
 PYLON_CAMEMU=8 octacam gui configs/emulate_basler
 ```
 
+Use USB3 cameras. A Basler with another interface (GigE) opens, but octacam cannot read its clock, so its recordings cannot tell which trigger pulses it missed; octacam warns about it.
+
 ## Tier 1 — FLIR / Teledyne (Spinnaker + PySpin)
 
 FLIR / Teledyne cameras use the Spinnaker SDK's **PySpin** wheel, which is **not

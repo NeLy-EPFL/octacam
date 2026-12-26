@@ -18,6 +18,7 @@ from octacam.cli._common import (
     Sets,
     Verbose,
     command,
+    lock_rig,
     open_rig,
     positive,
     resolve_config_arg,
@@ -307,6 +308,7 @@ def _render_benchmark(report) -> None:
 
 @command
 def benchmark(
+    ctx: typer.Context,
     config_dir: Annotated[
         Path,
         typer.Argument(
@@ -402,6 +404,7 @@ def benchmark(
 
     warn_if_transcoding()
 
+    lock_rig(ctx, config_dir)
     system = open_rig(config, config_dir, backend)
     try:
         log.info(

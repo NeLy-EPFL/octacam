@@ -574,7 +574,7 @@ _SETTINGS_FIELDS = frozenset(f.name for f in dataclasses.fields(RecordingSetting
 
 # Keys an older octacam read and this one ignores, by table ("" is the top
 # level). Old rig configs and recordings' config snapshots still carry them, and
-# they are not the typo `_warn_unknown_keys` is there to catch.
+# they are not the typo `warn_unknown_keys` is there to catch.
 _RETIRED_KEYS: dict[str, frozenset[str]] = {
     "": frozenset({"expected_cols", "grid", "layout", "nas"}),
     "record": frozenset(
@@ -611,7 +611,7 @@ _RETIRED_KEYS: dict[str, frozenset[str]] = {
 }
 
 
-def _warn_unknown_keys(
+def warn_unknown_keys(
     table: dict, known: Iterable[str], context: str, retired: Iterable[str] = ()
 ) -> None:
     """Warn about each key of `table` the config does not read: a misspelled
@@ -644,7 +644,7 @@ def _parse_visualization(src: object) -> list[VisualizationConfig]:
         if not isinstance(entry, dict):
             log.warning("Ignoring %s as it is not a table", context)
             continue
-        _warn_unknown_keys(entry, VisualizationConfig.model_fields, context)
+        warn_unknown_keys(entry, VisualizationConfig.model_fields, context)
         viz = _lenient_validate(VisualizationConfig, entry, context, None)
         if viz is None:
             continue
@@ -764,7 +764,7 @@ def _parse_plugins(plugins_src: object) -> list[PluginConfig]:
             raw_name = entry.get("name")
             if isinstance(raw_name, str) and raw_name:
                 name = raw_name
-                _warn_unknown_keys(entry, PluginConfig.model_fields, f'plugin "{name}"')
+                warn_unknown_keys(entry, PluginConfig.model_fields, f'plugin "{name}"')
                 raw_options = entry.get("options", {})
                 if isinstance(raw_options, dict):
                     options = raw_options
@@ -805,7 +805,7 @@ def _parse_users(users_src: object) -> dict[str, UserConfig]:
             continue
         plugins = {k: dict(v) for k, v in entry.items() if isinstance(v, dict)}
         fields = {k: v for k, v in entry.items() if not isinstance(v, dict)}
-        _warn_unknown_keys(
+        warn_unknown_keys(
             fields, UserConfig.model_fields.keys() - {"plugins"}, f"[users.{initials}]"
         )
         try:
@@ -865,7 +865,7 @@ def _parse_cameras(cameras_src: list) -> list[CameraConfig]:
             continue
         used_serial_numbers.add(serial_number)
 
-        _warn_unknown_keys(src, CameraConfig.model_fields, f'"cameras" entry {index}')
+        warn_unknown_keys(src, CameraConfig.model_fields, f'"cameras" entry {index}')
         fields = dict(src)
         fields["serial_number"] = serial_number
         camera = _lenient_validate(
@@ -908,7 +908,7 @@ def _parse_section[ModelT: BaseModel, DefaultT](
     if not isinstance(src, dict):
         log.warning('Ignoring "%s" in octacam config as it is not a table', key)
         return default
-    _warn_unknown_keys(
+    warn_unknown_keys(
         src, model_cls.model_fields, f"[{key}]", _RETIRED_KEYS.get(key, ())
     )
     return _lenient_validate(model_cls, src, f"[{key}]", model_cls())
@@ -1056,7 +1056,7 @@ def parse_config(file_path: str | Path) -> OctacamConfig:
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ConfigError(f"{file_path}: {e}") from e
 
-    _warn_unknown_keys(
+    warn_unknown_keys(
         data, OctacamConfig.model_fields, "octacam config", _RETIRED_KEYS[""]
     )
     config.backend = _parse_backend(data.get("backend"))
