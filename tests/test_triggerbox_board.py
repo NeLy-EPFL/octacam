@@ -7,11 +7,13 @@ import pty
 import select
 import threading
 import tty
+from types import SimpleNamespace
 
 import pytest
 from helpers import becomes_true, wait_until
 
 from octacam import serial_ports
+from octacam.plugins.flywheel import FlywheelPlugin
 from octacam.plugins.triggerbox.plugin import TriggerboxPlugin
 from octacam.plugins.triggerbox.protocol import BANNER, PROTOCOL_VERSION
 
@@ -85,19 +87,6 @@ def plugin(board):
     plugin.teardown()
 
 
-class Events:
-    """A controller that keeps what the operator is told."""
-
-    recording_active = False
-    camera_system = ()
-
-    def __init__(self):
-        self.events: list[tuple[str, str]] = []
-
-    def event(self, level: str, message: str) -> None:
-        self.events.append((level, message))
-
-
 def test_a_board_in_use_is_left_alone(board, plugin):
     plugin.on_recording_start({"fps": 80, "duration_ms": 600_000})
     sent = list(board.log)
@@ -116,15 +105,26 @@ def test_a_board_in_use_is_left_alone(board, plugin):
 
 
 def test_an_unplugged_board_is_reported(board, plugin):
-    plugin.controller = controller = Events()
     pushed = []
     plugin.broadcast = lambda topic, payload: pushed.append(payload)
 
     board.unplug()
 
-    wait_until(lambda: controller.events and pushed)
-    level, message = controller.events[0]
-    assert level == "error"
-    assert f"the board on {board.device} disconnected" in message
+    wait_until(lambda: pushed)
     assert pushed[-1]["ready"] is False
-    assert pushed[-1]["error"]
+    assert f"the board on {board.device} disconnected" in pushed[-1]["error"]
+
+
+def test_a_board_without_a_state_topic_reports_to_the_event_list(board):
+    events = []
+    plugin = FlywheelPlugin(device=board.device)
+    plugin.controller = SimpleNamespace(event=lambda *event: events.append(event))
+    plugin._link.open(board.device, 115200)
+
+    board.unplug()
+
+    wait_until(lambda: events)
+    level, message = events[0]
+    assert level == "error"
+    assert message.startswith("flywheel: the board on")
+    plugin.teardown()

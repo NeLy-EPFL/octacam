@@ -395,11 +395,12 @@ class SerialPlugin[L: SerialLink](Plugin):
             )
 
     def report_error(self, msg: str) -> None:
-        """Tell the operator of a link or arm failure, in the event list and the
-        board's tab: otherwise the cameras just wait, with no visible cause.
+        """Tell the operator of a link or arm failure: otherwise the cameras just
+        wait, with no visible cause. The board's tab shows the message its state
+        push carries; without a state topic, the event list does.
         """
         message = f"{self.name}: {msg}"
-        if self.controller is not None:
+        if self.state_topic is None and self.controller is not None:
             self.controller.event("error", message)  # logs it too
         else:
             log.error(message)
