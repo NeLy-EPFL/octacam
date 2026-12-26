@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
 from octacam.controller import StartResult
+from octacam.web.background import answer_or_504
 from octacam.web.state import AppState, StrictModel
 
 
@@ -29,7 +30,9 @@ class BrowseRequest(StrictModel):
 
 
 class RecordingStartRequest(BaseModel):
-    confirm_overwrite: bool = False
+    # The folder that may be overwritten (save_dir of a needs_confirm answer), or true
+    # for whichever is set.
+    confirm_overwrite: bool | str = False
     plugin_params: dict | None = None
 
 
@@ -86,12 +89,13 @@ def router(state: AppState) -> APIRouter:
 
     @api.post("/api/save-dir/validate")
     def validate_save_dir(payload: SaveDirValidateRequest):
-        return controller.validate_save_dir(payload.path)
+        path = payload.path
+        return answer_or_504(path, lambda: controller.validate_save_dir(path))
 
     @api.post("/api/browse")
     def browse(payload: BrowseRequest | None = None):
-        payload = payload or BrowseRequest()
-        return controller.browse_directory(payload.path)
+        path = (payload or BrowseRequest()).path
+        return answer_or_504(path, lambda: controller.browse_directory(path))
 
     @api.post("/api/recording/start")
     def start_recording(payload: RecordingStartRequest | None = None):
@@ -101,6 +105,8 @@ def router(state: AppState) -> APIRouter:
             plugin_params=payload.plugin_params,
         )
         body = {"status": result.status, "message": result.message}
+        if result.save_dir:
+            body["save_dir"] = result.save_dir
         if result.ok:
             return JSONResponse(body, status_code=202)
         if result.status in (StartResult.NEEDS_CONFIRM, StartResult.BUSY):

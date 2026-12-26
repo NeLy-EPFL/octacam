@@ -13,10 +13,12 @@ outside the GIL; RawVideoWriter dumps them for `octacam process` to transcode
 
 import logging
 import queue
+import signal
 import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -34,7 +36,10 @@ from octacam.ffmpeg import (
 log = logging.getLogger("octacam")
 
 _SENTINEL = None
-FINALIZE_TIMEOUT_S = 120  # max wait for ffmpeg to flush after stdin closes
+# How long a closing writer may go without writing a frame, and ffmpeg may flush after
+# stdin closes, before it is killed; then how long the kill may take to be noticed.
+FINALIZE_TIMEOUT_S = 120
+KILL_GRACE_S = 5
 
 # Capture: near-visually-lossless at a preset fast enough to keep up (on the rig,
 # 8 parallel ultrafast encoders sustain >1200 fps in total at 1080p).
@@ -57,6 +62,16 @@ DEFAULT_FFMPEG_PARAMS = (
 NVENC_H264_PARAMS = (
     "-c:v h264_nvenc -preset p5 -tune hq -rc vbr -cq 16 -bf 0 -pix_fmt yuv420p"
 )
+
+
+def _reap(proc: subprocess.Popen) -> int:
+    """A killed encoder's exit code. One that writes to a dead network folder does not
+    even end when killed, and is left behind.
+    """
+    try:
+        return proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        return -signal.SIGKILL
 
 
 def _write_all(file, frame) -> None:
@@ -196,16 +211,56 @@ class AsyncFrameWriter:
         if self._thread is None or frames is None:
             return
         self._running = False
+        thread = self._thread
+
+        def put(item: object) -> bool:
+            try:
+                frames.put(item, timeout=0.5)
+            except queue.Full:
+                return False
+            return True
+
+        def joined() -> bool:
+            thread.join(timeout=0.5)
+            return not thread.is_alive()
+
         if fill_after > 0:
-            frames.put((None, fill_after))  # blocking: a fill is never dropped
-        frames.put(_SENTINEL)  # queued frames are written first
-        self._thread.join()
+            self._wait(lambda: put((None, fill_after)))  # a fill is never dropped
+        self._wait(lambda: put(_SENTINEL))  # queued frames are written first
         self._thread = None
         self._queue = None
+        if not self._wait(joined):
+            log.error("A video writer hangs and was given up; its video is incomplete")
+            return
         try:
             self._close_sink()
         except Exception as e:
             log.error("Failed to finalize video: %s", e)
+
+    def _wait(self, step: Callable[[], bool]) -> bool:
+        """Repeat `step` (a short wait, True once over) while frames still reach the
+        sink. After FINALIZE_TIMEOUT_S without one the sink is killed, so that its
+        writer thread fails and drains the queue; False if even that did not help.
+        """
+        written, since, killed = self.frames_written, time.monotonic(), False
+        while not step():
+            now = time.monotonic()
+            if self.frames_written != written:
+                written, since = self.frames_written, now
+            elif killed and now - since > KILL_GRACE_S:
+                return False
+            elif not killed and now - since > FINALIZE_TIMEOUT_S:
+                log.error(
+                    "A video writer took no frame for %d s; killing it",
+                    FINALIZE_TIMEOUT_S,
+                )
+                self.failed = True
+                self._kill_sink()
+                killed, since = True, now
+        return True
+
+    def _kill_sink(self) -> None:
+        """Make a hanging frame write fail; a sink without a process cannot."""
 
     def _writer_loop(self, frames: queue.Queue) -> None:
         last = None
@@ -291,13 +346,19 @@ class FfmpegVideoWriter(AsyncFrameWriter):
         self._filename = filename
         self._stderr_tail.clear()
         # bufsize=0: frames go straight to the pipe (no Python-side
-        # double-buffering) and the write syscall releases the GIL.
+        # double-buffering) and the write syscall releases the GIL. Its own
+        # process group keeps a terminal Ctrl-C (SIGINT to the foreground group)
+        # off the encoder: ffmpeg would finalize the file at once and exit 255,
+        # so the frames octacam writes while it stops the take would hit a
+        # closed pipe and every video would read as failed. octacam closes
+        # stdin on the way out, and if octacam dies the pipe's EOF ends ffmpeg.
         self._proc = subprocess.Popen(
             args,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             bufsize=0,
+            process_group=0,
         )
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr, args=(self._proc,), daemon=True
@@ -332,6 +393,11 @@ class FfmpegVideoWriter(AsyncFrameWriter):
             ("\nffmpeg output:\n" + tail) if tail else "",
         )
 
+    def _kill_sink(self):
+        proc = self._proc
+        if proc is not None:
+            proc.kill()
+
     def _abort_sink(self):
         # Killed, not finalized: a graceful close would leave an empty video.
         proc, self._proc = self._proc, None
@@ -339,7 +405,7 @@ class FfmpegVideoWriter(AsyncFrameWriter):
             if proc.stdin is not None:
                 proc.stdin.close()
             proc.kill()
-            proc.wait()
+            _reap(proc)
 
     def _close_sink(self):
         proc = self._proc
@@ -361,7 +427,7 @@ class FfmpegVideoWriter(AsyncFrameWriter):
                 FINALIZE_TIMEOUT_S,
             )
             proc.kill()
-            returncode = proc.wait()
+            returncode = _reap(proc)
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=2)
             self._stderr_thread = None

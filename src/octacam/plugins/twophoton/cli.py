@@ -6,6 +6,7 @@ these cover the rest: data recorded before, by other means, or the checks.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 from pathlib import Path
@@ -124,6 +125,12 @@ def verify(
     folders this run verified.
     """
     from octacam.plugins.twophoton.nas import NasIndex
+    from octacam.plugins.twophoton.sweep import (
+        held_for,
+        one_run_at_a_time,
+        pending_takes,
+        waiting_takes,
+    )
     from octacam.plugins.twophoton.verify import verify as run
     from octacam.plugins.twophoton.verify import within
 
@@ -133,17 +140,32 @@ def verify(
             "name the share folders to delete, or pass --all (every verified "
             f"folder under {settings.source})"
         )
-    _source, folders = _scan(settings)
-    if paths:
-        folders = within(folders, paths)
-    if not folders:
-        log.info("2P verify: nothing found")
-        return
-    report = run(folders, NasIndex.build(dest_root), settings.settle_s)
-    if delete and report.safe_paths:
-        from octacam.plugins.twophoton.copying import remove_sources
+    with one_run_at_a_time() if delete else contextlib.nullcontext():
+        source, folders = _scan(settings)
+        if paths:
+            folders = within(folders, paths)
+        if not folders:
+            log.info("2P verify: nothing found")
+            return
+        index = NasIndex.build(dest_root, skip=settings.skip_folders)
+        if delete:
+            index.measure_clock(source)
+        report = run(folders, index, settings.settle_s)
+        if delete and settings.source_root is not None:
+            from octacam.plugins.twophoton.copying import finish_deletes, remove_sources
 
-        remove_sources(report.safe_paths, settings.source_root)
+            finish_deletes(settings.source_root, index.twophoton_dirs_named)
+            root = settings.source_root
+            takes = [*waiting_takes(root), *(p.take for p in pending_takes(root))]
+            for path, take in held_for(takes, folders, index).items():
+                if report.safe_paths.pop(path, None) is not None:
+                    log.warning(
+                        "2P verify: keeping %s: it may hold data of %s, which is not "
+                        "paired yet. Process that recording first",
+                        path,
+                        take.folder,
+                    )
+            remove_sources(report.safe_paths, root)
     if report.mismatched:
         sys.exit(f"{report.mismatched} folder(s) failed verification")
 
@@ -163,29 +185,35 @@ def sweep(
     from octacam.config import load_config_dir
     from octacam.plugins.twophoton.copying import CopyMode
     from octacam.plugins.twophoton.nas import NasIndex
+    from octacam.plugins.twophoton.sweep import one_run_at_a_time, waiting_takes
     from octacam.plugins.twophoton.sweep import sweep as run
 
     dest_root, settings = _rig(config_dir, user)
-    source, folders = _scan(settings)
     transfer = load_config_dir(resolve_config_arg(config_dir)).transfer
     checksum = bool(transfer and transfer.checksum)
     # The rig's delete after transfer applies to the share's folders too, when
     # their owner chose it (delete_share_data, in their user table).
     deleting = bool(transfer and transfer.delete_after_transfer)
     delete_share = deleting and settings.delete_share_data
-    result = run(
-        source,
-        folders,
-        NasIndex.build(dest_root),
-        settings,
-        CopyMode(
-            verify=checksum or deleting,
-            by_content=deleting,
-            dry_run=dry_run,
-            assemble=settings.assemble_tiff_stacks,
-        ),
-        delete_sources=delete_share,
-    )
+    with one_run_at_a_time(dry_run):
+        source, folders = _scan(settings)
+        index = NasIndex.build(dest_root, skip=settings.skip_folders)
+        if not dry_run:
+            index.measure_clock(source)
+        result = run(
+            source,
+            folders,
+            index,
+            settings,
+            CopyMode(
+                verify=checksum or deleting,
+                by_content=deleting,
+                dry_run=dry_run,
+                assemble=settings.assemble_tiff_stacks,
+            ),
+            waiting=waiting_takes(source),
+            delete_sources=delete_share,
+        )
     if result.failed:
         sys.exit(f"{result.failed} file(s) failed to transfer")
 
@@ -207,7 +235,7 @@ def manifest(
     source = settings.source_root
     assert source is not None
     folders = discover_twophoton_folders(source) if source.is_dir() else None
-    index = NasIndex.build(dest_root)
+    index = NasIndex.build(dest_root, skip=settings.skip_folders)
     names = fly_names(index) if settings.attribute_unclaimed_to_fly else {}
     written = rebuild_manifests(index, source, folders, names, dry_run=dry_run)
     log.info(
@@ -252,13 +280,13 @@ def reconcile(
     from octacam.plugins.twophoton.reconcile import reconcile as run
     from octacam.plugins.twophoton.sweep import fly_names
 
-    dest_root, _settings = _rig(config_dir)
+    dest_root, settings = _rig(config_dir)
     if not paths and not all_:
         sys.exit(
             "name day or fly folders, or pass --all (walks the whole destination "
             f"{dest_root})"
         )
-    index = NasIndex.build(dest_root)
+    index = NasIndex.build(dest_root, skip=settings.skip_folders)
     if not all_:
         flies = fly_dirs_under(dest_root, list(paths or []))
         if not flies:
@@ -302,8 +330,10 @@ def reassemble(
 ) -> None:
     """Stack ThorImage folders still holding per-frame TIFFs (copied by hand,
     or before stacking existed): one stack per channel, every page compared
-    with its frame, then the frames deleted.
+    with its frame, then the frames deleted. A stack already there is replaced
+    only when it holds the first of the frames beside it and no other.
     """
+    from octacam.plugins.twophoton.copying import stack_pages, verify_stack
     from octacam.plugins.twophoton.matching import EXPERIMENT_XML_FILENAME
     from octacam.plugins.twophoton.tiff import (
         assemble_channel_stack,
@@ -313,7 +343,7 @@ def reassemble(
     )
 
     if not tifffile_available():
-        sys.exit("stacking needs tifffile: install octacam[twophoton]")
+        sys.exit("stacking needs tifffile, which did not load: reinstall octacam")
     dest_root, _settings = _rig(config_dir)
     if not paths and not all_:
         sys.exit(
@@ -337,6 +367,22 @@ def reassemble(
             )
         for ch in plan.ready:
             stack = folder / ch.dest_name
+            pages = stack_pages(stack)
+            # A shorter stack is replaced when it is the start of these frames.
+            fewer = pages is not None and pages < len(ch.source_files)
+            stacked = stack.is_file() and not fewer
+            beside = ch.source_files[:pages] if fewer else ch.source_files
+            if stack.is_file() and (problem := verify_stack(stack, beside)):
+                problems += 1
+                log.warning(
+                    "reassemble: %s %s: %s \N{EM DASH} the stack and the %d frame(s) "
+                    "beside it left as they are",
+                    folder,
+                    ch.channel,
+                    problem,
+                    len(ch.source_files),
+                )
+                continue
             if dry_run:
                 log.info(
                     "[dry-run] reassemble: %s %s: %d frame(s) -> %s, then delete them",
@@ -346,24 +392,25 @@ def reassemble(
                     stack,
                 )
                 continue
-            result = assemble_channel_stack(
-                ch.source_files,
-                stack,
-                axis=ch.axis or "T",
-                experiment_xml=xml,
-                full_verify=True,
-                on_progress=make_progress_logger(folder, ch.channel),
-                declared_count=ch.declared_count,
-            )
-            if not result.ok:
-                problems += 1
-                log.error(
-                    "reassemble: %s %s: %s \N{EM DASH} frames left untouched",
-                    folder,
-                    ch.channel,
-                    result.error,
+            if not stacked:
+                result = assemble_channel_stack(
+                    ch.source_files,
+                    stack,
+                    axis=ch.axis or "T",
+                    experiment_xml=xml,
+                    full_verify=True,
+                    on_progress=make_progress_logger(folder, ch.channel),
+                    declared_count=ch.declared_count,
                 )
-                continue
+                if not result.ok:
+                    problems += 1
+                    log.error(
+                        "reassemble: %s %s: %s \N{EM DASH} frames left untouched",
+                        folder,
+                        ch.channel,
+                        result.error,
+                    )
+                    continue
             assembled += 1
             removed = 0
             for src in ch.source_files:
@@ -376,7 +423,7 @@ def reassemble(
                 "reassemble: %s %s: %d frame(s) -> %s (verified); %d removed",
                 folder,
                 ch.channel,
-                result.frame_count,
+                len(ch.source_files),
                 stack,
                 removed,
             )

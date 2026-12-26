@@ -49,17 +49,17 @@ dependencies = [
     # light, pure-Python dep needed by every bundled plugin, so it ships by
     # default rather than as an extra people can forget to install.
     "pyserial>=3.5",
-]
-
-[project.optional-dependencies]
-# Opt-in plugins (octacam.plugins.<name>). pyserial-backed plugins (flywheel,
-# twophoton) now get their dep from the main list, so these are documented,
-# greppable install markers rather than dependency lists.
-flywheel = []
-twophoton = [
+    # The twophoton plugin's readers. The `twophoton` extra used to bring them, and
+    # a copy installed without it left out its render and its stacks with a warning.
     "h5py>=3.12",
     "tifffile>=2024.8",
 ]
+
+[project.optional-dependencies]
+# Empty: what the bundled plugins need is in the main list. The names stay so that an
+# older `octacam[twophoton]` install line keeps working.
+flywheel = []
+twophoton = []
 # FLIR/Teledyne cameras use the Spinnaker SDK's PySpin wheel, which is NOT on
 # PyPI (it ships with the SDK installer; Spinnaker 4.4 provides cp310-cp314
 # wheels — install the one matching your interpreter). This extra is therefore a
@@ -86,8 +86,6 @@ dev = [
     "pytest-cov>=7.1",
     "ruff>=0.16",
     "pyrefly>=1.3",
-    "h5py>=3.12",
-    "tifffile>=2024.8",
 ]
 # Documentation site (Material for MkDocs). Preview locally with
 # `uv run --group docs mkdocs serve`; CI publishes it to GitHub Pages.
@@ -111,6 +109,9 @@ frontend = [
 [build-system]
 requires = ["uv_build>=0.12,<0.13"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+wheel-exclude = ["CLAUDE.md"]  # the folders' development notes
 
 [tool.ruff]
 line-length = 88

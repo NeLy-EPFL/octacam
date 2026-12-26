@@ -2,8 +2,10 @@
 
 import json
 import logging
+import threading
 import time
 import tomllib
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,10 +16,10 @@ from octacam import users
 from octacam.cameras import CameraSystem
 from octacam.cli import app
 from octacam.config import (
+    PluginConfig,
     RecordingSettings,
     apply_overrides,
     find_config_file,
-    override_keys,
     parse_config,
 )
 from octacam.controller import RecordingController
@@ -278,6 +280,15 @@ def test_the_summary_names_who_recorded(tmp_path):
     assert json.dumps(summary)
 
 
+def test_users_cli_needs_an_existing_rig(tmp_path):
+    # A mistyped path used to start a new rig folder with only that user in it.
+    for command in (["list"], ["add"]):
+        args = ["users", *command, str(tmp_path / "typo")]
+        result = runner.invoke(app, args + (["MD"] if command == ["add"] else []))
+        assert result.exit_code == 2
+    assert not (tmp_path / "typo").exists()
+
+
 def test_saving_the_rig_config_keeps_its_users(rig):
     # The GUI's camera Save rewrites the whole file from its parsed copy.
     from octacam.config_writer import load_raw_config, write_config
@@ -358,7 +369,7 @@ def test_the_gui_keeps_an_explicit_transfer_directory(rig, tmp_path):
         RecordingSettings.from_config(config),
         config_dir=config_dir,
     )
-    application = create_app(controller, config, user="MD", pinned=override_keys(sets))
+    application = create_app(controller, config, user="MD", sets=sets)
     with TestClient(application) as test_client:
         assert controller.get_settings().user == "MD"
         assert controller.get_settings().transfer_directory == test_dest
@@ -370,8 +381,6 @@ def test_the_gui_keeps_an_explicit_transfer_directory(rig, tmp_path):
 def test_a_hung_nas_does_not_stall_the_user_list(client, monkeypatch):
     # Tommy's review: the cache bounded how often the scan ran, not whether a
     # request waited on it; a hung CIFS mount blocked one request every 20 s.
-    import threading
-
     import octacam.web.users as web_users
 
     monkeypatch.setattr(web_users, "DISCOVER_WAIT_S", 0.2)
@@ -388,3 +397,244 @@ def test_a_hung_nas_does_not_stall_the_user_list(client, monkeypatch):
     assert listing["discovered"] == []  # no scan finished yet
     release.set()
     wait_until(lambda: client.get("/api/users").json()["discovered"] == ["ZZ"])
+
+
+@pytest.fixture
+def hung(monkeypatch):
+    """The folders that do not answer: add one to the set to hang it. All answer
+    again at the end.
+    """
+    folders: set[str] = set()
+    release = threading.Event()
+    calls: list[str] = []
+    answer = users.path_status
+
+    def path_status(path):
+        calls.append(path)
+        if path in folders:
+            release.wait(30)
+        return answer(path)
+
+    monkeypatch.setattr(users, "path_status", path_status)
+    yield SimpleNamespace(folders=folders, release=release, calls=calls)
+    release.set()
+
+
+def _check_of(client, label, **params) -> dict:
+    answer = client.get("/api/ready", params=params).json()
+    return next(c for c in answer["checks"] if c["label"] == label)
+
+
+def test_a_hung_share_is_named_and_holds_neither_a_request_nor_the_others(
+    client, rig, hung, monkeypatch
+):
+    import octacam.web.users as web_users
+
+    monkeypatch.setattr(web_users, "CHECK_WAIT_S", 0.2)
+    monkeypatch.setattr(web_users, "HUNG_AFTER_S", 0.5)
+    destination = str(rig[1] / "MD" / "BallPushing_Imaging")
+    hung.folders.add(destination)
+    client.post("/api/users/select", json={"initials": "MD"})
+    began = time.monotonic()
+    answer = client.get("/api/ready").json()
+    assert answer["pending"]
+    assert _check_of(client, "Recording disk")["status"] in ("ok", "warn")
+    for _ in range(3):  # each asked anew: still one thread for the folder
+        client.get("/api/ready", params={"refresh": True})
+    assert time.monotonic() - began < 5.0
+    assert hung.calls.count(destination) == 1
+    time.sleep(0.3)
+    check = _check_of(client, "Transfer destination")
+    assert check["status"] == "warn" and "no answer" in check["detail"]
+
+    # Another folder is not kept waiting by the one that hangs.
+    client.put("/api/settings", json={"transfer_directory": str(rig[1])})
+    hung.release.set()
+    wait_until(lambda: _check_of(client, "Transfer destination")["status"] == "ok")
+
+
+def test_a_hung_plugin_check_does_not_hold_the_strip(client, monkeypatch):
+    import octacam.web.users as web_users
+    from octacam import plugins as plugins_mod
+
+    monkeypatch.setattr(web_users, "CHECK_WAIT_S", 0.2)
+    release = threading.Event()
+
+    class Hung:
+        @staticmethod
+        def doctor(_options, _config, _config_dir):
+            release.wait(10)
+            return [("ok", "fine")]
+
+    monkeypatch.setattr(plugins_mod, "plugin_class", lambda _name: Hung)
+    config = client.app.state.app_state.config
+    monkeypatch.setattr(config, "plugins", [PluginConfig(name="twophoton")])
+    began = time.monotonic()
+    answer = client.get("/api/ready").json()
+    assert time.monotonic() - began < 3.0
+    release.set()
+    assert answer["pending"]
+    wait_until(lambda: not client.get("/api/ready").json()["pending"])
+
+
+def test_a_folder_the_operator_asks_about_gets_an_answer_from_a_hung_share(
+    client, rig, hung, monkeypatch
+):
+    from octacam.web import background
+
+    monkeypatch.setattr(background, "ANSWER_WAIT_S", 0.2)
+    hung.folders.add(str(rig[1]))
+    reply = client.get("/api/paths/status", params={"path": str(rig[1])})
+    assert reply.status_code == 504
+    assert "does not answer" in reply.json()["detail"]
+
+
+def test_the_strip_judges_a_folder_as_the_start_does(client, tmp_path):
+    # Created with its parents at the start.
+    client.put("/api/settings", json={"record_directory": str(tmp_path / "a/b/c")})
+    assert _check_of(client, "Recording disk")["status"] in ("ok", "warn")
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+    client.put("/api/settings", json={"record_directory": str(locked / "x")})
+    assert _check_of(client, "Recording disk")["status"] == "error"
+
+
+def _launch(config_dir, user=None):
+    config = parse_config(find_config_file(config_dir))
+    controller = RecordingController(
+        CameraSystem.pending(),
+        RecordingSettings.from_config(config),
+        config_dir=config_dir,
+    )
+    return controller, create_app(controller, config, user=user)
+
+
+def test_a_folder_name_is_kept_for_its_day_only(rig, monkeypatch):
+    config_dir = rig[0]
+    path = find_config_file(config_dir)
+    path.write_text(
+        path.read_text().replace(
+            "fps = 100", 'fps = 100\nrelative_directory = "template/Fly1/001"'
+        )
+        + '\n[users.GE]\nname = "G"\n'
+    )
+    monkeypatch.setattr(users, "today", lambda: "2026-12-25")
+
+    def folder(controller) -> str:
+        return controller.get_settings().relative_directory
+
+    controller, application = _launch(config_dir)
+    with TestClient(application) as client:
+
+        def choose(initials) -> str:
+            reply = client.post("/api/users/select", json={"initials": initials})
+            return reply.json()["settings"]["relative_directory"]
+
+        client.put("/api/settings", json={"relative_directory": "nobody/Fly9/001"})
+        # A first choice starts from the config, not in the last person's folder.
+        assert choose("MD") == "template/Fly1/001"
+        client.put("/api/settings", json={"relative_directory": "md/Fly3/002"})
+        assert choose("GE") == "template/Fly1/001"
+        assert choose("MD") == "md/Fly3/002"
+        assert choose("") == "nobody/Fly9/001"
+        choose("MD")
+        # As the take counter does it, with nobody choosing a user afterwards.
+        client.app.state.app_state.controller.update_settings(
+            relative_directory="md/Fly3/003"
+        )
+    controller.close()
+
+    controller, _ = _launch(config_dir)  # the same day: where MD was
+    assert folder(controller) == "md/Fly3/003"
+    controller.close()
+    monkeypatch.setattr(users, "today", lambda: "2026-12-26")
+    controller, _ = _launch(config_dir)
+    assert controller.get_settings().user == "MD"
+    assert folder(controller) == "template/Fly1/001"
+    controller.close()
+
+
+def test_a_session_past_midnight_does_not_come_back_the_next_morning(rig, monkeypatch):
+    config_dir = rig[0]
+    path = find_config_file(config_dir)
+    path.write_text(
+        path.read_text().replace(
+            "fps = 100", 'fps = 100\nrelative_directory = "261227_exp/Fly1/001"'
+        )
+    )
+
+    def record_until(name, *later):
+        """The names the takes and edits before and after midnight remember."""
+        monkeypatch.setattr(users, "today", lambda: "2026-12-26")
+        controller, application = _launch(config_dir, user="MD")
+        state = application.state.app_state
+        for step in (name, None, *later):
+            if step is None:
+                monkeypatch.setattr(users, "today", lambda: "2026-12-27")
+                continue
+            controller.update_settings(relative_directory=step)
+            state.remember_folder()
+        controller.close()
+        controller, _ = _launch(config_dir)
+        controller.close()
+        return controller.get_settings().relative_directory
+
+    fresh = "261227_exp/Fly1/001"
+    # Its takes go on after midnight, and so does the next fly in the dated folder.
+    assert record_until("261226_exp/Fly1/001", "261226_exp/Fly1/002") == fresh
+    assert record_until("exp/Fly1/001", "exp/Fly1/002", "exp/Fly1/003") == fresh
+    assert record_until("261226_exp/Fly1/001", "261226_exp/Fly2/001") == fresh
+    # A new folder is today's.
+    assert record_until("exp/Fly1/001", "exp/Fly2/001") == "exp/Fly2/001"
+
+
+def test_choosing_a_user_keeps_an_explicit_folder(rig, tmp_path):
+    config_dir = rig[0]
+    config = parse_config(find_config_file(config_dir))
+    sets = ["record.relative_directory=pilot/001"]
+    pinned = apply_overrides(config, sets)
+    controller = RecordingController(
+        CameraSystem.pending(),
+        RecordingSettings.from_config(pinned),
+        config_dir=config_dir,
+    )
+    application = create_app(controller, pinned, sets=sets)
+    with TestClient(application) as client:
+        client.put("/api/settings", json={"relative_directory": "pilot/002"})
+        client.post("/api/users/select", json={"initials": "MD"})
+        assert controller.get_settings().relative_directory == "pilot/002"
+        client.put("/api/settings", json={"save_dir": str(tmp_path / "mine")})
+        client.app.state.app_state.sets = ()
+        client.post("/api/users/select", json={"initials": ""})
+        assert controller.get_settings().save_dir == str(tmp_path / "mine")
+    controller.close()
+
+
+def test_another_user_starts_at_the_first_free_take(rig, tmp_path):
+    data = tmp_path / "data"
+    (data / "Fly1" / "001").mkdir(parents=True)
+    (data / "Fly1" / "001" / "camera.mp4").touch()
+    config = apply_overrides(
+        parse_config(find_config_file(rig[0])),
+        [f"record.directory={data}", "record.relative_directory=Fly1/001"],
+    )
+    controller = RecordingController(
+        CameraSystem.pending(), RecordingSettings.from_config(config), config_dir=rig[0]
+    )
+    with TestClient(create_app(controller, config)) as client:
+        picked = client.post("/api/users/select", json={"initials": "MD"}).json()
+    controller.close()
+    assert picked["settings"]["save_dir"] == f"{data}/Fly1/002"
+
+
+def test_a_save_keeps_the_sessions_set_overrides(rig):
+    config_file = find_config_file(rig[0])
+    sets = ["gui.display_refresh_interval_ms=200"]
+    config = apply_overrides(parse_config(config_file), sets)
+    controller = RecordingController(
+        CameraSystem.pending(), RecordingSettings.from_config(config), config_dir=rig[0]
+    )
+    state = create_app(controller, config, sets=sets).state.app_state
+    state.adopt_config(state.raw_config)
+    controller.close()
+    assert state.config.gui.display_refresh_interval_ms == 200

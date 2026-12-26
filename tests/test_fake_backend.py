@@ -214,7 +214,7 @@ def test_grab_locked_offset_write_cycles_the_preview(previewing_system, monkeypa
     starts: list[int] = []
     real_start = cam.start_preview
     monkeypatch.setattr(
-        cam, "start_preview", lambda: (starts.append(1), real_start())[1]
+        cam, "start_preview", lambda *args: (starts.append(1), real_start(*args))[1]
     )
     cam.set_feature("OffsetX", 8)
     assert starts, "offset write did not cycle the preview grab"

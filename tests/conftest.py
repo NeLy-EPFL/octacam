@@ -92,3 +92,13 @@ def no_usb_reset(monkeypatch):
     monkeypatch.setattr(
         serial_ports, "wait_for_device", lambda device, timeout=3.0: True
     )
+
+
+@pytest.fixture(autouse=True)
+def no_nvenc_probe(monkeypatch):
+    """No test counts the GPU's encoder sessions, which every `octacam doctor` does
+    by encoding for 2 s. A module that tests the real code overrides this fixture.
+    """
+    from octacam import ffmpeg
+
+    monkeypatch.setattr(ffmpeg, "probe_nvenc_max_sessions", lambda *a, **k: None)

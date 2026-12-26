@@ -7,6 +7,7 @@ exercised, and discovery is driven through monkeypatched `shutil.which`.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -143,10 +144,18 @@ def test_classify_outdated_when_board_has_no_build(spec):
     assert c.needs_flash and c.safe_to_auto_flash
 
 
-def test_classify_wrong_version(spec):
-    c = fw.classify(spec, "TRIGGERBOX 1 abc12345", "abc12345")
+@pytest.mark.parametrize(
+    ("version", "unasked"),
+    [(1, True), (2, False), (5, False)],
+    ids=["older", "foreign", "newer"],
+)
+def test_only_an_older_protocol_of_the_sketch_is_flashed_unasked(
+    spec, version, unasked
+):
+    spec = replace(spec, protocol_version=4, foreign_versions=(2,))
+    c = fw.classify(spec, f"TRIGGERBOX {version} abc12345", "abc12345")
     assert c.state is fw.FirmwareState.WRONG_VERSION
-    assert c.needs_flash and c.safe_to_auto_flash
+    assert c.needs_flash and c.safe_to_auto_flash is unasked
 
 
 def test_classify_foreign_board_is_not_auto_flashable(spec):
@@ -219,6 +228,19 @@ def test_resolve_sketch_dir_finds_triggerbox():
     d = fw.resolve_sketch_dir("triggerbox")
     assert d is not None
     assert (d / "triggerbox.ino").is_file()
+
+
+@pytest.mark.parametrize("name", ["triggerbox", "2photon_trigger", "stepper_motor"])
+def test_the_package_ships_the_whole_sketch(name):
+    """An install flashes, and compares boards with, the package's copy. A file
+    missing from it: link it into src/octacam/arduino.
+    """
+    source = Path(__file__).parents[1] / "arduino" / name
+    shipped = Path(fw.__file__).parent / "arduino" / name
+    files = {p.name for p in source.iterdir() if p.suffix in fw.SOURCE_EXTS}
+    assert {p.name for p in shipped.iterdir()} == files
+    assert fw.sketch_fingerprint(shipped) == fw.sketch_fingerprint(source)
+    assert fw.resolve_sketch_dir(name) == source
 
 
 def test_resolve_sketch_dir_env_override(tmp_path, monkeypatch):
@@ -507,14 +529,11 @@ def test_flash_removes_temp_build_dir_on_failure(real_spec, monkeypatch):
     assert not Path(seen["sketch"]).parent.exists()  # cleaned up despite the raise
 
 
-def test_a_spec_without_a_source_checkout_is_never_built_or_flashed(real_spec):
-    # A wheel install ships no sketch: the board keeps working, by banner only
-    # (SerialPlugin's side is in test_plugins).
-    from dataclasses import replace
-
+def test_a_spec_without_its_sketch_is_never_built_or_flashed(real_spec):
+    # The board keeps working, by banner only (SerialPlugin's side is in test_plugins).
     spec = replace(real_spec, sketch_dir=None)
     assert spec.main_ino is None
     assert fw.source_build(spec) is None
     assert fw.source_build(real_spec) == fw.sketch_fingerprint(real_spec.sketch_dir)
     ok, msg = fw.preflight(spec, "arduino-cli")
-    assert not ok and "sketch source was not found;" in msg
+    assert not ok and "sketch source was not found" in msg

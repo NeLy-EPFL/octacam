@@ -120,11 +120,13 @@ export class CameraTab {
   }
 
   setRecording(recording) {
+    if (recording === this.recording) return;
     this.recording = recording;
     this.status.textContent = recording
       ? "Parameters are locked while recording."
       : "";
     this._updateDisabled();
+    this._renderParams(); // each parameter is drawn locked or not
   }
 
   // A client changed a camera's features: refresh it if selected, unless this
@@ -256,13 +258,15 @@ export class CameraTab {
     this._restoreFocus();
   }
 
-  // A commit or refresh re-renders the list; keep the keyboard position.
+  // A commit or refresh re-renders the list; keep the keyboard position, unless
+  // the keyboard is elsewhere by now.
   _restoreFocus() {
     const name = this._lastFocusedFeature;
-    if (!name) return;
+    const at = document.activeElement;
+    if (!name || (at && at !== document.body)) return;
     const row = this.params.querySelector(`.cam-feat[data-feature="${CSS.escape(name)}"]`);
     const widget = row && row.querySelector("input, select, button");
-    if (widget && !widget.disabled) widget.focus();
+    if (widget && !widget.disabled) widget.focus({ preventScroll: true });
   }
 
   _visible(f) {
@@ -286,7 +290,11 @@ export class CameraTab {
 
     const locked = this._locked(f);
     const widget = this._widget(f, locked);
-    if (widget) control.appendChild(widget);
+    if (widget) {
+      widget.id = `cam-feat-${f.name}`;
+      label.htmlFor = widget.id;
+      control.appendChild(widget);
+    }
 
     const axis = CENTER_AXIS[f.name];
     if (axis) control.appendChild(this._centerToggle(axis));
@@ -295,6 +303,7 @@ export class CameraTab {
       const reset = el("button", "cam-reset-field", "↺");
       reset.type = "button";
       reset.title = "Reset to the saved config value (else the factory default)";
+      reset.setAttribute("aria-label", `Reset ${label.textContent}`);
       reset.disabled = locked;
       reset.addEventListener("click", () => this._resetFeature(f.name));
       control.appendChild(reset);

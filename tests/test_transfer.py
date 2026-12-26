@@ -6,6 +6,8 @@ ffmpeg or real destination needed. `transfer_folder` copies into the exact
 `dest` directory its caller resolved.
 """
 
+import errno
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -308,6 +310,43 @@ def test_verify_mismatch_fails_and_cleans_up(tmp_path, monkeypatch):
     assert "camera_LF.mp4" in result.failed
     assert not (dest / "camera_LF.mp4").exists()  # never promoted
     assert _no_temps(dest)  # temp cleaned
+
+
+@pytest.mark.parametrize("there_already", [False, True])
+def test_a_copy_is_checked_past_the_page_cache(tmp_path, monkeypatch, there_already):
+    # A read-back through this computer's cache returns what was meant to be
+    # written, whatever the server stored: only the uncached read may pass a copy.
+    src = _make_recording(tmp_path / "rec", {"camera_LF.mp4": b"data" * 100})
+    dest = tmp_path / "dest"
+    if there_already:
+        _transfer(src, dest=dest)
+    monkeypatch.setattr(
+        transfer_mod, "_uncached_chunks", lambda path: iter([b"what the server has"])
+    )
+    result = _transfer(src, dest=dest, verify=True, by_content=True)
+    assert result.failed == ["camera_LF.mp4", RECORDING_SUMMARY_FILENAME]
+    assert not result.copied and not result.skipped
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "dropped-cache"])
+@pytest.mark.parametrize("extra", [-1, 0, 1, 5000])
+def test_an_uncached_digest_reads_the_whole_file(tmp_path, monkeypatch, direct, extra):
+    # Direct I/O works in whole blocks: a file's last, partial one must count too.
+    path = tmp_path / "video.mp4"
+    path.write_bytes(bytes(range(256)) * (2 * 4096 // 256) + b"x" * max(extra, 0))
+    monkeypatch.setattr(transfer_mod, "_CHUNK_SIZE", 4096)
+    if extra < 0:
+        path.write_bytes(path.read_bytes()[:extra])
+    if not direct:
+
+        def refuse(_path):
+            raise OSError(errno.EINVAL, "no direct I/O here")
+
+        monkeypatch.setattr(transfer_mod, "_direct_chunks", refuse)
+    seen = []
+    digest = transfer_mod.file_digest(path, seen.append, uncached=True)
+    assert digest == hashlib.blake2b(path.read_bytes()).hexdigest()
+    assert seen[-1] == path.stat().st_size
 
 
 def test_atomic_interrupt_then_resume(tmp_path, monkeypatch):

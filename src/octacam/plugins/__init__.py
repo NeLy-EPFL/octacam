@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from octacam.config import warn_unknown_keys
 from octacam.plugins.base import Plugin, PluginManager
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ _PLUGINS = {
     "twophoton": "octacam.plugins.twophoton:TwoPhotonPlugin",
     "triggerbox": "octacam.plugins.triggerbox.plugin:TriggerboxPlugin",
 }
+PLUGIN_NAMES = tuple(_PLUGINS)
 
 # name -> "module:app" of a plugin's typer command group, mounted as
 # `octacam <name>`. Kept apart from the plugin module so the CLI starts without
@@ -82,6 +84,22 @@ def _resolve_selection(config_plugins, enabled) -> list[tuple[str, dict]]:
     return selection
 
 
+def warn_unknown_options(name: str, options: dict) -> None:
+    """Warn about each option plugin *name* does not read, also inside its tables: a
+    misspelled one would run the hardware on a default without a word.
+    """
+    known = plugin_class(name).known_options
+    if known is None:
+        return
+    context = f'the options of plugin "{name}"'
+    warn_unknown_keys(options, known, context)
+    for option, keys in known.items():
+        value = options.get(option)
+        for table in value if isinstance(value, list) else [value]:
+            if keys and isinstance(table, dict):
+                warn_unknown_keys(table, keys, f'"{option}" in {context}')
+
+
 def build_plugins(config, enabled: list[str] | None = None) -> PluginManager:
     """The configured and enabled plugins; one that is unknown, or fails to
     import or to build, is logged and skipped.
@@ -111,6 +129,7 @@ def build_plugins(config, enabled: list[str] | None = None) -> PluginManager:
         except Exception as e:
             log.warning("Builtin plugin %r failed to import (%s); skipping", name, e)
             continue
+        warn_unknown_options(name, options)
         try:
             plugins.append(cls.from_options(options))
         except Exception as e:

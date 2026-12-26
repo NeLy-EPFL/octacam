@@ -5,7 +5,12 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 
-from octacam.web.state import AppState, StrictModel, require_config_dir
+from octacam.web.state import (
+    AppState,
+    StrictModel,
+    live_transform,
+    require_config_dir,
+)
 
 
 class CameraNamePatch(StrictModel):
@@ -16,7 +21,7 @@ class CameraNamePatch(StrictModel):
 
 class CameraTransformPatch(StrictModel):
     """One camera's live display transform (negative scale = flip), sent on every
-    rotate/flip so a "display"-form recording bakes in what the operator sees.
+    rotate/flip: "display"-form recordings bake it in, and every browser shows it.
     """
 
     scale_x: float = 1.0
@@ -99,13 +104,22 @@ def router(state: AppState) -> APIRouter:
     @api.put("/api/cameras/{index}/transform")
     def put_camera_transform(index: int, patch: CameraTransformPatch):
         try:
-            return controller.set_camera_transform(
+            controller.set_camera_transform(
                 index, patch.scale_x, patch.scale_y, patch.rotation_deg
             )
         except IndexError:
             raise HTTPException(404, f"No camera at index {index}") from None
         except RuntimeError as e:
             raise HTTPException(409, str(e)) from None
+        camera = controller.camera_system.camera_at(index)
+        serial = camera.serial_number
+        result = {
+            "index": index,
+            "serial": serial,
+            "transform": live_transform(camera, state.camera_configs().get(serial)),
+        }
+        hub.publish("camera_transform", result, key=index)
+        return result
 
     @api.get("/api/cameras/{index}/features")
     def get_camera_features(index: int):

@@ -11,6 +11,38 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Added
 
+- 2-photon option `skip_folders` (default `["analysis"]`): folders at the top of the
+  destination that hold no recordings. Leaving out a large analysis folder saves over a
+  minute per run.
+- `pip` and `uv tool` installs of octacam now contain the board sketches, so `octacam
+  flash` works without a clone. The plugins guide has a new section on flashing a board.
+- A misspelled option of the triggerbox, twophoton or flywheel plugin is warned about at
+  start and in `octacam doctor`, instead of being ignored.
+- The triggerbox warns when its camera pulse is not shorter than a camera's exposure
+  (some cameras then run at their own rate), when an exposure is longer than a frame,
+  and when a pulse train light would stay on or off.
+- A bar above the cameras, on every tab, shows the running take: time left, lost frames,
+  how long the disk will last, the worst message so far, and **Stop**. The time left is
+  also in the browser tab's title. Afterwards the bar says where the take was saved, how
+  many frames each camera has, and whether they are aligned. For cameras that differ in
+  model, image size or exposure it may say that their start was not checked.
+- A camera that stops delivering frames during a take is marked **NO FRAMES** on its
+  image, and missed trigger pulses are counted beside dropped frames.
+- A note names the cameras whose rotation or flips are not saved in the config: octacam
+  starts with the config's again unless you save them.
+- `octacam process` transcodes two videos at once, which finishes a multi-camera
+  recording sooner. `[transcode].jobs` in the rig's config sets another number (`1` on a
+  small machine).
+- `octacam gui` names, at its start, each take that octacam died during and whose videos
+  are not transcoded yet, with the command that does it.
+- **`octacam doctor` checks a new machine**: whether you may open the USB cameras and
+  the trigger board, and whether there is enough USB memory for the cameras attached.
+  The installation page has the commands ("Prepare the machine").
+- `--set` on `doctor` and `benchmark`.
+- **A warning when the recording folder still has yesterday's date**, for a GUI left
+  open overnight.
+- **A warning during the take when the disk will be full before its end**, from what
+  the take has used so far.
 - **A plugin tab can hold a recording start**: an optional async
   `confirmStart()` on the tab runs when Start is pressed, and returning false
   cancels the start (for a reminder the operator must acknowledge, such as
@@ -181,6 +213,76 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- 2-photon: sessions keep their `RecordingN` number. After you delete one, the others
+  keep their names. Only a session that started earlier and comes in later renumbers its
+  fly.
+- Reading a ThorSync recording takes about 120 MB of memory instead of 1 GB per 10
+  minutes recorded.
+- A recording with `trigger_source = "managed"` does not start when nothing can trigger
+  the cameras (no trigger plugin, a board that is unplugged or has incompatible
+  firmware, or "Arm with recording" off), and says what to do. If the board fails to arm
+  after the start, the recording stops at once.
+- `octacam record` and `octacam benchmark` refuse to start while another octacam uses
+  the same rig config, and name its process. A trigger board can be open in one octacam
+  only, also when two configs share it.
+- `octacam record --yes` and `auto_flash` never replace firmware with a newer protocol,
+  or the closed-loop firmware, without asking. A board whose firmware differs is said to
+  run another build, since it may be the newer one.
+- The trigger board can be flashed from its tab while the preview runs; the preview's
+  trigger starts again afterwards.
+- Basler recordings hold 64 images instead of 10 while the computer is busy, so a stall
+  of a few tenths of a second no longer loses frames. This takes about 150 MB of memory
+  per 1920x1200 camera.
+- `--plugin` with an unknown name is an error, no longer a warning.
+- Rotation and flips are the same in every browser and are locked during a take, since
+  they are part of its video.
+- The triggerbox tab shows one light program, the server's, in every browser. A take
+  uses it whichever browser starts the take. If two browsers change it at the same time,
+  the second change is refused with a message instead of undoing the first.
+- A user's folder name comes back on the same day only, also after a restart. On another
+  day, or for a first-time user, the config's dated folder is used, also after a session
+  that ran past midnight.
+- `Ctrl+Enter` and `Ctrl+S` also work while you type in a field: the value is applied
+  first. If the last change was refused, the recording does not start. Holding
+  `Ctrl+Enter` down no longer starts one take after another.
+- octacam refuses requests that come from other web pages, or for a name that is not this
+  computer's (a tunnel shared with other computers, a proxy): start it with `--host` for
+  those. Scripts and `curl` work as before.
+- A hidden or minimized browser tab no longer asks the rig for preview images.
+- The check after a transfer reads the copy back from the server instead of this
+  computer's memory, so a verified copy is one the server really returned. The check
+  takes longer than before on a network share.
+- `octacam process` stops the video it is encoding within about a second when octacam
+  uses the cameras, and goes on from there afterwards. Before, that video was finished
+  first, which could take hours. ffmpeg also runs at the lowest CPU priority.
+- `octacam process` counts the frames of an `.mp4` it finds, and `octacam check` too:
+  octacam up to 0.3.3 could leave one that lacks frames. Such a file fails the run and
+  its capture is kept; `--force` transcodes it again.
+- Date codes in `[transfer].directory` mean the day of the recording, not the day it is
+  processed.
+- A run that leaves something undone says so and exits with an error: a grid that
+  failed, a config that cannot be read, a leftover video of an earlier take, a folder
+  with no recording in it. One bad recording no longer stops the others.
+- The log of a detached job has the date and time on every line, and each file's
+  duration and speed.
+- **`octacam record` without a terminal (a script) no longer overwrites a take or
+  records with a camera missing**: it exits with 1 unless `--force` is given.
+- **A launch starts at the first take number that is not recorded yet**, also past
+  takes `octacam process` has moved away, instead of at the template's `001` again.
+- **`octacam benchmark` judges a rig with a trigger board by its free run**, not by the
+  slower software trigger, and says when cameras are missing. It now exits with 1 when
+  such a rig cannot reach its frame rate.
+- **The 2-photon readers (h5py, tifffile) are installed by default**, so an update
+  cannot drop them. `octacam[twophoton]` still works and adds nothing.
+- `octacam config` asks for the folder and the trigger board first, suggests the
+  `managed` trigger when there is a board, and by default records to
+  `~/octacam-data/<date>/Fly1/001`.
+- `octacam doctor` no longer counts the GPU's encoding sessions (5 s) for a rig that
+  does not use them, and refuses an unknown `--backend`. `octacam users` refuses a rig
+  folder that does not exist.
+- **`process` re-encodes with `-preset slow`** (was `veryslow`), in the default and
+  the example configs: the same quality in less than half the time, for files 1 to
+  2.5% larger. A rig whose config names `veryslow` keeps it until edited.
 - **Breaking: the triggerbox firmware speaks protocol v4** (dim outputs): a
   board on v2 firmware, or on the v3 opto firmware of the unmerged
   closed-loop branch, is not driven until it is reflashed.
@@ -282,6 +384,193 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- 2-photon: a take is paired only with 2P data that started with it. A take ThorSync did
+  not record no longer gets the next take's data, which shifted the whole series by one.
+  octacam measures how far the clocks of the two computers are apart and allows for it,
+  also for the takes from before a clock was set right.
+- 2-photon: two takes a few seconds apart no longer swap their data, and a take waits for
+  images that are still being written instead of being paired without them.
+- 2-photon, with `delete_share_data`: a share folder is deleted only when every file of
+  it is in a copy compared by content and nothing changed since. A share that drops out,
+  a `SyncData` folder shared by two takes, and a ThorImage name used twice in a day no
+  longer lose data.
+- 2-photon: data of a recorded take you have not processed yet stays on the share, and
+  the log names the take. Before, it was filed as data without a take. The same holds
+  for a take being recorded, and for `octacam twophoton verify --delete`.
+- 2-photon: a folder that is written to while it is copied is not taken for complete,
+  also when the clock of the 2P computer is behind, and two runs at once wait for each
+  other. A take that one of them renumbers meanwhile keeps its 2P data.
+- 2-photon: a share folder whose delete failed, or that was kept for a take you then
+  deleted, leaves the share with the next run, and 2P data without a take that cannot
+  be copied no longer keeps every recording on this computer.
+- 2-photon: a run over several days no longer files data twice when
+  `[transfer].directory` contains the date.
+- 2-photon: a copy that was cut short is finished by the next run, and so is a
+  renumbering or a delete on the share. A folder named `*.octacam-deleting` there is
+  already safe at the destination.
+- `octacam twophoton reconcile --all` no longer merges flies of different days.
+- `octacam twophoton reassemble` no longer replaces a stack by frames of another
+  acquisition, or by the few frames left beside it.
+- A take stopped early in ThorImage and processed again on its own keeps the frame
+  timing it borrows from its day's completed takes.
+- The terminal keeps showing what you type after a synced 2-photon render.
+- `octacam process` with `delete_after_transfer` deletes a capture only when its `.mp4`
+  has every frame. It kept no count of an `.mp4` that was already there, and took a
+  `.raw` beside a `.mkv` of the same name for transcoded. A damaged capture that you
+  converted by hand stays too.
+- `octacam process` never writes over a recording at the destination whose start time it
+  cannot read, unless the files are the same. A folder without a summary could replace
+  another take of the same name.
+- A capture set to more than 1000 fps that the camera did not reach is transcoded; it was
+  refused each time.
+- `-c:v copy` works as encoder args of `octacam process`.
+- The videos of `octacam process` are on the disk before their captures are deleted, and
+  its ffmpeg ends with it when it is killed.
+- A take starts at once also when a folder recorded a month ago lies on a share that does
+  not answer.
+- "Overwrite?" now holds for the folder it names. Before, a folder that another browser
+  chose in the meantime was overwritten instead.
+- A light edit just as a take starts can no longer replace the take's trigger with an
+  endless one.
+- A number field that still has the cursor shows what another browser sets. Before, it
+  kept the old number, and the take used the other one.
+- A take can be aborted from the page that started it while the trigger board is still
+  being armed.
+- After a take that crashed, the GUI no longer shows the take before it as the last one.
+- A trigger board that is unplugged is reported in the GUI and the log, with what to do.
+  After a reconnect the preview's trigger runs again.
+- A take whose frame rate the trigger board cannot run (12.5 or 29.97 fps, for example)
+  says at which rate it really runs, and its videos and summary carry that rate.
+- Changing the image size during a triggered or free-running preview no longer switches
+  the preview to the software trigger.
+- Basler parameter files saved during the preview, also those saved with each recording,
+  now include the image size and position, binning and pixel format. Before, a relaunch
+  from a recording could use another part of the image.
+- A Basler left in another pixel format is set back to Mono8. Frames of a wrong format
+  or size end that camera's recording with an error instead of giving a garbled video.
+- The warning about a camera pulse that is not shorter than the exposure also comes for
+  the firmware's own pulse length (`pulse_us` left out or 0).
+- Firmware is no longer written to a board on which a take has just started.
+- One octacam per rig also holds between two users of the computer.
+- A camera that refuses the exposure, gain or trigger input from its parameter file says
+  so and names the value it keeps. A Basler file that cannot be loaded is named, instead
+  of "the cameras may be in use".
+- A camera left on the software trigger by an earlier session is no longer saved that
+  way, and uses a hardware input in triggered recordings. octacam warns which input it
+  chose when the parameter file names none.
+- A flywheel command that does not reach its board is reported.
+- A Basler with a GigE or other non-USB interface no longer loses most frames in a
+  triggered recording. octacam cannot detect its missed pulses, and warns about it.
+- `octacam flash` with a config that cannot be read shows the config error.
+- A rotated camera was shown unrotated after a page reload or in a second browser, and a
+  rotation tried during a take stayed on screen although the videos did not have it.
+- A page left open from an earlier octacam could show, and save, the old rig's cameras.
+  It now reloads by itself.
+- A hung network share could block **Stop**, **Shut down** and `Ctrl+C`. The Ready strip
+  now names the share that does not answer.
+- The Ready strip called a folder ready that could not be written, and did not follow a
+  changed path.
+- Emptying the FPS or duration field set 0.01, which could freeze the page for minutes.
+  The field now goes back to its last value.
+- "Recording finished" no longer hides the error of the take that just ended.
+- Camera settings no longer stay grayed out after a take, reconnecting no longer repeats
+  the event log, and Escape closes only the top dialog.
+- `octacam process` leaves a take alone while it is being recorded, also when another
+  account records it. It used to transcode the unfinished videos and could then delete
+  them.
+- A transcode that lost frames, because the capture is damaged or was recorded above
+  1000 fps, no longer passes as finished. A damaged capture is kept and reported;
+  captures above 1000 fps keep every frame.
+- `octacam process` never deletes a capture that was cut short because octacam or the
+  video writer died, nor a folder that was recorded into again, or changed, during the
+  run.
+- A take that octacam died during is included in `octacam process --last` and `--all`.
+  Recordings that drop out of that list after 30 days without being transcoded are named
+  in a warning.
+- Running `octacam process` again after `--delete-source` and a failed transfer finishes
+  the job. It used to skip the recording because its captures were gone.
+- `--no-transcode` no longer transfers a video left over from an earlier take in the
+  same folder.
+- A recording whose `relative_directory` is an absolute path or has `..` in it is
+  transferred under its folder's name, inside the transfer destination.
+- `--set transfer.delete_after_transfer=false` (or `true`) when starting a recording is
+  kept for its later processing.
+- NVENC encoder args work for `octacam process` and its grids when only the system's
+  ffmpeg has NVENC.
+- `octacam jobs cancel` also stops a job started from a background script, and says so
+  when a job is still running after 10 seconds.
+- Saving the config keeps option names with spaces or dots readable. The Save dialog now
+  says that the file's comments are dropped.
+- **`kill` and a closed terminal ended octacam in the middle of a take**, without a
+  summary and with the trigger board still running. `kill` now ends it like Ctrl-C; a
+  closed terminal, or a lost SSH connection, lets the take finish first (under `nohup`
+  octacam goes on). A second signal while octacam is stopping no longer cuts that
+  short; five of them quit at once.
+- **Ctrl-C during `octacam benchmark` left it running** with the cameras in use.
+- The update check took the placeholder on PyPI for a release.
+- `--set` options of a launch are kept after a save in the GUI; choosing another user
+  starts at that user's first free take number.
+- Log lines are no longer cut at 80 columns when they go to a file.
+- **A camera or trigger board that dies during a take is reported at once, and its
+  video is no longer padded to full length.** The operator gets an error after 1 s
+  without frames. At the end of a train at most 1 s (or 10 pulses) is still filled;
+  a camera that ended earlier keeps its short video, and the take is not in sync.
+- **A dead video writer, or more than 5% repeated frames, fails the take's sync
+  check** (and so `octacam check`). A dead writer is reported when it happens.
+- **A take never waits forever for a camera.** Once the trigger is there, it records
+  the cameras that answer; only the wait for an external trigger has no limit.
+- **A camera that is unplugged before Start is named in the error**, and the other
+  cameras keep their preview. An unplugged camera no longer takes a whole CPU, which
+  made the other cameras miss pulses.
+- A hanging encoder or network folder no longer blocks Stop or shutting down, and a take
+  is refused when its folder does not answer; a finished take that is being written can
+  no longer be marked as aborted.
+- The grid lasts as long as the longest video; a camera that ended early turns black.
+- A take recorded into an existing folder no longer keeps the old timestamps, and a
+  summary that cannot be written (a full disk) is reported.
+- **The take counter no longer changes the date, the fly or the genotype.** It
+  raised the last three digits anywhere in the folder name, so a take without a
+  number (`261110/Fly1/anti-reflectionV1`) was followed by one filed under the
+  next day (`261111/...`). It now counts only in the take's own name (`001-bhv`,
+  `001_250uM`, `trial2`), and a name without a number gets `_002`, `_003`, ...
+  **Next fly** resets the same number.
+- **A full disk at the end of a take no longer erases its summary.** The
+  final summary overwrote the provisional one in place, so a write that failed
+  (a disk filled by a long raw take) left an empty file, and a raw take lost
+  the geometry `octacam process` needs. The summary and `timestamps.npz` are
+  now written to a temp and renamed into place.
+- **A misspelled config key is no longer silent.** octacam ignored an unknown
+  key without a word, so `fsp = 200` recorded at the default 100 fps. Each
+  unknown key is now warned about with the key it probably meant (keys older
+  versions read stay quiet), an invalid value's warning says why, and
+  `octacam doctor <config_dir>` lists them all as warnings instead of "All
+  checks passed".
+- **A rate or duration of 0 or below is refused**: from the config (warned
+  about, the default applies), from `--set` (an error) and from `--fps` /
+  `--duration` (a usage error). `fps = 0` recorded "at 0 fps" and every
+  encoder failed.
+- **A `[[visualization]]` layout may name an unnamed camera by its serial**,
+  as it records, without a false "unknown camera" warning.
+- **Ctrl-C during a recording no longer fails every video.** The terminal's
+  Ctrl-C reached the capture encoders too (same process group): each ffmpeg
+  finalized its file and exited 255 while octacam was still stopping the take,
+  so the frames it wrote meanwhile hit a closed pipe and every camera's
+  summary read `writer_failed`. The encoders now run in their own process
+  group and finish when octacam closes them.
+- **A take octacam died during is no longer lost or passed as clean.** Its
+  provisional summary (written at the start, counting no frame) stayed, so
+  `octacam process` skipped every video as "0 frames" although they held the
+  take, and `octacam check` reported it ok. The provisional summary is now
+  marked (`provisional`; older ones are recognized), `process` transcodes what
+  reached the disk (a raw file sized by its bytes, an encoded one when it
+  decodes a frame), and `check` reports the take as interrupted.
+- **A rotated or flipped camera no longer misses pulses on large sensors.**
+  Baking the View tab's orientation into the video ran a numpy strided copy
+  in each camera's grab loop: 8-14 ms per quarter turn of a 2048x2048 frame,
+  longer than the 8 ms period at 125 fps, so four such cameras missed 13-20 %
+  of their pulses (fake cameras, filled). It now uses OpenCV's kernels
+  (0.7 ms; a flip 0.15 ms instead of 0.8 ms), and the same take misses under
+  0.5 %.
 - **No more false "started N pulse(s) late" on external-trigger rigs.** The
   start check compared when each camera's first frames reached the host, and
   six acA1920s on one USB bus deliver a pulse up to 2.4 periods apart: every

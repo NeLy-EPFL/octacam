@@ -28,9 +28,12 @@ from octacam.cli._common import (
     pick_port,
     resolve_config_arg,
     resolve_enabled,
+    rig_in_use,
     warn_if_transcoding,
+    warn_of_interrupted_takes,
     with_sets,
 )
+from octacam.cli._signals import hold_signals, stop_after_hangup, stop_on_signals
 
 log = logging.getLogger("octacam")
 
@@ -199,10 +202,10 @@ def gui(
 
     from octacam import locks, session_cache
     from octacam.cameras import BackendError, BackendUnavailable, CameraSystem
-    from octacam.config import RecordingSettings, load_config_dir, override_keys
+    from octacam.config import RecordingSettings, load_config_dir
     from octacam.controller import RecordingController
     from octacam.plugins import build_plugins
-    from octacam.web.app import create_app
+    from octacam.web.app import create_app, is_loopback
 
     # A wildcard bind address is not connectable; the browser uses loopback.
     browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
@@ -214,17 +217,16 @@ def gui(
     rig_lock = contextlib.ExitStack()
     try:
         rig_lock.enter_context(locks.instance_lock(config_dir))
-    except locks.RigInUse:
-        sys.exit(
-            f"Another octacam instance is already running for this config "
-            f"({config_dir}). Open its GUI in a browser, or stop it first."
-        )
+    except locks.RigInUse as e:
+        sys.exit(rig_in_use(config_dir, e.holder))
 
     port = pick_port(host, port, DEFAULT_PORT)
 
     config = with_sets(load_config_dir(config_dir), sets)
     check_user(config, user)
     warn_if_transcoding()
+    # On a thread: a recording's folder may be on a file server that hangs.
+    threading.Thread(target=warn_of_interrupted_takes, daemon=True).start()
 
     plugins = build_plugins(config, resolve_enabled(enabled_plugins, no_plugins))
 
@@ -299,7 +301,14 @@ def gui(
     app = None
     init_thread: threading.Thread | None = None
     try:
-        app = create_app(controller, config, user=user, pinned=override_keys(sets))
+        app = create_app(
+            controller,
+            config,
+            user=user,
+            sets=sets or (),
+            loopback=is_loopback(host),
+        )
+        app.state.app_state.start_at_free_take()
         init_thread = threading.Thread(
             target=_initialize_rig,
             args=(app.state.app_state,),
@@ -328,11 +337,15 @@ def gui(
                 args=(browser_url, host, port),
                 daemon=True,
             ).start()
+        stop_on_signals()
+        stop_after_hangup(lambda: controller.take_will_end)
         # ws_ping_timeout: the keepalive socket also carries the preview, and over a
         # slow `ssh -L` tunnel congestion outlasts the default 20 s pong wait and
         # kills a live GUI (1011); the default ping interval still reaps dead
         # clients. websockets-sansio: "auto" picks uvicorn's legacy websockets
         # implementation, which warns of deprecation on every connection.
+        # timeout_graceful_shutdown: the teardown below (finalize the take, release
+        # the cameras) must not wait for a request that never ends.
         uvicorn.run(
             app,
             host=host,
@@ -340,8 +353,10 @@ def gui(
             log_level="warning",
             ws="websockets-sansio",
             ws_ping_timeout=60.0,
+            timeout_graceful_shutdown=3,
         )
     finally:  # Ctrl+C, /api/shutdown and errors all land here
+        hold_signals()
         log.info(
             "Shutting down \N{EM DASH} finalizing recordings and releasing "
             "cameras\N{HORIZONTAL ELLIPSIS}"

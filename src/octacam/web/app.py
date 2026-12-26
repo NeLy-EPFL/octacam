@@ -7,16 +7,20 @@ blocking SDK, serial and filesystem calls never stall the WebSocket's loop.
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import signal
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
-from fastapi.responses import Response
+from fastapi.responses import PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.websockets import WebSocketClose
 
 import octacam
 from octacam import config_writer
@@ -43,6 +47,62 @@ class _NoCacheStaticFiles(StaticFiles):
         return response
 
 
+NOT_OWN_PAGE = (
+    "octacam answers only its own page, opened at the address it printed. To reach it "
+    "under another name (a shared tunnel, a proxy), start `octacam gui` with --host."
+)
+
+
+def is_loopback(host: str) -> bool:
+    """Whether a `Host` header names this machine to itself."""
+    try:
+        name = urlsplit(f"//{host}").hostname or ""
+        return name == "localhost" or ipaddress.ip_address(name).is_loopback
+    except ValueError:  # another name, or no host at all
+        return False
+
+
+class _OwnPagesOnly:
+    """ASGI middleware refusing what another web page sends. A browser lets any
+    page POST here and open the WebSocket (so stop a take, or watch the cameras),
+    but names that page in `Origin`; without one it is no page (curl, a script).
+    `loopback`: the server is bound to this machine alone, so another `Host` is a
+    foreign domain name pointed at it (or a tunnel or proxy, which needs `--host`).
+    """
+
+    def __init__(self, app, loopback: bool):
+        self.app = app
+        self.loopback = loopback
+        self._told: set[tuple[str, str | None]] = set()  # the refusals logged
+
+    def _is_own(self, host: str, origin: str | None) -> bool:
+        if origin is not None and origin.lower().split("://")[-1] != host:
+            return False
+        return not self.loopback or is_loopback(host)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            headers = Headers(scope=scope)
+            host, origin = headers.get("host", "").lower(), headers.get("origin")
+            if not self._is_own(host, origin):
+                if (host, origin) not in self._told and len(self._told) < 20:
+                    self._told.add((host, origin))
+                    log.warning(
+                        "Refused a request for %r from the page %r: %s",
+                        host,
+                        origin or "(none)",
+                        NOT_OWN_PAGE,
+                    )
+                refuse = (
+                    PlainTextResponse(NOT_OWN_PAGE, 403)
+                    if scope["type"] == "http"
+                    else WebSocketClose(1008)
+                )
+                await refuse(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def _default_shutdown() -> None:
     """SIGINT ourselves: uvicorn shuts down gracefully, then cli.gui's `finally`
     releases the hardware.
@@ -55,12 +115,14 @@ def create_app(
     config: OctacamConfig,
     shutdown_callback: Callable[[], None] = _default_shutdown,
     user: str | None = None,
-    pinned: frozenset[str] = frozenset(),
+    sets: Sequence[str] = (),
+    loopback: bool = False,
 ) -> FastAPI:
     """The GUI's app for `controller`, serving the plugins it was built with
     and saving to its config dir. *user* (`--user`) is chosen at start, else
-    the last user of this rig on this machine. *pinned*: the config keys the
-    launch's `--set` gave, which choosing a user keeps.
+    the last user of this rig on this machine. *sets*: the launch's `--set`
+    overrides, already in *config*, which a save and choosing a user keep.
+    *loopback*: the server listens on this machine alone (see `_OwnPagesOnly`).
     """
     config_dir = str(controller.config_dir or "")
     hub = Hub()
@@ -84,7 +146,7 @@ def create_app(
         config_dir,
         raw_config=config_writer.load_raw_config(config_dir) if config_dir else {},
         plugin_web=plugin_web,
-        pinned=pinned,
+        sets=tuple(sets),
     )
     users.choose_initial_user(state, user)
 
@@ -103,9 +165,11 @@ def create_app(
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.gather(*tasks)
+        state.remember_folder()
 
     app = FastAPI(title="octacam", version=octacam.__version__, lifespan=lifespan)
     app.state.app_state = state  # read by cli.gui
+    app.add_middleware(_OwnPagesOnly, loopback=loopback)
     # GUI load never waits on the PyPI check.
     threading.Thread(
         target=state.refresh_update_notice,

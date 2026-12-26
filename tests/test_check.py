@@ -250,6 +250,16 @@ def _summary4(folder, cameras, *, fill=True, count=1000, sync=None, **extra):
     return folder
 
 
+@pytest.mark.parametrize(("in_video", "ok"), [(5, True), (3, False)])
+def test_a_video_that_lacks_frames_is_a_problem(tmp_path, monkeypatch, in_video, ok):
+    rec = _summary4(tmp_path / "a", [_cam4("cam0", 5, file="cam0.mkv")], count=5)
+    (rec / "cam0.mp4").write_bytes(b"x")
+    monkeypatch.setattr("octacam.check.video_frames", lambda _video: in_video)
+    result = check_recording(rec)
+    assert result.ok is ok
+    assert ok or "cam0.mp4 has 3 of the take's 5 frames" in result.problems[0]
+
+
 def _patch_summary(folder, camera, **fields):
     path = folder / "recording_summary.json"
     summary = json.loads(path.read_text())
@@ -676,3 +686,10 @@ def test_a_fake_recording_checks_the_same_with_or_without_timestamps(
             "frames stay aligned"
         )
     ]
+
+
+def test_a_take_octacam_died_during_is_a_problem(tmp_path):
+    # Only the teardown replaces the summary written at the start: one still on
+    # disk counts no frame, which must not read as a clean recording.
+    rec = _summary4(tmp_path / "a", [_cam4("top", 0), _cam4("bottom", 0)], aborted=True)
+    assert any("interrupted" in p for p in check_recording(rec).problems)

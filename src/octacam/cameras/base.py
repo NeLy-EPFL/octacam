@@ -20,7 +20,7 @@ from typing import ClassVar
 import numpy as np
 
 from octacam.cameras._trigger_handoff import SoftwareTrigger
-from octacam.cameras.take import GRAB_TIMEOUT_MS, CameraTake
+from octacam.cameras.take import GRAB_TIMEOUT_MS, CameraTake, FetchBackoff
 from octacam.pulses import PulseClock
 from octacam.transform import DisplayTransform
 from octacam.writer import VideoFormat
@@ -73,6 +73,10 @@ RUNTIME_MANAGED_FEATURES = frozenset(
 
 class BackendError(Exception):
     """An SDK-level failure surfaced by a camera backend (vendor-neutral)."""
+
+
+class ParameterFileError(BackendError):
+    """A camera refused its parameter file; the message names both."""
 
 
 @dataclass
@@ -318,7 +322,23 @@ class LatestFrame:
     def __init__(self):
         self._lock = threading.Lock()
         self._frame: np.ndarray | None = None
-        self.fps = 0.0
+        self._fps = 0.0
+        self._delivered_at = 0.0  # monotonic
+
+    @property
+    def fps(self) -> float:
+        """The camera's frame rate; 0 once it has delivered nothing for a while
+        (over 1 s and three periods).
+        """
+        fps = self._fps
+        if fps <= 0:
+            return 0.0
+        silent = time.monotonic() - self._delivered_at
+        return 0.0 if silent > max(1.0, 3 / fps) else fps
+
+    def note_delivery(self) -> None:
+        """The camera delivered a frame, shown or not."""
+        self._delivered_at = time.monotonic()
 
     @property
     def wants_frame(self) -> bool:
@@ -349,7 +369,7 @@ class LatestFrame:
         last = len(timestamps) - 1
         start = max(0, last - FPS_WINDOW)
         span = timestamps[last] - timestamps[start] if last > 0 else 0
-        self.fps = (last - start) * 1e9 / span if span > 0 else 0.0
+        self._fps = (last - start) * 1e9 / span if span > 0 else 0.0
 
 
 class Camera:
@@ -378,6 +398,8 @@ class Camera:
         # (so the preview never shows a stale recording's counts).
         self.take: CameraTake | None = None
         self.preview_timestamps: deque[int] = deque(maxlen=PREVIEW_TIMESTAMPS_MAX)
+        # The clock of the latest preview, for a restart around a grab-locked write.
+        self._preview_as: tuple[str, float | None] = ("software", None)
         self._stop_flag = threading.Event()
         # Serializes external node access (read/set/save and the W/H grab
         # cycle) against itself; the preview loop stays lock-free.
@@ -404,7 +426,9 @@ class Camera:
 
     @property
     def pixel_format(self) -> str:
-        """Mono8 on every backend; in the summary so a raw dump can be decoded."""
+        """Mono8: every backend sets it, and a recording refuses any other frame. In
+        the summary so a raw dump can be decoded.
+        """
         return "Mono8"
 
     def load_params(self, config_str: str) -> None:
@@ -486,7 +510,7 @@ class Camera:
                 np.zeros((self.height, self.width), dtype=np.uint8)
             )
             if was_grabbing:
-                self.start_preview()
+                self.start_preview(*self._preview_as)
             if error is not None:
                 raise error
 
@@ -581,7 +605,7 @@ class Camera:
             fn()
         finally:
             if was_grabbing:
-                self.start_preview()
+                self.start_preview(*self._preview_as)
 
     def _write_feature_stopped(self, name: str, value: object) -> None:
         """Write a node the backend locks mid-grab, cycling the preview around it."""
@@ -681,6 +705,7 @@ class Camera:
         drive). `"managed"`: hardware-trigger mode, clocked by a trigger plugin.
         """
         self._stop_flag.clear()
+        self._preview_as = (mode, fps)
         if not self._backend.is_open():
             return
         if mode == "free_running":
@@ -761,12 +786,16 @@ class Camera:
         # un-gated fetch (not retrieve_external, whose wait for a software pulse
         # would freeze a managed preview).
         retrieve = backend.retrieve if mode == "software" else backend.retrieve_freerun
+        backoff = FetchBackoff(self.serial_number, self._stop_flag)
         while not self._stop_flag.is_set() and backend.is_grabbing():
+            backoff.before()
             # Copy the array only when the display slot is free.
             frame = retrieve(
                 GRAB_TIMEOUT_MS, lambda: self.frame_for_display.wants_frame
             )
+            backoff.after(frame is not None)
             if frame is not None:
+                self.frame_for_display.note_delivery()
                 array, timestamp = frame
                 self.preview_timestamps.append(timestamp or time.time_ns())
                 if array is not None and self.frame_for_display.push(array):

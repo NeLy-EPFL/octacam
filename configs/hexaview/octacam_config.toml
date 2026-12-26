@@ -14,7 +14,7 @@ save_transformed = true
 save_timestamps = true
 
 [transcode]
-ffmpeg_params = "-c:v libx264 -preset veryslow -crf 18 -pix_fmt yuv420p"
+ffmpeg_params = "-c:v libx264 -preset slow -crf 18 -pix_fmt yuv420p"
 
 [[cameras]]
 serial_number = "17475187"

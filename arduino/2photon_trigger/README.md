@@ -62,7 +62,7 @@ A cancel packet returns it to IDLE.
 |---------------------|------------------------------------------------------------------|
 | `A`                 | Armed — waiting for ThorSync rising edge                         |
 | `T`                 | Triggered — capture running                                      |
-| `STOP <r> <edges> <high_ms> <run_ms>` | End-of-run report, newline-terminated, sent right before `D`: `r` = `I` (ThorImage stopped — input idle) or `C` (duration ceiling); rising edges seen and total HIGH time on the ThorSync input; run time |
+| `STOP <r> <edges> <high_ms> <run_ms> <pulses>` | End-of-run report, newline-terminated, sent right before `D`: `r` = `I` (ThorImage stopped — input idle) or `C` (duration ceiling); rising edges seen and total HIGH time on the ThorSync input; run time; camera pulses sent (a board flashed before this field was added leaves it out) |
 | `D`                 | Done — capture complete, back to IDLE                            |
 | `2PHOTON 2 <build>` | Reply to an identify request (newline-terminated; `<build>` = source hash) |
 

@@ -20,6 +20,7 @@ import logging
 import math
 import shlex
 import subprocess
+from collections.abc import Collection
 from pathlib import Path
 
 from octacam.ffmpeg import (
@@ -29,6 +30,7 @@ from octacam.ffmpeg import (
     find_ffmpeg,
     find_ffprobe,
     is_limited_range_yuv,
+    nvenc_encoder,
     split_opts,
 )
 from octacam.transcode import (
@@ -116,13 +118,15 @@ _PROBE_ERRORS = (
 
 def _probe_cells(
     folder: Path, layout: list[list[str]], ffprobe: str
-) -> tuple[list[Path | None], tuple[int, int, str, float] | None]:
-    """Each cell's mp4 in row-major (xstack input) order and the first probed
-    file's (width, height, fps, duration). A missing or unprobeable file is a
-    black cell (None), so one bad camera never costs the whole grid.
+) -> tuple[list[Path | None], tuple[int, int, str, float] | None, set[int]]:
+    """Each cell's mp4 in row-major (xstack input) order, the first probed file's
+    (width, height, fps) with the longest video's duration, and the indices of the
+    cells whose video ends before that. A missing or unprobeable file is a black
+    cell (None), so one bad camera never costs the whole grid.
     """
     cells: list[Path | None] = []
     ref: tuple[int, int, str, float] | None = None
+    durations: dict[int, float] = {}
     for name in (name for row in layout for name in row):
         path = folder / f"{name}.mp4"
         if not name or not path.exists():
@@ -136,12 +140,31 @@ def _probe_cells(
             )
             cells.append(None)
             continue
+        durations[len(cells)] = probe[3]
         cells.append(path)
         ref = ref or probe
-    return cells, ref
+    if ref is None:
+        return cells, None, set()
+    longest = max(durations.values())
+    frame_s = 1 / (_fps_value(ref[2]) or 1.0)
+    short = {i for i, d in durations.items() if longest - d > 1.5 * frame_s}
+    for i in sorted(short):
+        log.warning(
+            "%s ends %.1f s before the longest video; its grid cell turns black there",
+            cells[i],
+            longest - durations[i],
+        )
+    return cells, (*ref[:3], longest), short
 
 
-def _filtergraph(rows: int, cols: int, width: int, height: int, pix_fmt: str) -> str:
+def _filtergraph(
+    rows: int,
+    cols: int,
+    width: int,
+    height: int,
+    pix_fmt: str,
+    short: Collection[int] = (),
+) -> str:
     """Letterbox every input into a widthxheight cell, then xstack the cells.
 
     Each cell is converted to *pix_fmt* first: xstack's implicit conversion of
@@ -149,14 +172,16 @@ def _filtergraph(rows: int, cols: int, width: int, height: int, pix_fmt: str) ->
     (washed out in VLC, stalling in QuickTime). `out_range=full` keeps 0-255
     luma for limited-range YUV (see ffmpeg.color_range_args), so the pad's bars
     are true black. `force_divisible_by=2` keeps a letterboxed camera's fitted
-    size even, as yuv420p needs.
+    size even, as yuv420p needs. The *short* cells (indices of videos that end before
+    the longest one) turn black at their end instead of ending the grid.
     """
     scale_range = ":out_range=full" if is_limited_range_yuv(pix_fmt) else ""
     n_cells = rows * cols
     parts = [
         f"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:"
         f"force_divisible_by=2{scale_range},format={pix_fmt},"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2[c{i}]"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        f"{',tpad=stop=-1:color=black' if i in short else ''}[c{i}]"
         for i in range(n_cells)
     ]
     inputs = "".join(f"[c{i}]" for i in range(n_cells))
@@ -176,25 +201,27 @@ def _grid_command(
     fps: str,
     ffmpeg_params: str,
     pix_fmt: str,
+    short: Collection[int],
 ) -> list[str]:
     """The ffmpeg argv composing *cells*, all but the output path."""
-    cmd = [find_ffmpeg(), "-y"]
+    params = ffmpeg_params or DEFAULT_TRANSCODE_FFMPEG_PARAMS
+    cmd = [find_ffmpeg(require_encoder=nvenc_encoder(params)), "-y"]
     for path in cells:
         if path is None:
-            # Outlasts any recording: xstack's shortest=1 ends at the first real video.
+            # Outlasts any recording: xstack's shortest=1 ends with the longest video.
             source = f"color=black:size={width}x{height}:duration=86400:rate={fps}"
             cmd += ["-f", "lavfi", "-i", source]
         else:
             cmd += ["-i", str(path)]
     # The grid owns its pixel format and filters; ffmpeg_params picks the encoder.
     encoder, _ = split_opts(
-        shlex.split(ffmpeg_params or DEFAULT_TRANSCODE_FFMPEG_PARAMS),
+        shlex.split(params),
         PIX_FMT_OPTS + VF_OPTS,
     )
     return [
         *cmd,
         "-filter_complex",
-        _filtergraph(rows, cols, width, height, pix_fmt),
+        _filtergraph(rows, cols, width, height, pix_fmt, short),
         "-map",
         "[grid]",
         "-r",
@@ -239,7 +266,7 @@ def build_grid_video(
     except RuntimeError as e:
         log.error("Cannot build the grid: %s", e)
         return None
-    cells, ref = _probe_cells(folder, layout, ffprobe)
+    cells, ref, short = _probe_cells(folder, layout, ffprobe)
     if ref is None:
         log.warning(
             "No probeable mp4 files matching the grid layout found in %s \N{EM DASH} "
@@ -257,9 +284,21 @@ def build_grid_video(
     # yuv420p needs even dimensions, and some sensors size in 1-px steps.
     width += width & 1
     height += height & 1
-    cmd = _grid_command(
-        cells, len(layout), len(layout[0]), width, height, fps, ffmpeg_params, pix_fmt
-    )
+    try:
+        cmd = _grid_command(
+            cells,
+            len(layout),
+            len(layout[0]),
+            width,
+            height,
+            fps,
+            ffmpeg_params,
+            pix_fmt,
+            short,
+        )
+    except (RuntimeError, ValueError) as e:  # no such encoder here, or bad quoting
+        log.error("Cannot build the grid: %s", e)
+        return None
     if dry_run:
         log.info("[dry-run] grid: %s", " ".join([*cmd, str(output)]))
         return output
@@ -273,6 +312,7 @@ def build_grid_video(
                 folder,
                 on_progress=on_progress,
                 total_frames=round(duration * _fps_value(fps)),
+                lenient=True,
             )
     except RuntimeError as e:
         log.error("Grid generation failed: %s", e)

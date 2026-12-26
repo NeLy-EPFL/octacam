@@ -12,7 +12,19 @@ uv run --group frontend pytest tests/test_frontend.py  # browser GUI tests, on t
 uv run --group docs mkdocs serve                       # the docs site, live at http://127.0.0.1:8000
 ```
 
-The `fake` camera backend runs the whole suite without hardware. [CLAUDE.md](CLAUDE.md) holds the detailed notes on the recording pipeline, camera backends, triggers and releases. CI runs the same checks on every push and pull request.
+The `fake` camera backend runs the whole suite without hardware. [CLAUDE.md](CLAUDE.md) holds the rules every change needs and says where the detailed notes on the recording pipeline, camera backends and plugins are. CI runs the same checks on every push and pull request.
+
+## Releases
+
+octacam follows SemVer and is released from git tags; there is no PyPI package. The version is `pyproject.toml`'s `[project].version`, and `octacam.__version__` reads the installed metadata. Between releases `develop` carries a `.devN` suffix. To cut `X.Y.Z`:
+
+1. In `CHANGELOG.md`, move `[Unreleased]` under `## [X.Y.Z] - <date>`. Shorten each entry to what a user sees, and put what they must do (config keys, reflashing) first.
+2. Set the version to `X.Y.Z` and commit as "Release X.Y.Z".
+3. `git tag -a vX.Y.Z -m "octacam X.Y.Z"`.
+4. Merge `main` up to the tagged commit and push it with the tag (`git push origin vX.Y.Z`). A fresh clone checks out `main`, so this is what makes cloning install the release. Pushing the tag publishes the docs as `X.Y.Z` and points `stable` at them.
+5. On `develop`, set the version to `X.Y.(Z+1).dev0`, add an empty `[Unreleased]`, and commit as "Open X.Y.(Z+1) development".
+
+The update notice (`updates.py`) only advises, never updates anything, and stays silent until PyPI has a release.
 
 ## Conventions shared with deeperfly, octacam and spintrack
 

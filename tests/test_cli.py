@@ -6,6 +6,7 @@ import logging
 import os
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from octacam.cameras import BackendError, BackendUnavailable
 from octacam.cli import app
 from octacam.cli._common import browser_skip_reason, port_available, resolve_enabled
 from octacam.cli.wizard import _build_config_doc, _resolve_backend
+from octacam.config import ConfigError
 from octacam.firmware import FirmwareSpec
 from octacam.plugins.base import PluginManager
 from octacam.plugins.serial import SerialPlugin
@@ -225,6 +227,58 @@ def test_gui_reports_cameras_in_use(tmp_path, monkeypatch, error_type, expected)
     ctrl = captured["controller"]
     assert ctrl.ready is False
     assert (ctrl.init_error or "").startswith(expected)
+
+
+def test_gui_shuts_down_while_a_request_hangs(tmp_path, monkeypatch):
+    # The teardown finalizes the take and releases the cameras: a request that
+    # never returns (a hung share or port) must not keep it waiting.
+    import urllib.error
+    import urllib.request
+
+    from octacam import serial_ports
+
+    (tmp_path / "octacam_config.toml").write_text(
+        'backend = "fake"\n[[cameras]]\nserial_number = "FAKE-0"\n'
+        f'[record]\ndirectory = "{tmp_path / "rec"}"\n'
+    )
+    hanging, release = threading.Event(), threading.Event()
+
+    def hang():
+        hanging.set()
+        release.wait(60)
+        return []
+
+    monkeypatch.setattr(serial_ports, "list_serial_ports", hang)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/api"
+
+    def ask() -> None:
+        while not hanging.is_set():  # refused until the server is up
+            try:
+                urllib.request.urlopen(f"{url}/serial/ports")
+            except urllib.error.HTTPError as e:  # dropped by the shutdown
+                e.close()
+            except OSError:
+                time.sleep(0.1)
+
+    def shut_down() -> None:
+        hanging.wait(30)
+        urllib.request.urlopen(f"{url}/shutdown", data=b"").close()
+
+    for target in (ask, shut_down):
+        threading.Thread(target=target, daemon=True).start()
+    late = threading.Timer(30, release.set)  # so that a failure ends too
+    late.start()
+    result = runner.invoke(
+        app, ["gui", str(tmp_path), "--port", str(port), "--no-browser"]
+    )
+    ended_first = not release.is_set()
+    late.cancel()
+    release.set()
+    assert result.exit_code == 0, result.output
+    assert hanging.is_set() and ended_first
 
 
 def _fake_camera_system(cam):
@@ -1018,13 +1072,92 @@ def test_doctor_groups_cameras_by_model_including_non_basler(emulated_rig, monke
     assert "acA1920-150um: 40018619" in result.output
 
 
-def test_doctor_omits_free_gui_port_line(emulated_rig):
-    # The "GUI port is free" happy-path line was pruned -- the port is reported only
-    # when in use. Port 8765 is normally free under test, so the old code would
-    # have printed this line; its absence proves the removal (not a vacuous check).
-    result = runner.invoke(app, ["doctor"])
-    assert result.exit_code == 0, result.output
-    assert "GUI port 8765 is free" not in result.output
+def test_doctor_counts_nvenc_sessions_only_for_a_rig_that_uses_them(monkeypatch):
+    # Counting them opens encoders until one fails, some 5 s.
+    import octacam.ffmpeg as ff
+    from octacam.cli import doctor
+    from octacam.config import OctacamConfig, RecordConfig
+
+    monkeypatch.setattr(doctor, "_nvidia_gpus", lambda: ["FakeGPU"])
+    monkeypatch.setattr(ff, "ffmpeg_version", lambda exe: "n7.1")
+    monkeypatch.setattr(ff, "find_ffmpeg", lambda require_encoder=None: "ffmpeg")
+    monkeypatch.setattr(ff, "probe_nvenc_max_sessions", lambda: 8)
+
+    def counted(cfg):
+        report = doctor._Report()
+        report.section("Encoding toolchain")
+        doctor._doctor_gpu_encoding(report, cfg)
+        return any("sessions detected: 8" in t for _s, t in report.sections[0][1])
+
+    assert not counted(None)
+    assert not counted(OctacamConfig())
+    assert counted(OctacamConfig(record=RecordConfig(save_method="nvenc")))
+
+
+def test_doctor_checks_a_new_machines_usb_settings(tmp_path, monkeypatch):
+    from octacam.cli import doctor
+
+    limit = tmp_path / "usbfs_memory_mb"
+    monkeypatch.setattr(doctor, "_USBFS_PARAMETER", limit)
+    nodes = [tmp_path / "001", tmp_path / "002"]
+    for node in nodes:
+        node.touch()
+
+    def found(cameras, mb):
+        limit.write_text(f"{mb}\n")
+        monkeypatch.setattr(doctor, "_usb_camera_nodes", lambda: nodes[:cameras])
+        report = doctor._Report()
+        report.section("Camera backends")
+        doctor._doctor_usb_setup(report)
+        return [status for status, _text in report.sections[0][1]]
+
+    assert found(2, 16) == ["warn"]
+    assert found(1, 16) == []
+    assert found(2, 1000) == []
+    assert found(2, 0) == []  # no limit
+    assert found(0, 16) == []  # no camera, nothing to set up
+    monkeypatch.setattr(doctor.os, "access", lambda path, mode: path != nodes[0])
+    assert found(2, 1000) == ["error"]
+
+
+def test_usb_camera_nodes_are_the_camera_makers_devices(tmp_path):
+    from octacam.cli.doctor import _usb_camera_nodes
+
+    for name, vendor, bus, number in [
+        ("2-1", "2676", "2", "7"),
+        ("4-1", "1e10", "4", "12"),
+        ("1-2", "046d", "1", "3"),
+    ]:
+        device = tmp_path / name
+        device.mkdir()
+        for field, value in (("idVendor", vendor), ("busnum", bus), ("devnum", number)):
+            (device / field).write_text(value + "\n")
+    (tmp_path / "2-1:1.0").mkdir()  # an interface has none of these files
+    assert [str(node) for node in _usb_camera_nodes(tmp_path)] == [
+        "/dev/bus/usb/002/007",
+        "/dev/bus/usb/004/012",
+    ]
+
+
+def test_doctor_rejects_an_unknown_backend_and_a_set_without_a_rig():
+    result = runner.invoke(app, ["doctor", "--backend", "balser"])
+    assert result.exit_code == 2
+    assert "unknown backend" in result.output
+    result = runner.invoke(app, ["doctor", "--set", "record.fps=50"])
+    assert result.exit_code == 2
+
+
+def test_doctor_checks_the_rig_as_set_changes_it(emulated_rig, tmp_path):
+    (tmp_path / "octacam_config.toml").write_text("[record]\nfps = 50\n")
+    changed = tmp_path / "elsewhere"
+    (changed / "001").mkdir(parents=True)
+    (changed / "001" / "cam.mkv").write_bytes(b"")
+    args = ["doctor", str(tmp_path), "--json", "--set", f"record.directory={changed}"]
+    args += ["--set", "record.relative_directory=001"]
+    sections = json.loads(runner.invoke(app, args).stdout)["sections"]
+    texts = [item["text"] for section in sections for item in section["findings"]]
+    # The number a take would get: 001 is recorded.
+    assert f"next recording \N{RIGHTWARDS ARROW} {changed}/002" in texts
 
 
 def test_doctor_gpu_encoding_drops_save_method_hint(monkeypatch):
@@ -1047,7 +1180,7 @@ def test_doctor_gpu_encoding_drops_save_method_hint(monkeypatch):
 
     report = _Report()
     report.section("Encoding toolchain")
-    _doctor_gpu_encoding(report)
+    _doctor_gpu_encoding(report, None)
     texts = [text for _status, text in report.sections[-1][1]]
     assert any("NVIDIA GPU: FakeGPU" in t for t in texts)  # took the GPU-present path
     assert any("NVENC record params" in t for t in texts)  # reached the section's end
@@ -1674,6 +1807,14 @@ def test_progress_bar_shows_one_task_per_file_copy_and_verify():
 # --- config: the interactive first-run wizard -------------------------------
 
 
+def _answers(*lines: str) -> str:
+    return "\n".join(lines) + "\n"
+
+
+# No camera names, no board, the eight [record] defaults, no transfer.
+WIZARD_DEFAULTS = _answers("n", "n", *[""] * 8, "n")
+
+
 def test_config_help_documents_scaffolding():
     result = runner.invoke(app, ["config", "-h"])
     assert result.exit_code == 0
@@ -1734,7 +1875,7 @@ def test_config_wizard_auto_detects_across_backends_without_backend_prompt(
         lambda name: [("BAS-1", "acA1300"), ("FLIR-1", None)],
     )
     target = tmp_path / "mixed-rig"
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn" + "\n"
+    inputs = WIZARD_DEFAULTS
     result = runner.invoke(
         app, ["config", str(target), "--no-snapshot-params"], input=inputs
     )
@@ -1753,9 +1894,12 @@ def test_config_wizard_writes_roundtrippable_config(tmp_path):
     from octacam.config import load_config_dir
 
     target = tmp_path / "rig1"
-    inputs = (
-        "y\ncam_a\ncam_b\ny\n\n\n\n\n\n/data/rig1\n%y%m%d/001\n\ny\n/mnt/nas\n\nn"
-        + "\n"
+    inputs = _answers(
+        *("y", "cam_a", "cam_b", "y"),  # camera names, a grid
+        "n",  # no board
+        *("", "", "", "", ""),  # fps, duration, unit, trigger, preview trigger
+        *("/data/rig1", "%y%m%d/001", ""),  # folders, save method
+        *("y", "/mnt/nas", ""),  # transfer, checksum
     )
     result = runner.invoke(
         app, ["config", str(target), "--backend", "fake"], input=inputs
@@ -1794,7 +1938,7 @@ def test_config_wizard_no_snapshot_params_skips_parameter_files(tmp_path):
     # --no-snapshot-params keeps the wizard enumeration-only: it writes the
     # config but never opens a camera, so no per-camera parameter file appears.
     target = tmp_path / "rig-noparams"
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn" + "\n"
+    inputs = WIZARD_DEFAULTS
     result = runner.invoke(
         app,
         ["config", str(target), "--backend", "fake", "--no-snapshot-params"],
@@ -1815,7 +1959,7 @@ def test_config_wizard_skips_params_when_cameras_busy(tmp_path, monkeypatch):
 
     monkeypatch.setattr("octacam.cameras.system.CameraSystem", busy)
     target = tmp_path / "rig-busy"
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn" + "\n"
+    inputs = WIZARD_DEFAULTS
     result = runner.invoke(
         app, ["config", str(target), "--backend", "fake"], input=inputs
     )
@@ -1825,45 +1969,58 @@ def test_config_wizard_skips_params_when_cameras_busy(tmp_path, monkeypatch):
     assert "Skipping sensor parameters" in result.output
 
 
+def test_config_wizard_defaults_give_each_take_a_folder_of_its_own(tmp_path):
+    # The schema's own defaults would put every take in the start folder itself.
+    from octacam.config import load_config_dir
+
+    target = tmp_path / "rig"
+    args = ["config", str(target), "--backend", "fake", "--no-snapshot-params"]
+    result = runner.invoke(app, args, input=WIZARD_DEFAULTS)
+    assert result.exit_code == 0, result.output
+    record = load_config_dir(target).record
+    assert record.directory == "~/octacam-data"
+    assert record.relative_directory == "%y%m%d/Fly1/001"
+    assert record.trigger_source == "software"
+
+
+def test_config_wizard_suggests_the_managed_trigger_for_a_trigger_board(
+    tmp_path, monkeypatch
+):
+    from octacam.cli import wizard
+    from octacam.config import load_config_dir
+
+    monkeypatch.setattr(wizard, "_detect_serial_ports", lambda console: [])
+    target = tmp_path / "rig"
+    args = ["config", str(target), "--backend", "fake", "--no-snapshot-params"]
+    answers = _answers("n", "y", "triggerbox", "/dev/ttyACM0", *[""] * 8, "n")
+    result = runner.invoke(app, args, input=answers)
+    assert result.exit_code == 0, result.output
+    config = load_config_dir(target)
+    assert [p.name for p in config.plugins] == ["triggerbox"]
+    assert config.record.trigger_source == "managed"
+
+
 def test_config_wizard_prompts_for_directory_when_omitted(tmp_path):
-    # With no CONFIG_DIR argument the wizard asks for one at the end.
+    # With no CONFIG_DIR argument the wizard asks for one, first.
     target = tmp_path / "prompted"
-    inputs = (
-        "\n".join(
-            [
-                "n",  # name cameras? no (leaves the grid unoffered)
-                "",  # fps
-                "",  # duration
-                "",  # unit
-                "",  # trigger
-                "",  # preview trigger
-                "",  # directory
-                "",  # relative directory
-                "",  # save method
-                "n",  # transfer? no
-                "n",  # enable a serial/trigger plugin? no
-                str(target),  # config directory to create
-            ]
-        )
-        + "\n"
-    )
+    inputs = _answers(str(target)) + WIZARD_DEFAULTS
     result = runner.invoke(app, ["config", "--backend", "fake"], input=inputs)
     assert result.exit_code == 0, result.output
     assert (target / "octacam_config.toml").exists()
 
 
 def test_config_wizard_aborts_without_overwriting(tmp_path):
-    # An existing config is never clobbered without consent: declining the
-    # overwrite prompt exits nonzero and leaves the file byte-for-byte intact.
+    # An existing config is never clobbered without consent, and a "no" comes before
+    # the other questions, not after all of them were answered.
     target = tmp_path / "existing"
     target.mkdir()
     sentinel = "# do not touch\n"
     (target / "octacam_config.toml").write_text(sentinel)
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn\nn" + "\n"
     result = runner.invoke(
-        app, ["config", str(target), "--backend", "fake"], input=inputs
+        app, ["config", str(target), "--backend", "fake"], input="n\n"
     )
     assert result.exit_code == 1
+    assert "Frame rate" not in result.output
     assert (target / "octacam_config.toml").read_text() == sentinel
 
 
@@ -1873,7 +2030,7 @@ def test_config_wizard_force_overwrites(tmp_path):
     target = tmp_path / "existing"
     target.mkdir()
     (target / "octacam_config.toml").write_text("# stale\n")
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn" + "\n"
+    inputs = WIZARD_DEFAULTS
     result = runner.invoke(
         app, ["config", str(target), "--backend", "fake", "--force"], input=inputs
     )
@@ -2382,7 +2539,7 @@ def test_flash_without_the_sketch_never_calls_a_board_up_to_date(
     assert "source build: (not available)" in flat
     assert "? unknown \N{EM DASH} the sketch source was not found" in flat
     assert "up to date" not in flat
-    assert ("Flash it manually with arduino-cli" in flat) is (flags != ["--check"])
+    assert ("Reinstall octacam" in flat) is (flags != ["--check"])
     assert "uploaded build" not in flat
     assert fake_triggerbox.devices == ["/dev/x"]
 
@@ -2443,6 +2600,12 @@ def test_flash_reports_a_board_that_does_not_open():
     )
     assert result.exit_code == 1, result.output
     assert "could not open the board" in result.output
+
+
+def test_flash_reports_a_broken_config(tmp_path):
+    (tmp_path / "octacam_config.toml").write_text("[[plugins\n")
+    result = runner.invoke(app, ["flash", str(tmp_path), "--check"])
+    assert isinstance(result.exception, ConfigError)  # main: one line and exit 2
 
 
 @pytest.mark.parametrize(("plugin", "exit_code"), [("bogus", 1), ("", 0)])
@@ -2588,7 +2751,7 @@ def test_record_preflight_asks_on_a_tty_and_warns_of_an_unidentified_board(
     assert asked == ["Upload the current firmware to /dev/ttyACM0?"]
     assert plugin.flashed == (1 if answer else 0)
     err = " ".join(capsys.readouterr().err.split())
-    assert "board firmware on /dev/ttyACM0 is out of date" in err
+    assert "the firmware on /dev/ttyACM0 is not this octacam's" in err
     assert "the board sent no identity" in err
 
 
@@ -2649,7 +2812,8 @@ def test_record_closes_the_cameras_when_it_exits_before_recording(
         + "".join(f'[[cameras]]\nserial_number = "{s}"\n' for s in serials)
     )
     save_dir = tmp_path / "take"
-    save_dir.mkdir()  # exists, so an interactive run asks before overwriting it
+    save_dir.mkdir()
+    (save_dir / "a.mkv").touch()  # so an interactive run asks before overwriting it
     closed = []
     close = CameraSystem.close
     monkeypatch.setattr(
@@ -2667,7 +2831,7 @@ def test_record_closes_the_cameras_when_it_exits_before_recording(
         monkeypatch.setattr(CameraSystem, failure, fail)
     # Called directly: CliRunner's streams are never a tty, so it cannot prompt.
     with pytest.raises((SystemExit, RuntimeError)):  # typer.Exit is a RuntimeError
-        record(rig, out=save_dir)
+        record(typer.Context(typer.main.get_command(app)), rig, out=save_dir)
     assert len(closed) == 1
 
 
@@ -2832,6 +2996,7 @@ def test_a_plugin_that_moves_a_take_steers_its_grids_and_a_rerun(tmp_path, monke
         extra_toml=_transfer_toml(dest_root) + '[[plugins]]\nname = "mover"\n',
     )
     (folder / "grid.mp4").unlink()  # built by this run
+    _set_start(folder, 1_000)
     renamed = dest_root / "Recording1"
 
     class MoverSteps(ProcessSteps):
@@ -2887,6 +3052,7 @@ def _deleting_recording(tmp_path, monkeypatch, delete_toml=True):
         return output
 
     monkeypatch.setattr("octacam.process.build_grid_video", build_grid)
+    monkeypatch.setattr("octacam.process.video_frames", lambda _video: 10)
     _forbid(monkeypatch, "octacam.process.transcode_file")
     return folder, dest_root / folder.name
 
@@ -3108,3 +3274,16 @@ def test_delete_after_transfer_counts_a_plugin_s_own_copy(
     result = runner.invoke(app, ["process", "--no-transcode", str(folder)])
     assert result.exit_code == 0, result.output
     assert folder.exists() is not copied
+
+
+def test_doctor_reports_what_the_config_ignores(emulated_rig, tmp_path):
+    # A misspelled key or a bad value runs the rig on a default: doctor lists
+    # each one as a warning, so `--check` fails, instead of "All checks passed".
+    (tmp_path / "octacam_config.toml").write_text("[record]\nfsp = 200\nduration = 0\n")
+    result = runner.invoke(app, ["doctor", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert 'unknown key "fsp" in [record] (did you mean "fps"?)' in result.output
+    assert 'invalid "duration" in [record]' in result.output
+    assert "All checks passed" not in result.output
+    strict = runner.invoke(app, ["doctor", str(tmp_path), "--check"])
+    assert strict.exit_code == 1, strict.output

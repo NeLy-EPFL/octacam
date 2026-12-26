@@ -7,6 +7,7 @@ contract rather than any particular camera being present.
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -207,9 +208,14 @@ def test_only_the_spinnaker_tiers_hold_session_state():
 
 
 class _Raw:
-    """A pylon InstantCamera stand-in: a GigE camera (timestamps in ticks)."""
+    """A pylon InstantCamera stand-in: a USB camera (timestamps in ns)."""
 
-    device_class = "BaslerGigE"
+    device_class = "BaslerUsb"
+    pool = 0
+
+    @property
+    def MaxNumBuffer(self):
+        return types.SimpleNamespace(SetValue=lambda n: setattr(self, "pool", n))
 
     def GetDeviceInfo(self):
         return types.SimpleNamespace(
@@ -279,6 +285,37 @@ def test_basler_start_grab_record_stays_grabbing_when_ready(make_basler_backend)
     assert be.start_grab_record() is True
     assert be.is_grabbing() is True
     assert raw.stop_grabbing_calls == 0
+
+
+def test_basler_records_with_the_largest_pool_that_starts(make_basler_backend, caplog):
+    from pypylon import genicam
+
+    from octacam.cameras import basler
+    from octacam.cameras.base import BackendError
+
+    class ShortOfMemory(_FakeBaslerRaw):
+        fits = 20
+
+        def StartGrabbing(self, strategy):
+            if self.pool > self.fits:
+                raise genicam.GenericException("insufficient resources", "test", 0)
+            super().StartGrabbing(strategy)
+
+    raw = ShortOfMemory()
+    be = make_basler_backend(raw)
+    assert be.start_grab_record() is True
+    assert raw.pool == 16
+    assert sum("image buffers" in m for m in caplog.messages) == 2
+    be.stop_grab()
+
+    be.start_grab_preview()  # shows the newest image: the pool is not kept
+    assert raw.pool == basler.DEFAULT_BUFFERS
+    be.stop_grab()
+
+    raw.fits = 0
+    with pytest.raises(BackendError, match="insufficient resources"):
+        be.start_grab_record()
+    assert not be.is_grabbing()
 
 
 class _RaisingRetrieveRaw(_Raw):
@@ -419,12 +456,12 @@ def test_basler_failed_grab_answers_its_trigger(make_basler_backend):
 
 
 @pytest.mark.parametrize(
-    ("device_class", "stamp"), [("BaslerUsb", 111), ("BaslerGigE", None)]
+    ("device_class", "stamp"), [("BaslerUsb", 111), ("BaslerGigE", 0)]
 )
-def test_basler_only_ns_timestamps_reach_the_clock_check(
-    make_basler_backend, monkeypatch, device_class, stamp
+def test_basler_passes_on_only_timestamps_in_ns(
+    make_basler_backend, monkeypatch, caplog, device_class, stamp
 ):
-    # The stale-image check compares ns offsets; a GigE camera's count ticks.
+    # The stale-image check and the pulse tracker count ns; a GigE camera's are ticks.
     raw = _LateImageRaw([_GrabResult(timestamp=111)])
     raw.device_class = device_class
     be = make_basler_backend(raw)
@@ -432,8 +469,9 @@ def test_basler_only_ns_timestamps_reach_the_clock_check(
     monkeypatch.setattr(be.trigger, "answered", answers.append)
     be.trigger.begin_grab()
     be.trigger_once()
-    assert be.retrieve(50, lambda: True)[1] == 111
-    assert answers == [stamp]
+    assert be.retrieve(50, lambda: True)[1] == stamp
+    assert answers == [stamp or None]
+    assert ("cannot read its clock" in caplog.text) == (stamp == 0)
 
 
 class _ClosableRaw(_FakeBaslerRaw):
@@ -1010,29 +1048,42 @@ def test_roi_reorder_is_a_no_op_for_dump_config_order():
     assert _roi_offsets_last(pairs) == pairs
 
 
-def test_rejected_geometry_write_is_reported_loudly(caplog):
-    """A refused Width/Height must not vanish into a debug log.
-
-    The applier is deliberately best-effort (an unknown node on another model is
-    skipped), but geometry decides what the camera actually records: a silent skip
-    means the take comes out at the previous session's ROI with nothing visible to
-    the operator, and the default CLI log level is info.
-    """
+def test_a_setting_the_camera_refuses_is_reported_with_the_value_it_keeps(
+    monkeypatch, caplog
+):
     from octacam.cameras.base import BackendError
-    from octacam.cameras.genicam import apply_config
+    from octacam.cameras.fake import FakeBackend
 
-    class Backend:
-        serial_number = "17475185"
+    accept = FakeBackend.set_node
+    refused = {"ExposureTime": 1e8, "Gain": 60, "TriggerSource": "Line9", "Height": 9}
 
-        def set_node(self, name, kind, value):
-            if name == "Height":
-                raise BackendError("Height = 2048 must be equal or smaller than Max")
+    def set_node(self, name, kind, value):
+        if refused.get(name) == value:
+            raise BackendError("out of range")
+        accept(self, name, kind, value)
 
-        def _try_set(self, name, kind, value):
-            pass
-
-    with caplog.at_level(logging.WARNING, logger="octacam"):
-        apply_config(Backend(), "Width\t2048\nHeight\t2048\n")
-    assert any("Height" in m and "geometry" in m for m in caplog.messages), (
-        caplog.messages
+    monkeypatch.setattr(FakeBackend, "set_node", set_node)
+    backend = FakeBackend("FAKE-0")
+    backend.open()
+    params = (
+        "ExposureTime\t100000000\nGain\t60\nTriggerSource\tLine9\nHeight\t9\n"
+        "NotANode\t7\nWidth\t640\n"
     )
+    backend.load_params(params)
+    assert backend.width() == 640
+    kept = re.findall(
+        r"Camera FAKE-0 refused (\S+) = (\S+) from its parameter file and keeps (\S+): "
+        "out of range",
+        caplog.text,
+    )
+    assert kept == [
+        ("ExposureTime", "100000000", "5000"),
+        ("Gain", "60", "0"),
+        ("TriggerSource", "Line9", "Line1"),
+        ("Height", "9", str(backend.height())),
+    ]
+
+    # An automatic exposure refuses the value that goes with it, on every start.
+    caplog.clear()
+    backend.load_params("ExposureAuto\tContinuous\n" + params.split("\n")[0])
+    assert not caplog.messages

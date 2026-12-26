@@ -25,9 +25,12 @@ import http.server
 import json
 import socketserver
 import threading
+import time
+import types
 from pathlib import Path
 
 import pytest
+from helpers import wait_until
 
 pytest.importorskip("playwright.sync_api")
 
@@ -889,6 +892,7 @@ window.__pushWs = (obj) => {
 
 def _system_payload(*, ready, plugins=None):
     payload = {
+        "session": "s1",
         "version": "test",
         "update": None,
         "ready": ready,
@@ -920,6 +924,11 @@ def _system_payload(*, ready, plugins=None):
                     "window_height": -1.0,
                 },
                 "transform": {"scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0},
+                "saved_transform": {
+                    "scale_x": 1.0,
+                    "scale_y": 1.0,
+                    "rotation_deg": 0.0,
+                },
                 "center_x": False,
                 "center_y": False,
             }
@@ -1228,6 +1237,16 @@ def test_triggerbox_dim_slider_sets_follows_and_snaps_back(page):
 
     page.evaluate("() => window.__tb.setConnected(false)")
     assert prop(page, f"{row} .tb-dim-range", "e => e.disabled") is True
+
+
+def test_triggerbox_offers_a_flash_during_the_preview_but_not_during_a_take(page):
+    _make_triggerbox_tab(page, _TRIGGERBOX_STATUS)
+    running = {"ready": True, "needs_flash": True, "state": "running"}
+    push = "(state) => window.__tb.applyState(state)"
+    page.evaluate(push, {**running, "busy": False})
+    assert not _hidden(page, "#triggerbox-fw-flash")
+    page.evaluate(push, {**running, "busy": True})
+    assert _hidden(page, "#triggerbox-fw-flash")
 
 
 def test_triggerbox_dim_section_hidden_without_dim_outputs(page):
@@ -2227,6 +2246,9 @@ def test_next_fly_logic(page):
             return [
                 m.nextFly({experiment: 'E', fly: 'Fly9', take: '012'}),
                 m.nextFly({experiment: 'E', fly: 'fly', take: 'take3'}),
+                m.nextFly({experiment: 'E', fly: 'Fly1', take: '003-w1118'}),
+                m.nextFly({experiment: 'E', fly: 'Fly1', take: '002_250uM'}),
+                m.nextFly({experiment: 'E', fly: 'Fly1', take: 'opto_V2'}),
                 m.splitRecording('E/Fly1/001'),
                 m.splitRecording('a/b/Fly1/001'),
             ];
@@ -2235,6 +2257,10 @@ def test_next_fly_logic(page):
     assert result == [
         {"experiment": "E", "fly": "Fly10", "take": "001"},
         {"experiment": "E", "fly": "fly2", "take": "take1"},
+        # The number of a line, a dose or a version is not the take's.
+        {"experiment": "E", "fly": "Fly2", "take": "001-w1118"},
+        {"experiment": "E", "fly": "Fly2", "take": "001_250uM"},
+        {"experiment": "E", "fly": "Fly2", "take": "opto_V2"},
         {"experiment": "E", "fly": "Fly1", "take": "001"},
         # Deeper: the raw field (Tommy's review: the 2P walk expects
         # <day>/<fly>/<take>, so the Experiment field holds one folder).
@@ -2431,3 +2457,916 @@ def test_users_are_picked_and_added_from_the_record_tab(static_server, browser):
         )
     finally:
         page.close()
+
+
+# --------------------------------------------- the page on canned server messages
+
+
+def _fulfill(answer: dict, route) -> None:
+    route.fulfill(json=answer)
+
+
+@pytest.fixture
+def stubbed(static_server, browser):
+    """The whole page over canned answers for `cameras` cameras: the server's
+    messages come from the test, `_push(page, type, **fields)`.
+    """
+    pages = []
+
+    def open_page(cameras: int = 2) -> Page:
+        page = browser.new_page()
+        pages.append(page)
+        page.clock.install()
+        system = _system_payload(ready=True)
+        first = system["cameras"][0]
+        system["cameras"] = [
+            {**first, "index": i, "serial": f"S{i}", "name": f"cam{i}"}
+            for i in range(cameras)
+        ]
+        for url, answer in (
+            ("**/api/**", {}),
+            ("**/api/system", system),
+            ("**/api/state", _state_payload(ready=True)),
+        ):
+            page.route(url, functools.partial(_fulfill, answer))
+        page.add_init_script(_WS_STUB)
+        page.goto(f"{static_server}/index.html", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "(n) => document.querySelectorAll('#grid .tile').length === n", arg=cameras
+        )
+        page.wait_for_function("() => window.__wsSockets?.at(-1)?.onmessage")
+        return page
+
+    yield open_page
+    for page in pages:
+        page.close()
+
+
+def _push(page: Page, kind: str, **fields) -> None:
+    page.evaluate("(m) => window.__pushWs(m)", {"type": kind, **fields})
+
+
+def _take(*cameras: dict, **fields) -> dict:
+    """The telemetry of a running take; `cameras` are changes to a healthy one."""
+    healthy = {"fps": 50.0, "frames": 500, "dropped": 0, "missed": 0}
+    return {
+        **_state_payload(ready=True),
+        "state": "recording",
+        "recording_id": 1,
+        "take_began": 1000.0,
+        "remaining_ms": 3_600_000,
+        "disk_free_bytes": 201_000_000_000,
+        "cameras": [
+            {"name": f"cam{i}", "serial": f"S{i}", "writer_failed": False}
+            | healthy
+            | camera
+            for i, camera in enumerate(cameras)
+        ],
+        **fields,
+    }
+
+
+def _stalled(page: Page) -> list[bool]:
+    return page.eval_on_selector_all(
+        "#grid .tile", "els => els.map(e => e.classList.contains('stalled'))"
+    )
+
+
+def test_a_camera_that_stops_during_a_take_is_marked_on_its_tile(stubbed):
+    page = stubbed()
+    silent = {"fps": 0}
+    _push(page, "telemetry", **_take({}, {**silent, "missed": 3, "dropped": 5}))
+    assert _stalled(page) == [False, True]
+    assert page.locator(".tile-stall").nth(1).is_visible()
+    assert page.text_content(".tile:nth-child(2) .tile-dropped") == (
+        "5 dropped (3 missed)"
+    )
+    _push(page, "telemetry", **_take({}, {}))
+    assert _stalled(page) == [False, False]
+    # Not before its second frame, which gives the first rate, nor in the preview.
+    for frames in (0, 1):
+        _push(page, "telemetry", **_take({}, {**silent, "frames": frames}))
+        assert _stalled(page) == [False, False]
+    _push(page, "telemetry", **_take({}, silent, state="preview"))
+    assert _stalled(page) == [False, False]
+    # An external trigger, or a plugin's source, may pause: all cameras at once.
+    external = {"fps": 50.0, "duration_s": 20.0, "trigger_source": "external"}
+    _push(page, "telemetry", **_take(silent, silent, settings=external))
+    assert _stalled(page) == [False, False]
+    _push(page, "telemetry", **_take({}, silent, settings=external))
+    assert _stalled(page) == [False, True]
+    _push(page, "telemetry", **_take(silent, silent))
+    assert _stalled(page) == [True, True]
+
+
+def test_the_take_bar_says_how_long_the_disk_lasts(stubbed):
+    page = stubbed()
+    _push(page, "telemetry", **_take({}, {}))
+    assert page.text_content("#take-disk") == "disk: 201 GB free"
+    page.clock.fast_forward(60_000)
+    # 2 GB a minute, 198 GB of it to use: longer than the hour left.
+    left = _take({}, {}, disk_free_bytes=199_000_000_000, remaining_ms=3_540_000)
+    _push(page, "telemetry", **left)
+    assert page.text_content("#take-disk") == "disk: 99 min left"
+    assert not page.locator("#take-disk.bad").count()
+    page.clock.fast_forward(60_000)
+    left = _take({}, {}, disk_free_bytes=101_000_000_000, remaining_ms=3_480_000)
+    _push(page, "telemetry", **left)
+    assert page.text_content("#take-disk") == "disk: 2 min left"
+    assert page.locator("#take-disk.bad").count()
+
+
+def test_a_full_disk_stays_on_the_take_bar(stubbed):
+    page = stubbed()
+    _push(page, "telemetry", **_take({}, {}, disk_free_bytes=0))
+    assert page.text_content("#take-disk") == "disk: 0 B free"
+    assert page.locator("#take-disk.bad").is_visible()
+    # A folder that does not answer is not a full disk.
+    _push(page, "telemetry", **_take({}, {}, disk_free_bytes=None))
+    assert page.text_content("#take-disk") == ""
+
+
+def test_the_take_bar_does_not_count_on_without_the_server(stubbed):
+    page = stubbed()
+    _push(page, "telemetry", **_take({}, {}))
+    assert page.text_content("#take-state") == "REC"
+    page.evaluate("() => window.__wsSockets.at(-1).onclose()")
+    assert page.text_content("#take-state") == "Not connected"
+    assert page.text_content("#take-time") == ""
+    assert "not connected" in page.title()
+
+
+def test_the_pages_own_remarks_are_not_the_takes_trouble(stubbed):
+    page = stubbed()
+    _push(page, "telemetry", **_take({}, {}))
+    _click(page, "[data-tab=view]")
+    page.keyboard.press("r")  # refused during a take, and the page says so
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent.includes('locked')"
+    )
+    page.clock.run_for(300)  # the bar draws itself four times a second
+    assert page.text_content("#take-note") == ""
+    assert not page.title().startswith("\N{WARNING SIGN}")
+    missed = "Camera cam0 missed 2"
+    _push(page, "event", id=1, time=1001.0, level="warning", message=missed)
+    assert page.text_content("#take-note") == missed
+
+
+@pytest.mark.parametrize(
+    ("change", "state", "says"),
+    [
+        ({}, "Saved", "500 frames each, all aligned"),
+        ({"start_checked": False}, "Saved", "alignment at the start not checked"),
+        (
+            {"aborted": True, "in_sync": False, "warnings": ["cam0's writer failed"]},
+            "Aborted",
+            "cam0's writer failed",
+        ),
+        (
+            {
+                "aborted": True,
+                "in_sync": False,
+                "warnings": ["cam0 recorded no frame"],
+                "frames": {"cam0": 0, "cam1": 0},
+            },
+            "Aborted",
+            "0 frames each",
+        ),
+    ],
+    ids=["saved", "unlike-cameras", "aborted-with-a-failure", "given-up"],
+)
+def test_the_take_bar_says_how_a_take_ended(stubbed, change, state, says):
+    page = stubbed()
+    ended = {
+        "save_dir": "/data/261226_test/Fly1/001",
+        "aborted": False,
+        "in_sync": True,
+        "start_checked": True,
+        "warnings": [],
+        "frames": {"cam0": 500, "cam1": 500},
+    }
+    _push(page, "state", **_take({}, {}, state="preview", last_take=ended | change))
+    assert page.text_content("#take-state") == state
+    assert page.text_content("#take-note").endswith(says)
+    failed = change.get("warnings") and "frames" not in change
+    assert page.locator("#take-bar.bad").count() == bool(failed)
+
+
+def test_the_worst_message_of_a_take_stays_until_the_next(stubbed):
+    page = stubbed()
+
+    def status() -> str:
+        return page.text_content("#record-status")
+
+    def event(i, time, level, message):
+        _push(page, "event", id=i, time=time, level=level, message=message)
+
+    ended = {
+        "save_dir": "/data/261226_test/Fly1/001",
+        "aborted": False,
+        "in_sync": False,
+        "start_checked": True,
+        "warnings": ["Camera cam1 recorded no frame", "Camera cam0 missed 2"],
+        "frames": {"cam0": 500, "cam1": 0},
+    }
+    _push(page, "telemetry", **_take({}, {}))
+    event(1, 1001.0, "error", "Camera cam1 stopped")
+    event(2, 1002.0, "warning", "Camera cam0 missed 2")
+    assert page.text_content("#take-note") == "Camera cam1 stopped"
+    assert page.title().startswith("\N{WARNING SIGN} 1:00:00 left")
+    _push(page, "state", **_take({}, {}, state="preview", last_take=ended))
+    event(3, 1003.0, "info", "Recording finished")
+    assert status() == "Camera cam1 stopped"
+    assert page.text_content("#take-state") == "Check this take"
+    note = page.text_content("#take-note")
+    assert "261226_test/Fly1/001" in note and "0 to 500 frames" in note
+    assert "recorded no frame (and 1 more" in note
+    assert page.title() == "octacam"
+    # A clean take after it: nothing of the last one is left.
+    _push(page, "telemetry", **_take({}, {}, take_began=2000.0, recording_id=2))
+    assert page.text_content("#take-note") == ""
+    clean = {**ended, "in_sync": True, "warnings": []}
+    _push(page, "state", **_take(state="preview", take_began=2000.0, last_take=clean))
+    event(4, 2003.0, "info", "Recording finished")
+    assert status() == "Recording finished"
+    assert page.text_content("#take-note").endswith("all aligned")
+
+
+def test_events_replayed_on_a_reconnect_are_shown_once(stubbed):
+    page = stubbed()
+    for i in (1, 2, 1, 2, 3):
+        _push(page, "event", id=i, time=1.0, level="info", message=f"event {i}")
+    shown = page.eval_on_selector_all(
+        "#events .event span", "els => els.map(e => e.textContent)"
+    )
+    assert shown == ["event 1", "event 2", "event 3"]
+
+
+# --------------------------------------------------- the page on a real server
+
+
+@pytest.fixture
+def live(tmp_path):
+    """`live(**kwargs)` serves the real app on fake cameras, as `octacam gui` does,
+    and returns its `url`, `controller`, `app`, `config_dir` and `stop()`.
+    """
+    import uvicorn
+
+    from octacam.cameras import CameraSystem
+    from octacam.config import RecordingSettings, load_config_dir
+    from octacam.controller import RecordingController
+    from octacam.plugins.base import PluginManager
+    from octacam.web.app import create_app
+
+    running = []
+
+    def serve(
+        serials=("FAKE-0", "FAKE-1"), *, config="", port=0, plugins=(), **settings
+    ):
+        config_dir = tmp_path / "-".join(serials)
+        config_dir.mkdir(exist_ok=True)
+        if not (config_dir / "octacam_config.toml").exists():
+            names = "".join(
+                f'[[cameras]]\nserial_number = "{s}"\nname = "{s}-name"\n'
+                for s in serials
+            )
+            (config_dir / "octacam_config.toml").write_text(
+                f'backend = "fake"\n{config}\n{names}'
+            )
+        config = load_config_dir(config_dir)
+        system = CameraSystem.for_config(config, config_dir)
+        values = {"fps": 50.0, "duration_s": 60.0, "save_dir": str(tmp_path / "001")}
+        controller = RecordingController(
+            system,
+            RecordingSettings(**{**values, **settings}),
+            PluginManager(list(plugins)),
+            config_dir=config_dir,
+        )
+        controller.start_preview()
+        app = create_app(controller, config)
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                port=port,
+                log_level="warning",
+                ws="websockets-sansio",
+                timeout_graceful_shutdown=2,
+            )
+        )
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        wait_until(lambda: server.started, timeout=10)
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        def stop():
+            if server.should_exit:
+                return
+            server.should_exit = True
+            thread.join(10)
+            controller.close()
+
+        rig = types.SimpleNamespace(
+            url=f"http://127.0.0.1:{port}",
+            port=port,
+            controller=controller,
+            app=app,
+            config_dir=config_dir,
+            save_dir=Path(controller.get_settings().save_dir),
+            stop=stop,
+        )
+        running.append(rig)
+        return rig
+
+    yield serve
+    for rig in running:
+        rig.stop()
+
+
+def _open(browser, rig) -> Page:
+    """The rig's page, connected, with its tiles."""
+    page = browser.new_page()
+    page.goto(f"{rig.url}/", wait_until="domcontentloaded")
+    page.wait_for_selector("#conn-state.online")
+    page.wait_for_selector("#grid .tile")
+    return page
+
+
+def _shown_rotation(page: Page, index: int = 0) -> str:
+    return page.evaluate(
+        "(i) => document.querySelectorAll('#grid canvas')[i].style.transform"
+        ".match(/rotate\\((-?\\d+)deg/)[1]",
+        index,
+    )
+
+
+def _wait_for_rotation(page: Page, deg: int) -> None:
+    page.wait_for_function(
+        "(deg) => document.querySelector('#grid canvas').style.transform"
+        ".includes(`rotate(${deg}deg)`)",
+        arg=deg,
+    )
+
+
+def _click(page: Page, selector: str) -> None:
+    """Click a control in a tab that need not be the open one."""
+    page.eval_on_selector(selector, "e => e.click()")
+
+
+def test_a_rotation_is_the_servers_in_every_browser_and_is_said_to_be_unsaved(
+    live, browser
+):
+    """Recordings bake in the server's rotation: every page must show that one."""
+    rig = live()
+    one, two = _open(browser, rig), _open(browser, rig)
+    assert one.eval_on_selector("#unsaved-note", "e => e.offsetParent === null")
+
+    _click(one, "#rotate-cw")
+    _wait_for_rotation(two, 90)  # the other browser
+    assert "FAKE-0-name" in one.text_content("#unsaved-note")
+    one.reload()
+    one.wait_for_selector("#grid .tile")
+    _wait_for_rotation(one, 90)  # and this one, after a reload
+    assert rig.controller.camera_system.cameras[0].display_transform.rotation_deg == 90
+
+    # Reset goes back to the config's, which a save makes this one.
+    one.click("#save-config-btn")
+    one.click("#save-confirm")
+    for page in (one, two):
+        page.wait_for_selector("#unsaved-note", state="hidden")
+    _click(two, "#rotate-cw")
+    _wait_for_rotation(one, 180)
+    _click(two, "#view-reset")
+    _wait_for_rotation(one, 90)
+    for page in (one, two):
+        page.close()
+
+
+def test_a_rotation_during_a_take_is_refused_on_screen_too(live, browser):
+    """The running video cannot have it, and the page must not show it, nor carry
+    it on screen only into the next take.
+    """
+    rig = live()
+    page = _open(browser, rig)
+    page.click("#record-button")
+    page.wait_for_function(
+        "() => document.getElementById('record-button').textContent"
+        " === 'Stop recording'"
+    )
+    _click(page, "[data-tab=view]")
+    assert page.is_disabled("#rotate-cw")
+    assert page.is_visible("#view-locked")
+    page.keyboard.press("r")  # the shortcut does not go through the button
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent"
+        ".includes('part of its video')"
+    )
+    assert _shown_rotation(page) == "0"
+
+    rig.controller.stop_recording()
+    page.wait_for_function("() => !document.getElementById('rotate-cw').disabled")
+    page.keyboard.press("r")
+    _wait_for_rotation(page, 90)
+    wait_until(
+        lambda: (
+            rig.controller.camera_system.cameras[0].display_transform.rotation_deg == 90
+        )
+    )
+    page.close()
+
+
+def test_a_refused_rotation_goes_back_to_the_servers(live, browser, monkeypatch):
+    # A take another browser just started: this page does not know yet.
+    rig = live()
+    page = _open(browser, rig)
+
+    def refuse(*args):
+        raise RuntimeError("Camera transforms are locked while recording")
+
+    monkeypatch.setattr(rig.controller, "set_camera_transform", refuse)
+    _click(page, "#rotate-cw")
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent.includes('are locked')"
+    )
+    _wait_for_rotation(page, 0)
+    page.close()
+
+
+def test_a_page_left_open_reloads_for_another_octacam_run(live, browser):
+    """Its camera names, layout and light program are the old run's: a Save or an
+    edit would put them into the new run's config.
+    """
+    first = live()
+    page = _open(browser, first)
+    dialogs = []
+    page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+    page.click("#record-button")  # so that leaving the page would ask
+    page.wait_for_function(
+        "() => document.getElementById('record-button').textContent"
+        " === 'Stop recording'"
+    )
+    first.stop()
+    page.wait_for_selector("#banner:not(.hidden)")
+
+    second = live(("FAKE-1",), port=first.port)
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('#grid .tile-name')]
+            .map((e) => e.textContent).join() === 'FAKE-1-name'""",
+        timeout=15000,
+    )
+    assert page.get_attribute("#version", "title") == str(second.config_dir)
+    assert dialogs == []
+    page.close()
+
+
+def _light_mode(page: Page, channel: int = 1) -> str:
+    return page.eval_on_selector_all(
+        ".tb-light-mode", "(els, i) => els[i].value", channel - 1
+    )
+
+
+def _set_light_mode(page: Page, mode: str, channel: int = 1) -> None:
+    page.locator(".tb-light-mode").nth(channel - 1).select_option(mode)
+
+
+def _wait_for_light_mode(page: Page, mode: str, channel: int = 1) -> None:
+    page.wait_for_function(
+        "([i, mode]) => document.querySelectorAll('.tb-light-mode')[i].value === mode",
+        arg=[channel - 1, mode],
+    )
+
+
+def test_every_browser_shows_and_records_the_servers_light_program(live, browser):
+    """An edit in one page shows in the other; opening or redrawing a page edits
+    nothing; and a take arms that program whichever page starts it.
+    """
+    from test_triggerbox_plugin import _arms, _last_arm, _plugin_with_fake
+
+    plugin, link = _plugin_with_fake(
+        lights=[{"channel": 1, "mode": "strobe", "duty_percent": 30}]
+    )
+    rig = live(plugins=[plugin])
+    one, two = _open(browser, rig), _open(browser, rig)
+    for page in (one, two):
+        _click(page, "[data-tab=triggerbox]")  # a redraw
+    _set_light_mode(one, "off")
+    _wait_for_light_mode(two, "off")
+
+    # Two redraws in the page that did not make the edit, then another edit there.
+    two.set_viewport_size({"width": 900, "height": 700})
+    _click(two, "[data-tab=record]")
+    _click(two, "[data-tab=triggerbox]")
+    _set_light_mode(two, "continuous", channel=2)
+    _wait_for_light_mode(one, "continuous", channel=2)
+    assert _light_mode(one) == _light_mode(two) == "off"
+    assert plugin.status()["spec_rev"] == 2
+
+    # Started within the edit's debounce, from the page that made it.
+    _set_light_mode(one, "continuous", channel=3)
+    _click(one, "#record-button")
+    wait_until(lambda: _arms(link), timeout=10)
+    armed = {channel for channel, *_ in _last_arm(link)["lights"]}
+    assert len(armed) == 2 and _light_mode(two) == "off"
+    assert [lt["mode"] for lt in plugin.status()["lights"]] == [
+        "off",
+        "continuous",
+        "continuous",
+    ]
+    for page in (one, two):
+        page.close()
+
+
+def test_a_light_edit_the_server_does_not_take_is_undone_and_holds_the_start(
+    live, browser, monkeypatch
+):
+    from test_triggerbox_plugin import _plugin_with_fake
+
+    plugin, _link = _plugin_with_fake(lights=[{"channel": 1, "mode": "off"}])
+    rig = live(plugins=[plugin])
+    page = _open(browser, rig)
+    page.route("**/api/triggerbox/spec", lambda route: route.fulfill(status=500))
+    _click(page, "[data-tab=triggerbox]")
+    _set_light_mode(page, "continuous")
+    _click(page, "#record-button")
+    _wait_for_light_mode(page, "off")
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent.includes('Start cancel')"
+    )
+    assert rig.controller.state == "preview"
+    page.close()
+
+
+def test_typing_a_light_value_is_not_interrupted_by_another_browsers_edit(
+    live, browser
+):
+    from test_triggerbox_plugin import _plugin_with_fake
+
+    plugin, _link = _plugin_with_fake(
+        lights=[{"channel": 1, "mode": "strobe", "duty_percent": 30}]
+    )
+    rig = live(plugins=[plugin])
+    page = _open(browser, rig)
+    _click(page, "[data-tab=triggerbox]")
+    page.focus(".tb-l-duty")
+    spec = {**plugin.status(), "fps": 50}
+    plugin.set_spec({**spec, "lights": [{"channel": 1, "mode": "continuous"}]})
+    page.wait_for_timeout(300)
+    assert page.evaluate("() => document.activeElement.className") == "tb-l-duty"
+    page.evaluate("() => document.activeElement.blur()")
+    _wait_for_light_mode(page, "continuous")
+    page.close()
+
+
+def test_a_take_started_from_a_light_field_arms_what_the_server_holds(live, browser):
+    from test_triggerbox_plugin import _arms, _last_arm, _plugin_with_fake
+
+    plugin, link = _plugin_with_fake(
+        lights=[
+            {"channel": 1, "mode": "strobe", "duty_percent": 30},
+            {"channel": 2, "mode": "strobe", "duty_percent": 30},
+        ]
+    )
+    rig = live(plugins=[plugin])
+    page = _open(browser, rig)
+    _click(page, "[data-tab=triggerbox]")
+    page.focus(".tb-l-duty")
+    status = plugin.status()
+    off = [status["lights"][0], {**status["lights"][1], "mode": "off"}]
+    plugin.set_spec({**status, "fps": 50, "lights": off})  # another browser's edit
+    page.wait_for_timeout(300)
+    assert _light_mode(page, 2) == "strobe"  # held back while the field is in use
+    page.keyboard.press("Control+Enter")
+    wait_until(lambda: _arms(link), timeout=10)
+    assert len(_last_arm(link)["lights"]) == 1
+    assert _light_mode(page, 2) == "off"
+    page.close()
+
+
+def test_a_light_edit_does_not_undo_another_browsers(live, browser):
+    from test_triggerbox_plugin import _plugin_with_fake
+
+    plugin, _link = _plugin_with_fake(
+        lights=[
+            {"channel": 1, "mode": "strobe", "duty_percent": 30},
+            {"channel": 2, "mode": "strobe", "duty_percent": 30},
+        ]
+    )
+    rig = live(plugins=[plugin])
+    page = _open(browser, rig)
+    _click(page, "[data-tab=triggerbox]")
+    page.focus(".tb-l-duty")
+    status = plugin.status()
+    off = [status["lights"][0], {**status["lights"][1], "mode": "off"}]
+    plugin.set_spec({**status, "lights": off})
+    page.wait_for_timeout(300)
+    page.locator(".tb-l-duty").first.fill("35")
+    page.keyboard.press("Enter")
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent"
+        ".includes('Another browser')"
+    )
+    _wait_for_light_mode(page, "off", channel=2)
+    # Made again, on what the other browser set, it is taken; and so is the next one.
+    for duty in (35.0, 40.0):
+        page.locator(".tb-l-duty").first.fill(str(duty))
+        page.keyboard.press("Enter")
+        wait_until(
+            lambda duty=duty: plugin.status()["lights"][0]["duty_percent"] == duty
+        )
+    assert plugin.status()["lights"][1]["mode"] == "off"
+    page.close()
+
+
+def test_holding_the_record_shortcut_starts_one_take(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    page.keyboard.down("Control")
+    page.keyboard.down("Enter")
+    wait_until(lambda: rig.controller.state == "recording", timeout=10)
+    for _ in range(10):
+        page.keyboard.down("Enter")  # the system repeats a held key
+        page.wait_for_timeout(30)
+    assert rig.controller.state == "recording"
+    page.keyboard.up("Enter")
+    page.keyboard.up("Control")
+    page.close()
+
+
+def test_a_field_with_the_focus_shows_what_another_browser_set(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    page.locator("#fps").fill("60")
+    page.keyboard.press("Enter")  # commits, and keeps the focus
+    wait_until(lambda: rig.controller.get_settings().fps == 60)
+    settings = f"{rig.url}/api/settings"
+    page.request.put(settings, data={"fps": 20.0})  # another browser
+    page.wait_for_function("() => document.getElementById('fps').value === '20'")
+    assert page.evaluate("() => document.activeElement.id") == "fps"
+    # But not over an edit that is being typed.
+    page.keyboard.type("5")
+    page.request.put(settings, data={"fps": 30.0})
+    page.wait_for_timeout(300)
+    assert "5" in page.input_value("#fps")
+    page.close()
+
+
+def test_a_take_can_be_aborted_before_its_start_is_answered(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    held = []
+    page.route("**/api/recording/start", lambda route: held.append(route))
+    page.click("#record-button")
+    wait_until(lambda: page.wait_for_timeout(50) or held)
+    assert page.is_disabled("#record-button")  # one start at a time
+    rig.controller.start_recording()  # what the held request does, without its answer
+    page.wait_for_function(
+        "() => ['Abort recording', 'Stop recording'].includes("
+        "document.getElementById('record-button').textContent)"
+    )
+    assert page.is_enabled("#record-button")
+    page.click("#record-button")
+    wait_until(lambda: rig.controller.state == "preview", timeout=15)
+    page.close()
+
+
+def test_a_start_waits_for_a_second_rotation(live, browser):
+    """It is sent once the first one is answered."""
+    rig = live()
+    page = _open(browser, rig)
+
+    def slowly(route):
+        page.wait_for_timeout(200)
+        route.continue_()
+
+    page.route("**/api/cameras/*/transform", slowly)
+    _click(page, "[data-tab=view]")
+    _click(page, "#rotate-cw")
+    _click(page, "#rotate-cw")
+    _click(page, "#record-button")
+    camera = rig.controller.camera_system.cameras[0]
+    wait_until(
+        lambda: page.wait_for_timeout(50) or rig.controller.recording_active, timeout=15
+    )
+    assert camera.display_transform.rotation_deg == 180
+    page.close()
+
+
+def test_a_readiness_check_that_hangs_holds_one_connection_of_the_page(live, browser):
+    """The browser opens six connections to the server: checks that never answer
+    must leave the ones that Stop needs.
+    """
+    rig = live()
+    page = _open(browser, rig)
+    held = []
+    page.route("**/api/ready*", lambda route: held.append(route))
+    for _ in range(10):
+        page.evaluate("() => document.querySelector('.ready-refresh').click()")
+    page.wait_for_timeout(300)
+    assert len(held) == 1
+    # Given up after a few seconds; then what was asked meanwhile, once.
+    wait_until(lambda: page.wait_for_timeout(100) or len(held) == 2, timeout=10)
+    page.close()
+
+
+def test_the_ready_strip_follows_the_folder_and_leaves_during_a_take(
+    live, browser, tmp_path
+):
+    rig = live()
+    page = _open(browser, rig)
+    page.wait_for_selector("#ready-strip:not([hidden])")
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+    page.evaluate(
+        "(dir) => fetch('/api/settings', {method: 'PUT',"
+        " headers: {'Content-Type': 'application/json'},"
+        " body: JSON.stringify({record_directory: dir})})",
+        str(locked / "x"),
+    )
+    page.wait_for_function(
+        "() => document.getElementById('ready-strip').textContent"
+        ".includes('cannot be created or written')"
+    )
+    # Its details open from the keyboard, and stay focused.
+    page.focus(".ready-summary")
+    page.keyboard.press("Enter")
+    page.wait_for_function(
+        "() => document.activeElement.getAttribute('aria-expanded') === 'true'"
+    )
+    page.evaluate(
+        "(dir) => fetch('/api/settings', {method: 'PUT',"
+        " headers: {'Content-Type': 'application/json'},"
+        " body: JSON.stringify({record_directory: dir})})",
+        str(tmp_path / "ok"),
+    )
+    page.wait_for_function(
+        "() => !document.getElementById('ready-strip').className.includes('--error')"
+    )
+    _click(page, "#record-button")
+    page.wait_for_selector("#ready-strip", state="hidden")
+    wait_until(lambda: rig.controller.state == "recording", timeout=10)
+    rig.controller.stop_recording()
+    page.wait_for_selector("#ready-strip:not([hidden])")
+    page.close()
+
+
+def test_a_take_is_readable_and_stopped_from_any_tab(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    _click(page, "[data-tab=camera]")
+    assert not page.is_visible("#take-bar")
+    page.keyboard.press("Control+Enter")
+    page.wait_for_function(
+        "() => document.getElementById('take-time').textContent.endsWith(' left')"
+    )
+    page.wait_for_function("() => /^0:\\d\\d:\\d\\d left/.test(document.title)")
+    assert page.text_content("#take-state") == "REC"
+    assert page.text_content("#take-live") == "Recording"
+    page.click("#take-stop")
+    page.wait_for_function(
+        "() => document.getElementById('take-state').textContent === 'Saved'"
+    )
+    note = page.text_content("#take-note")
+    (frames,) = set(rig.controller.snapshot()["last_take"]["frames"].values())
+    assert note == f"\N{HORIZONTAL ELLIPSIS}/{'/'.join(rig.save_dir.parts[-3:])}: " + (
+        f"2 cameras, {frames} frames each, all aligned"
+    )
+    assert not page.is_visible("#take-stop") and page.title() == "octacam"
+    page.reload()
+    page.wait_for_selector("#conn-state.online")
+    assert page.text_content("#take-note") == note
+    page.close()
+
+
+def test_a_blank_number_goes_back_to_the_value_in_force(live, browser):
+    rig = live(fps=30.0, duration_s=90.0)
+    page = _open(browser, rig)
+    page.select_option("#duration-unit", "60")
+    for field, shown in (("#fps", "30"), ("#duration-value", "1.5")):
+        page.fill(field, "")
+        page.press(field, "Tab")
+        page.wait_for_function(
+            "([id, v]) => document.querySelector(id).value === v", arg=[field, shown]
+        )
+    page.fill("#fps", "0.05")  # a slow time-lapse is a value like any other
+    page.press("#fps", "Tab")
+    wait_until(lambda: rig.controller.get_settings().fps == 0.05)
+    assert rig.controller.get_settings().duration_s == 90.0
+    page.close()
+
+
+def test_camera_settings_follow_the_lock_of_a_take(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    _click(page, "[data-tab=camera]")
+    page.wait_for_selector(".cam-feat")
+    exposure = "[data-feature=ExposureTime] input"
+    assert page.is_enabled(exposure)
+    # Its name labels it, for a screen reader and for a click.
+    assert page.get_by_label(page.text_content("[data-feature=ExposureTime] label"))
+    page.focus(exposure)
+    page.keyboard.press("Control+Enter")
+    page.wait_for_selector(f"{exposure}:disabled")
+    page.focus("#cam-filter")
+    rig.controller.stop_recording()
+    page.wait_for_selector(f"{exposure}:enabled")
+    assert page.evaluate("() => document.activeElement.id") == "cam-filter"
+
+    page.wait_for_selector("#record-button.start:enabled", state="attached")
+    page.keyboard.press("Control+Enter")
+    page.wait_for_selector(f"{exposure}:disabled")
+    page.click("#grid .tile:nth-child(2) .tile-title")  # drawn during the take
+    page.wait_for_selector(f"{exposure}:disabled")
+    page.click("#take-stop")
+    page.wait_for_selector(f"{exposure}:enabled")
+    page.close()
+
+
+def test_ctrl_enter_commits_the_field_and_starts_with_its_value(live, browser):
+    rig = live(duration_s=60.0)
+    page = _open(browser, rig)
+
+    def late(route):
+        time.sleep(0.3)  # the start would overtake it
+        route.continue_()
+
+    page.route("**/api/settings", late)
+    page.fill("#duration-value", "45")
+    page.keyboard.press("5")  # typed: a tab's shortcut elsewhere
+    page.keyboard.press("Control+Enter")
+    wait_until(lambda: page.wait_for_timeout(50) or rig.controller.recording_active)
+    assert rig.controller.get_settings().duration_s == 455.0
+    page.click("#take-stop")
+    page.wait_for_selector("#record-button.start:enabled")
+
+    # A change that is refused holds the start.
+    page.unroute("**/api/settings")
+    page.route("**/api/settings", lambda route: route.fulfill(status=500))
+    page.fill("#duration-value", "30")
+    page.keyboard.press("Control+Enter")
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent.includes('Start cancel')"
+    )
+    assert not rig.controller.recording_active
+    page.close()
+
+
+def test_shortcuts_work_from_a_checkbox_but_not_from_a_tiles_name(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    page.dblclick("#grid .tile-name")
+    page.wait_for_selector(".tile-name-edit")
+    page.keyboard.press("Control+Enter")  # Enter is the name's
+    page.wait_for_timeout(300)
+    assert rig.controller.state == "preview"
+    page.click("[data-tab=view]")
+    page.focus("#display-cross")
+    page.keyboard.press("1")
+    assert "active" in page.get_attribute("[data-tab=record]", "class")
+    page.close()
+
+
+def test_a_hidden_tab_asks_for_no_frames(stubbed):
+    page = stubbed()
+    page.evaluate(
+        """() => {
+          window.__sent = [];
+          WebSocket.prototype.send = (text) => window.__sent.push(JSON.parse(text));
+          window.__hide = (hidden) => {
+            Object.defineProperty(
+              document, 'hidden', {value: hidden, configurable: true});
+            document.dispatchEvent(new Event('visibilitychange'));
+          };
+        }"""
+    )
+
+    def wanted(hidden: bool) -> list[bool]:
+        page.evaluate("(hidden) => window.__hide(hidden)", hidden)
+        sent = page.evaluate("() => window.__sent.at(-1)")
+        assert sent["type"] == "view"
+        return [view["want"] for view in sent["cameras"].values()]
+
+    assert wanted(True) == [False, False]
+    assert wanted(False) == [True, True]
+
+
+def test_escape_closes_only_the_top_dialog(page):
+    page.evaluate(
+        """async () => {
+          const { el, Modal } = await import('/js/util.js');
+          window.modals = ['lower', 'upper'].map((id) => {
+            const overlay = el('div', 'modal hidden');
+            overlay.id = id;
+            const card = el('div', 'modal-card');
+            card.append(el('button', null, id));
+            overlay.append(card);
+            document.body.append(overlay);
+            const modal = new Modal(overlay);
+            modal.open();
+            return modal;
+          });
+        }"""
+    )
+    shown = "() => window.modals.map((m) => m.isOpen)"
+    page.keyboard.press("Escape")
+    assert page.evaluate(shown) == [True, False]
+    page.keyboard.press("Escape")
+    assert page.evaluate(shown) == [False, False]

@@ -51,6 +51,15 @@ configs/my_rig/
 └── …
 ```
 
+To make one for a new rig (on a machine
+[prepared](installation.md#prepare-the-machine-once) for its cameras), let octacam detect the attached cameras and ask
+for the recording and transfer settings, then check the result:
+
+```bash
+octacam config configs/my_rig    # scaffold: detect cameras, save their parameters
+octacam doctor configs/my_rig    # validate it against the attached cameras
+```
+
 See [configs/](https://github.com/NeLy-EPFL/octacam/tree/main/configs) for
 real examples, and the [Configuration reference](guide/configuration.md) for
 every key.
@@ -92,10 +101,12 @@ You can also pass explicit folders, or use `--last` / `--last session`. See
 
 ## Working remotely
 
-Running octacam on a rig you reach over SSH? Tunnel the GUI to your laptop:
+Running octacam on a rig you reach over SSH? Log in with a tunnel, then start the GUI
+there:
 
 ```bash
-ssh -L 8765:127.0.0.1:8765 <rig-hostname> octacam gui <config_dir>
+ssh -L 8765:127.0.0.1:8765 <rig-hostname>
+octacam gui <config_dir> --port 8765      # on the rig
 # then open http://localhost:8765 in your browser
 ```
 

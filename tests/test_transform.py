@@ -67,3 +67,26 @@ def test_from_scale_rotation_matches_gui_vocabulary():
 def test_dict_roundtrip():
     t = DisplayTransform(180, flip_h=True)
     assert DisplayTransform.from_dict(t.to_dict()) == t
+
+
+def _reference(array, t):
+    """The definition: rotate clockwise, then flip along the screen axes."""
+    out = np.rot90(array, k=-(t.rotation_deg // 90))
+    if t.flip_h:
+        out = np.fliplr(out)
+    if t.flip_v:
+        out = np.flipud(out)
+    return out
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("flip_h", [False, True])
+@pytest.mark.parametrize("flip_v", [False, True])
+def test_every_orientation_matches_rotate_then_flip(rotation, flip_h, flip_v):
+    # A non-square frame, so a swapped axis or a transpose taken for a turn shows.
+    array = np.arange(4 * 6, dtype=np.uint8).reshape(4, 6)
+    t = DisplayTransform(rotation, flip_h, flip_v)
+    out = apply_display_transform(array, t)
+    assert np.array_equal(out, _reference(array, t))
+    assert out.flags["C_CONTIGUOUS"]
+    assert out.shape[::-1] == t.output_size(6, 4)

@@ -1,10 +1,20 @@
 // Record tab: settings inputs, start/stop button state machine, status line.
 
-import { api, clamp, clampInput, el, formatBytes, formatHMS, request, store } from "./util.js";
+import {
+  api,
+  clamp,
+  clampInput,
+  el,
+  formatBytes,
+  formatHMS,
+  request,
+  settingsSaved,
+  store,
+} from "./util.js";
 
 const BUSY_STATES = new Set(["waiting", "recording", "finishing"]);
+const RANK = { error: 0, warning: 1, info: 2 };
 
-// The Advanced-options switch is remembered per browser; off by default.
 // Each collapsible section's open state, per browser: `${SECTION_KEY}<name>`.
 const SECTION_KEY = "octacam.record.section.";
 
@@ -16,6 +26,22 @@ export function splitRecording(relative) {
   if (parts.length !== 3) return null;
   const [experiment, fly, take] = parts;
   return { experiment, fly, take };
+}
+
+// Where a take name keeps its number, as [start, end], or null: the same rule as
+// config.py `increment_take_number` (a longer number is a date, one with a unit
+// such as 250uM a condition).
+export function takeNumber(take) {
+  const patterns = [
+    /^()(\d{3})(?![0-9A-Za-z])/,
+    /^(.*(?<!\d))(\d{3})(?![0-9A-Za-z])/,
+    /^((?:take|trial|run|rec)?[ _-]?)(\d{1,4})$/i,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(take);
+    if (match) return [match[1].length, match[1].length + match[2].length];
+  }
+  return null;
 }
 
 // The next fly: its number +1 (Fly2 -> Fly3, else "<fly>2"), the take's number
@@ -35,8 +61,15 @@ export function nextFly({ experiment, fly, take }) {
       ? alone
       : /()(\d+)/;
   const nextFlyName = /\d/.test(fly) ? bump(fly, flyNumber, (n) => n + 1) : `${fly}2`;
-  const firstTake = /\d/.test(take) ? bump(take, /()(\d+)(?!.*\d)/, () => 1) : take;
-  return { experiment, fly: nextFlyName, take: firstTake };
+  const number = takeNumber(take);
+  if (!number) return { experiment, fly: nextFlyName, take };
+  const [start, end] = number;
+  const first = "1".padStart(end - start, "0");
+  return {
+    experiment,
+    fly: nextFlyName,
+    take: take.slice(0, start) + first + take.slice(end),
+  };
 }
 
 function trimNum(v) {
@@ -44,19 +77,19 @@ function trimNum(v) {
 }
 
 // How each kind of input shows a server value (one of its type) and reads an
-// edit.
+// edit (`current`, the server's value, for a blank number).
 const KINDS = {
   number: {
     accepts: (v) => typeof v === "number",
     show: (input, v) => (input.value = trimNum(v)),
-    read: (input) => clampInput(input),
+    read: (input, current) => clampInput(input, current),
   },
   // Clamped and rounded, and written back: the server rejects a non-integer.
   int: {
     accepts: (v) => typeof v === "number",
     show: (input, v) => (input.value = trimNum(v)),
-    read: (input) => {
-      const v = Math.round(clampInput(input));
+    read: (input, current) => {
+      const v = Math.round(clampInput(input, current));
       input.value = String(v);
       return v;
     },
@@ -123,11 +156,18 @@ export class RecordTab {
     // Skip the bar's width transition once, so a fresh countdown never sweeps
     // backward to its start.
     this.barJump = false;
-    this.lastEvent = null;
+    this.lastEvent = null; // see handleEvent
+    this.worstEvent = null;
+    this.typing = null; // the field holding an edit not committed yet
+    this.takeBegan = null; // the running or last take's start, in the events' time
     this.connected = false;
-    this.requestPending = false;
+    this.pending = new Set(); // the button's requests not answered yet, by _action
 
     this.fields = document.getElementById("record-fields");
+    document.addEventListener("input", (e) => (this.typing = e.target), true);
+    for (const type of ["change", "focusout"]) {
+      document.addEventListener(type, () => (this.typing = null), true);
+    }
     this.durationValue = document.getElementById("duration-value");
     this.durationRow = document.getElementById("duration-row");
     this.durationSyncRow = document.getElementById("duration-sync-row");
@@ -188,7 +228,7 @@ export class RecordTab {
     this._fields = FIELDS.map(([key, id, kind]) => {
       const input = document.getElementById(id);
       input.addEventListener("change", () =>
-        this._put({ [key]: KINDS[kind].read(input) }, [input])
+        this._put({ [key]: KINDS[kind].read(input, this.settings?.[key]) }, [input])
       );
       return { key, input, kind: KINDS[kind] };
     });
@@ -225,7 +265,12 @@ export class RecordTab {
     });
     this.maxNvencSessions.addEventListener("change", () =>
       this._put(
-        { max_nvenc_sessions: KINDS.int.read(this.maxNvencSessions) },
+        {
+          max_nvenc_sessions: KINDS.int.read(
+            this.maxNvencSessions,
+            this.settings?.max_nvenc_sessions ?? this._nvencCaps?.max_sessions
+          ),
+        },
         [this.maxNvencSessions]
       )
     );
@@ -261,11 +306,12 @@ export class RecordTab {
     this.trigger.querySelector('option[value="managed"]').disabled = false;
   }
 
-  // Never overwrite an input the user is editing, unless it is listed in
-  // `force` (the input that originated the change).
+  // Never overwrite an input that holds an edit not committed yet, unless it is
+  // listed in `force` (the input that originated the change). One that only has the
+  // focus shows what another browser set: a start from it would use that.
   applySettings(s, force = []) {
     this.settings = s;
-    const canSet = (input) => force.includes(input) || document.activeElement !== input;
+    const canSet = (input) => force.includes(input) || this.typing !== input;
     // The server may promote external to "managed"; the option must be enabled.
     if (s.trigger_source === "managed") this._enableManagedOption();
     for (const { key, input, kind } of this._fields) {
@@ -345,19 +391,41 @@ export class RecordTab {
 
   applyState(snap) {
     this.state = snap.state;
+    this.takeBegan = snap.take_began ?? null;
     // Settings first: _syncCountdown reads duration_s to size the progress bar.
     if (snap.settings) this.applySettings(snap.settings);
     this._syncCountdown(snap);
-    if (typeof snap.disk_free_bytes === "number") {
-      this.diskFree.textContent = `${formatBytes(snap.disk_free_bytes)} free`;
+    if (snap.disk_free_bytes !== undefined) {
+      const free = snap.disk_free_bytes; // null: the folder does not answer
+      this.diskFree.textContent = free === null ? "free space unknown" : `${formatBytes(free)} free`;
     }
     this.updateControls();
     this.renderStatus();
   }
 
+  // The newest message, except that the worst one since the take began stays until
+  // the next take: "Recording finished" must not hide what went wrong in it. The
+  // page's own remarks (no `id`, and this machine's clock) say nothing of the take.
   handleEvent(evt) {
-    this.lastEvent = evt;
+    const worst = this.trouble();
+    if (evt.id != null && evt.level !== "info" && !(RANK[evt.level] > RANK[worst?.level])) {
+      this.worstEvent = evt;
+    }
+    if (!worst || RANK[evt.level] <= RANK[worst.level]) this.lastEvent = evt;
     this.renderStatus();
+  }
+
+  // The latest take's worst message, or null (takebar.js).
+  trouble() {
+    const evt = this.worstEvent;
+    return evt && this.takeBegan != null && evt.time >= this.takeBegan ? evt : null;
+  }
+
+  // The running take's time in ms: `left`, or `elapsed` when a plugin ends it.
+  clock() {
+    const elapsed =
+      this.elapsedStart != null ? Math.max(0, performance.now() - this.elapsedStart) : null;
+    return { left: this._remainingMs(), elapsed };
   }
 
   setConnected(connected) {
@@ -395,7 +463,13 @@ export class RecordTab {
       btn.classList.add("start");
     }
     btn.disabled =
-      !this.connected || this.state === "finishing" || this.requestPending;
+      !this.connected || this.state === "finishing" || this.pending.has(this._action());
+  }
+
+  // What the button does now. A take that is still being armed can be aborted, though
+  // its start request has no answer yet.
+  _action() {
+    return { waiting: "abort", recording: "stop" }[this.state] || "start";
   }
 
   // A plugin that can end the take itself offers a checkbox in place of the
@@ -474,14 +548,13 @@ export class RecordTab {
   }
 
   renderStatus() {
-    const remaining = this._remainingMs();
+    const { left: remaining, elapsed } = this.clock();
     let text = "";
     let level = "";
     if (this.state === "waiting") {
       text = "Waiting for first trigger...";
     } else if (this.state === "recording") {
-      if (this.elapsedStart != null) {
-        const elapsed = Math.max(0, performance.now() - this.elapsedStart);
+      if (elapsed != null) {
         text = `Recording (${this.endedBy} ends it) \u2014 ${formatHMS(elapsed)} elapsed`;
       } else {
         text =
@@ -541,8 +614,8 @@ export class RecordTab {
   // ------------------------------------------------------ UI -> server
 
   _commitDuration() {
-    const v = clampInput(this.durationValue);
     const factor = Number(this.durationUnit.value) || 1;
+    const v = clampInput(this.durationValue, this.settings?.duration_s / factor);
     this._put({ duration_s: v * factor }, [
       this.durationValue,
       this.durationUnit,
@@ -639,26 +712,27 @@ export class RecordTab {
   }
 
   async _onButton() {
-    if (this.requestPending) return;
-    this.requestPending = true;
+    const action = this._action();
+    if (this.pending.has(action)) return;
+    this.pending.add(action);
     this.updateControls();
     try {
-      if (this.state === "waiting") {
-        await api("POST", "/api/recording/abort");
-      } else if (this.state === "recording") {
-        await api("POST", "/api/recording/stop");
-      } else {
-        await this._start();
-      }
+      if (action === "start") await this._start();
+      else await api("POST", `/api/recording/${action}`);
     } catch {
       this.notify("error", "Request failed: server unreachable");
     } finally {
-      this.requestPending = false;
+      this.pending.delete(action);
       this.updateControls();
     }
   }
 
   async _start() {
+    // A field left by this click or shortcut commits now: the take is to use it.
+    if (!(await settingsSaved())) {
+      this.notify("error", "Start cancelled: the last change was not taken");
+      return;
+    }
     // Recording alongside a still-running processing step (a grid encode,
     // a transfer) shares the workstation with it: ask first.
     const busy = this.backgroundJobWarning?.();
@@ -676,11 +750,12 @@ export class RecordTab {
     const pluginParams = this.getPluginParams?.() ?? {};
     if (Object.keys(pluginParams).length) body.plugin_params = pluginParams;
     let r = await api("POST", "/api/recording/start", body);
-    if (r.status === 409 && r.data?.status === "needs_confirm") {
+    // Asked again when another browser changed the folder meanwhile.
+    while (r.status === 409 && r.data?.status === "needs_confirm") {
       if (!window.confirm(r.data.message)) return;
       r = await api("POST", "/api/recording/start", {
         ...body,
-        confirm_overwrite: true,
+        confirm_overwrite: r.data.save_dir,
       });
     }
     if (!r.ok) {

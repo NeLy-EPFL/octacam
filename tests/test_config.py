@@ -1,4 +1,5 @@
 import dataclasses
+import datetime
 import logging
 import os
 import time
@@ -8,6 +9,7 @@ from typing import get_args
 import pytest
 
 from octacam.config import (
+    ConfigError,
     GuiConfig,
     OctacamConfig,
     RecordConfig,
@@ -18,9 +20,10 @@ from octacam.config import (
     TransferConfig,
     compose_save_dir,
     duration_to_seconds,
-    increment_trailing_number,
+    increment_take_number,
     load_config_dir,
     normalize_dir,
+    outdated_date,
     parse_config,
     resolve_save_path,
     safe_segment,
@@ -99,12 +102,67 @@ def test_normalize_dir():
     assert normalize_dir("a\\b").endswith("/a/b")
 
 
-def test_increment_trailing_number():
-    assert increment_trailing_number("/data/001-bhv") == "/data/002-bhv"
-    assert increment_trailing_number("/d/240101_/Fly1/009") == "/d/240101_/Fly1/010"
-    assert increment_trailing_number("/data/run007/trial003") == "/data/run007/trial004"
-    assert increment_trailing_number("/data/999") == "/data/1000"
-    assert increment_trailing_number("/data/no-number") == "/data/no-number"
+def test_increment_take_number():
+    assert increment_take_number("/data/001-bhv") == "/data/002-bhv"
+    assert increment_take_number("/d/240101_/Fly1/009") == "/d/240101_/Fly1/010"
+    assert increment_take_number("/data/run007/trial003") == "/data/run007/trial004"
+    assert increment_take_number("/data/001_30deg") == "/data/002_30deg"
+    assert increment_take_number("/data/999") == "/data/1000"
+    assert increment_take_number("/data/1000") == "/data/1001"
+    assert increment_take_number("Fly10/12") == "Fly10/13"
+    assert increment_take_number("Fly1/trial2") == "Fly1/trial3"
+    # The number next to a unit or a genotype is a condition, not the take.
+    assert increment_take_number("Fly1/001_250uM") == "Fly1/002_250uM"
+    assert increment_take_number("Fly1/100Hz_004") == "Fly1/100Hz_005"
+    assert increment_take_number("Fly1/001-w1118") == "Fly1/002-w1118"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/data/no-number",
+        "261110/Fly1/anti-reflectionV1",
+        "PAMs-3456/Fly1",
+        "exp007/Fly1",
+        "data/261226",
+        "/home/u123/data",
+        "261226/Fly1/250uM",
+    ],
+)
+def test_a_date_fly_or_genotype_is_never_counted_up(path):
+    assert increment_take_number(path) == path
+
+
+def test_next_take_of_a_name_without_a_number():
+    # On the rig, "261110/Fly1/anti-reflectionV1" was followed by "261111/...".
+    settings = RecordingSettings(
+        record_directory="/data", relative_directory="261110/Fly1/anti-reflectionV1"
+    )
+    second = settings.next_take()
+    assert second.relative_directory == "261110/Fly1/anti-reflectionV1_002"
+    assert second.save_dir == "/data/261110/Fly1/anti-reflectionV1_002"
+    third = second.next_take()
+    assert third.relative_directory == "261110/Fly1/anti-reflectionV1_003"
+
+
+def test_next_take_of_a_folder_inside_the_take():
+    settings = RecordingSettings(
+        record_directory="/data/001", relative_directory="261226/Fly1/001/behavior"
+    )
+    assert settings.next_take().save_dir == "/data/001/261226/Fly1/002/behavior"
+    # Not below another folder: then it is an experiment's name.
+    settings = dataclasses.replace(settings, relative_directory="123/Fly1")
+    assert settings.next_take().relative_directory == "123/Fly1_002"
+
+
+def test_outdated_date_is_only_a_date_since_the_launch():
+    launched, today = datetime.date(2026, 12, 10), datetime.date(2026, 12, 11)
+    assert outdated_date("261210_CsChrimson/004", launched, today) == "261210"
+    assert outdated_date("20261210/Fly1/001", launched, today) == "20261210"
+    assert outdated_date("261210/Fly1/001", launched, launched) == ""
+    assert outdated_date("261211/Fly1/001", launched, today) == ""
+    # An older date was typed on purpose.
+    assert outdated_date("261103_redo/Fly1/001", launched, today) == ""
 
 
 def test_duplicate_serial_skipped(tmp_path):
@@ -334,6 +392,20 @@ def test_backend_names_match_the_registry():
     assert _BACKENDS == ("auto", *registry.BACKENDS)
 
 
+def test_a_config_that_is_not_utf8_is_a_config_error(tmp_path):
+    path = tmp_path / "octacam_config.toml"
+    path.write_bytes(b'[record]\nuser = "\xe9"\n')
+    with pytest.raises(ConfigError, match=str(path)):
+        parse_config(path)
+
+
+def test_transcode_jobs_is_at_least_one(tmp_path):
+    path = tmp_path / "octacam_config.toml"
+    assert parse_config(path).transcode.jobs == 2
+    path.write_text("[transcode]\njobs = 0\n")
+    assert parse_config(path).transcode.jobs == 1
+
+
 def test_transfer_checksum_defaults_true(tmp_path):
     (tmp_path / "octacam_config.toml").write_text(
         '[transfer]\ndirectory = "/mnt/store"\n'
@@ -536,7 +608,9 @@ def test_from_config_takes_the_config_as_it_loads(monkeypatch):
             save_timestamps=True,
         ),
         transcode=TranscodeConfig(ffmpeg_params="-c:v libx265"),
-        transfer=TransferConfig(directory="/store", checksum=False),
+        transfer=TransferConfig(
+            directory="/store", checksum=False, delete_after_transfer=True
+        ),
     )
     year = time.strftime("%Y", moment)
     assert dataclasses.asdict(RecordingSettings.from_config(config)) == {
@@ -557,6 +631,7 @@ def test_from_config_takes_the_config_as_it_loads(monkeypatch):
         "transcode_ffmpeg_params": "-c:v libx265",
         "transfer_directory": "/store",
         "transfer_checksum": False,
+        "transfer_delete": True,
         "user": "",  # chosen at launch, never from the config itself
     }
     # The fps override applies before a frame-count duration converts.
@@ -716,9 +791,85 @@ def test_apply_overrides_reads_values_as_toml_typed_by_their_key():
     assert apply_overrides(config, ["record.fps=none"]).record.fps == 100.0
     for bad, says in [
         ("record.fps=fast", "record.fps"),
+        ("record.fps=0", "record.fps"),
+        ("record.duration=-1", "record.duration"),
         ("record.fsp=1", "did you mean 'record.fps'"),
         ("record=1", "is a table"),
         ("backend=nikon", "backend"),
     ]:
         with pytest.raises(ConfigError, match=says):
             apply_overrides(config, [bad])
+
+
+def test_a_misspelled_key_is_named_with_the_key_it_meant(tmp_path, caplog):
+    # An unknown key leaves its setting at the default: say so, once per key.
+    (tmp_path / "octacam_config.toml").write_text(
+        "backend = 'fake'\nbakend = 'fake'\n"
+        "[record]\nfsp = 200\n"
+        "[[cameras]]\nserial_number = '1'\nrotation = 90\n"
+        "[[visualization]]\nlayout = [['1']]\nmax_witdh = 640\n"
+        "[[plugins]]\nname = 'triggerbox'\noption = {}\n"
+        "[users.TL]\nname = 'T'\ntransfer_dir = '/x'\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="octacam"):
+        config = load_config_dir(tmp_path)
+    assert config.record.fps == 100.0
+    assert caplog.messages == [
+        'Ignoring unknown key "bakend" in octacam config (did you mean "backend"?)',
+        'Ignoring unknown key "fsp" in [record] (did you mean "fps"?)',
+        (
+            'Ignoring unknown key "max_witdh" in "visualization" entry 1 '
+            '(did you mean "max_width"?)'
+        ),
+        (
+            'Ignoring unknown key "option" in plugin "triggerbox" '
+            '(did you mean "options"?)'
+        ),
+        (
+            'Ignoring unknown key "transfer_dir" in [users.TL] '
+            '(did you mean "transfer_directory"?)'
+        ),
+        (
+            'Ignoring unknown key "rotation" in "cameras" entry 1 '
+            '(did you mean "rotation_deg"?)'
+        ),
+    ]
+
+
+def test_keys_an_older_octacam_read_are_ignored_quietly(tmp_path, caplog):
+    # Old rig configs and recordings' snapshots carry them; they are no typo.
+    (tmp_path / "octacam_config.toml").write_text(
+        "[record]\nexperimenter = 'TL'\n"
+        "[gui]\nfps_default = 100.0\n"
+        "[transcode]\ncrf = 18\n"
+        "[transfer.twophoton]\nsource = '/share'\n"
+        "[nas]\npath = '/nas'\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="octacam"):
+        load_config_dir(tmp_path)
+    assert caplog.messages == []
+
+
+def test_a_rate_or_duration_that_is_not_positive_falls_back(tmp_path, caplog):
+    # fps = 0 recorded "at 0 fps" and failed every encoder.
+    (tmp_path / "octacam_config.toml").write_text(
+        "[record]\nfps = 0\nduration = -5\n[gui]\ndisplay_refresh_interval_ms = 0\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="octacam"):
+        config = load_config_dir(tmp_path)
+    assert (config.record.fps, config.record.duration) == (100.0, 5.0)
+    assert config.gui.display_refresh_interval_ms == 33
+    assert 'Ignoring invalid "fps" in [record] (Input should be greater than 0)' in (
+        caplog.text
+    )
+
+
+def test_doctor_collects_the_config_warnings_instead_of_logging_them(tmp_path, caplog):
+    from octacam.config import captured_warnings
+
+    (tmp_path / "octacam_config.toml").write_text("[record]\nfsp = 1\n")
+    with caplog.at_level(logging.WARNING, logger="octacam"), captured_warnings() as w:
+        load_config_dir(tmp_path)
+        logging.getLogger("octacam").warning("not the config's")
+    assert w == ['Ignoring unknown key "fsp" in [record] (did you mean "fps"?)']
+    assert caplog.messages == ["not the config's"]

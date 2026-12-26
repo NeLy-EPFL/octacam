@@ -5,8 +5,10 @@ options, opening the rig, and the camera enumeration doctor and the wizard read.
 import functools
 import logging
 import os
+import shlex
 import socket
 import sys
+import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -37,6 +39,28 @@ def stderr_console() -> Console:
     return Console(stderr=True)
 
 
+def log_as_job() -> None:
+    """Log as a detached job from here on: each message on one line, however long,
+    with its date and time, in the colors `octacam jobs attach` shows.
+    """
+    from rich.console import Console
+    from rich.logging import RichHandler
+    from rich.text import Text
+
+    class JobLogHandler(RichHandler):
+        def render(self, *, record, traceback, message_renderable):
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.created))
+            level = self.get_level_text(record)
+            return Text.assemble(
+                (when, "log.time"), " ", level, " ", message_renderable
+            )
+
+    # Far wider than any path: the log is a file, and rich would wrap it.
+    console = Console(stderr=True, width=10_000)
+    log.handlers.clear()
+    log.addHandler(JobLogHandler(console=console, markup=False))
+
+
 #: `-v/--verbose`, which every command takes.
 Verbose = Annotated[
     bool,
@@ -56,6 +80,25 @@ User = Annotated[
         show_default=False,
     ),
 ]
+
+
+def positive(value: float | None) -> float | None:
+    """Typer callback: refuse a rate or duration that is not above 0."""
+    if value is not None and value <= 0:
+        raise typer.BadParameter("must be greater than 0")
+    return value
+
+
+def check_backend(name: str | None) -> None:
+    """Exit naming the backends when *name* is not one of them."""
+    from octacam.cameras.registry import BACKENDS, is_auto
+
+    if name and not is_auto(name) and name.strip().lower() not in BACKENDS:
+        raise typer.BadParameter(
+            f"unknown backend {name!r}; expected 'auto' or one of "
+            f"{', '.join(BACKENDS)}",
+            param_hint="'--backend'",
+        )
 
 
 def check_user(config, user: str | None) -> None:
@@ -124,10 +167,22 @@ def with_sets(config: OctacamConfig, sets: list[str] | None) -> OctacamConfig:
         raise typer.BadParameter(str(exc), param_hint="'--set'") from None
 
 
+def _known_plugins(names: list[str] | None) -> list[str] | None:
+    from octacam.plugins import PLUGIN_NAMES, canonical_name
+
+    for name in names or []:
+        if canonical_name(name) not in PLUGIN_NAMES:
+            raise typer.BadParameter(
+                f"unknown plugin {name!r}; expected one of {', '.join(PLUGIN_NAMES)}"
+            )
+    return names
+
+
 EnabledPlugins = Annotated[
     list[str] | None,
     typer.Option(
         "--plugin",
+        callback=_known_plugins,
         help="Enable a plugin (repeatable); adds to the config's `plugins` "
         "(e.g. --plugin flywheel). See `octacam doctor`.",
     ),
@@ -250,15 +305,32 @@ def warn_if_transcoding() -> None:
         return
     if count:
         log.warning(
-            "%d octacam process run%s transcoding on this machine. They pause at "
-            "their next file/folder boundary while these cameras are in use "
-            "\N{EM DASH} "
-            "detached and foreground alike \N{EM DASH} and resume when they are free. "
-            "A file "
-            "already being transcoded finishes first, so capture may be slowed "
-            "briefly. Use `octacam process --ignore-capture` to opt out.",
+            "%d octacam process run%s transcoding on this machine. They pause while "
+            "these cameras are in use \N{EM DASH} detached and foreground alike "
+            "\N{EM DASH} and go on when they are free; only a video encoded on the GPU "
+            "is finished first. Use `octacam process --ignore-capture` to opt out.",
             count,
             " is" if count == 1 else "s are",
+        )
+
+
+def warn_of_interrupted_takes() -> None:
+    """Name (best-effort) the takes octacam died during whose videos wait to be
+    transcoded: no session's `process` hint lists them.
+    """
+    from octacam import session_cache
+
+    try:
+        folders = session_cache.interrupted_folders()
+    except Exception:
+        log.debug("Could not look for interrupted takes", exc_info=True)
+        return
+    for folder in folders:
+        log.warning(
+            "octacam died while recording %s, and what it recorded is not transcoded "
+            "yet. Run: octacam process %s",
+            folder,
+            shlex.quote(str(folder)),
         )
 
 
@@ -267,8 +339,9 @@ def camera_open_error(e: Exception) -> str:
     BackendError or BackendUnavailable).
     """
     from octacam.cameras import BackendUnavailable
+    from octacam.cameras.base import ParameterFileError
 
-    if isinstance(e, BackendUnavailable):
+    if isinstance(e, (BackendUnavailable, ParameterFileError)):
         return str(e)
     return (
         f"Could not open the cameras: {e}. They may already be in use by another "
@@ -276,6 +349,26 @@ def camera_open_error(e: Exception) -> str:
         "can open "
         "them at a time."
     )
+
+
+def rig_in_use(config_dir: Path, holder: str) -> str:
+    """The message for a rig another octacam (process *holder*) has."""
+    return (
+        f"Another octacam (pid {holder}) is already running for this config "
+        f"({config_dir}). Open its GUI in a browser, or stop it first."
+    )
+
+
+def lock_rig(ctx: typer.Context, config_dir: Path) -> None:
+    """Own the rig until the command ends, or exit naming who does: opening its trigger
+    board would cut a take the other one records.
+    """
+    from octacam import locks
+
+    try:
+        ctx.with_resource(locks.instance_lock(config_dir))
+    except locks.RigInUse as e:
+        sys.exit(rig_in_use(config_dir, e.holder))
 
 
 def open_rig(

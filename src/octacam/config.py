@@ -8,6 +8,7 @@ run the wrong rig. The live settings are strict instead:
 `RecordingSettings.updated` rejects a bad value.
 """
 
+import contextlib
 import dataclasses
 import datetime
 import difflib
@@ -19,7 +20,7 @@ import time
 import tomllib
 import types
 import typing
-from collections.abc import Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple
@@ -118,11 +119,11 @@ class CameraConfig(BaseModel):
 class RecordConfig(BaseModel):
     """The `[record]` section: how and where recordings are captured.
     `directory`/`relative_directory` take strftime `%`-codes, expanded at
-    record start (`resolve_save_path`).
+    launch (`resolve_save_path`).
     """
 
-    fps: float = 100.0
-    duration: float = 5.0
+    fps: PositiveFloat = 100.0
+    duration: PositiveFloat = 5.0
     duration_unit: DurationUnit = "seconds"
     trigger_source: TriggerSource = "software"
     preview_trigger_source: PreviewTriggerSource = "auto"
@@ -145,9 +146,14 @@ class RecordConfig(BaseModel):
 
 
 class TranscodeConfig(BaseModel):
-    """The `[transcode]` section: encoder args for `octacam process`."""
+    """The `[transcode]` section: encoder args for `octacam process`, and how many
+    videos it encodes at once. One x264 encode at a slow preset leaves most of a
+    many-core machine idle: on 32 threads two together finished 1.3 to 1.7 times
+    as much.
+    """
 
     ffmpeg_params: _ScalarFfmpegArgs = DEFAULT_TRANSCODE_FFMPEG_PARAMS
+    jobs: Annotated[int, _at_least(1)] = 2
 
 
 class VisualizationConfig(BaseModel):
@@ -206,7 +212,8 @@ class TransferConfig(BaseModel):
 class GuiConfig(BaseModel):
     """The `[gui]` section: pure web-UI render settings (rig-tunable)."""
 
-    display_refresh_interval_ms: int = 33
+    # At least 1 ms: 0 would spin the preview loop.
+    display_refresh_interval_ms: Annotated[int, Field(ge=1)] = 33
     # The rig's default theme; a browser's own choice overrides it.
     theme: Literal["dark", "light"] = "dark"
 
@@ -253,11 +260,20 @@ class OctacamConfig(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Save paths (resolved at record start)
+# Save paths (resolved at launch)
 # ---------------------------------------------------------------------------
 
 _DURATION_UNIT_SECONDS = {"seconds": 1.0, "minutes": 60.0, "hours": 3600.0}
-_TRAILING_NUMBER_RE = re.compile(r"\d{3}")
+# Where a take name keeps its number, first match wins. A longer number is a date
+# and one with a unit (250uM) is a condition. record.js `takeNumber` is the same rule.
+_TAKE_NUMBER_RES = (
+    re.compile(r"^(\d{3})(?![0-9A-Za-z])"),
+    re.compile(r"(?<!\d)(\d{3})(?![0-9A-Za-z])(?!.*(?<!\d)\d{3}(?![0-9A-Za-z]))"),
+    re.compile(r"^(?:take|trial|run|rec)?[ _-]?(\d{1,4})$", re.IGNORECASE),
+)
+
+# How many recorded takes a launch counts past before it gives up on a free one.
+MAX_TAKES_SKIPPED = 10_000
 
 
 def duration_to_seconds(duration: float, unit: str, fps: float) -> float:
@@ -290,18 +306,59 @@ def compose_save_dir(base: str, relative: str) -> str:
     return normalize_dir(os.path.join(base, relative) if relative else base)
 
 
-def increment_trailing_number(text: str) -> str:
-    """Increment the last 3-digit group: 001-bhv -> 002-bhv (else unchanged)."""
-    matches = list(_TRAILING_NUMBER_RE.finditer(text))
-    if not matches:
-        return text
-    last = matches[-1]
-    return f"{text[: last.start()]}{int(last.group()) + 1:03d}{text[last.end() :]}"
+def increment_take_number(path: str) -> str:
+    """Count up the take number in the last component of `path` (001-bhv ->
+    002-bhv, trial2 -> trial3). Without one, `path` is returned unchanged: the
+    date, the fly and the experiment are labels, never counters.
+    """
+    head, sep, take = path.rstrip("/").rpartition("/")
+    for pattern in _TAKE_NUMBER_RES:
+        if match := pattern.search(take):
+            start, end = match.span(1)
+            number = str(int(match[1]) + 1).zfill(end - start)
+            return f"{head}{sep}{take[:start]}{number}{take[end:]}"
+    return path
 
 
-def resolve_dir_template(template: str) -> str:
-    """Resolve a directory template (strftime `%`-codes) to an absolute path."""
-    return normalize_dir(_apply_template(template, time.localtime()))
+def next_take_name(relative: str) -> str:
+    """The folder name of the take after `relative`: its take number counted up, or
+    `_002` appended to a take name without one.
+    """
+    following = increment_take_number(relative)
+    if following != relative:
+        return following
+    # Fly1/001/behavior: the folder above is the take.
+    above, _, name = relative.rstrip("/ ").rpartition("/")
+    if re.search(r"/\d{3}$", above):
+        return f"{increment_take_number(above)}/{name}"
+    return f"{relative.rstrip('/ ')}_002"
+
+
+def outdated_date(path: str, launched: datetime.date, today: datetime.date) -> str:
+    """The date code (260131 or 20260131) in `path` that was right when octacam was
+    launched but is over by `today`; "" for none, or for an older date, which was
+    chosen on purpose.
+    """
+    for code in re.findall(r"(?<!\d)(?:\d{6}|\d{8})(?!\d)", path):
+        form = "%y%m%d" if len(code) == 6 else "%Y%m%d"
+        if launched.strftime(form) <= code < today.strftime(form):
+            return code
+    return ""
+
+
+def resolve_dir_template(template: str, when: time.struct_time | None = None) -> str:
+    """Resolve a directory template (strftime `%`-codes, as of *when*, by default
+    now) to an absolute path.
+    """
+    return normalize_dir(_apply_template(template, when or time.localtime()))
+
+
+def is_beneath(relative: str) -> bool:
+    """Whether the path *relative* stays inside the folder it is joined to: it is
+    not absolute and has no `..`.
+    """
+    path = Path(relative)
+    return not path.is_absolute() and ".." not in path.parts
 
 
 class SavePath(NamedTuple):
@@ -356,6 +413,9 @@ class RecordingSettings:
     transcode_ffmpeg_params: FfmpegArgs = DEFAULT_TRANSCODE_FFMPEG_PARAMS
     transfer_directory: str = ""
     transfer_checksum: bool = True
+    # Carried so that a `--set` at launch reaches the recording's config snapshot,
+    # which `octacam process` reads; the GUI has no control for it.
+    transfer_delete: bool = False
     # Who records (a `[users]` key; "" for none), noted in each summary.
     user: str = ""
 
@@ -388,6 +448,7 @@ class RecordingSettings:
             transcode_ffmpeg_params=config.transcode.ffmpeg_params,
             transfer_directory=transfer.directory if transfer else "",
             transfer_checksum=transfer.checksum if transfer else True,
+            transfer_delete=transfer.delete_after_transfer if transfer else False,
         )
 
     def record_config_values(self) -> dict:
@@ -458,18 +519,32 @@ class RecordingSettings:
         )
 
     def next_take(self) -> RecordingSettings:
-        """The next recording's folder: the relative part's trailing number
-        bumped, else save_dir's.
+        """The next recording's folder: the relative part's next take
+        (`next_take_name`). Without a relative part, save_dir's own take number
+        counted up, if it has one.
         """
-        if not self.relative_directory.strip():
+        relative = self.relative_directory
+        if not relative.strip():
             return dataclasses.replace(
-                self, save_dir=increment_trailing_number(self.save_dir)
+                self, save_dir=increment_take_number(self.save_dir)
             )
-        new = dataclasses.replace(
-            self, relative_directory=increment_trailing_number(self.relative_directory)
-        )
+        new = dataclasses.replace(self, relative_directory=next_take_name(relative))
         new.save_dir = new._composed_save_dir()
         return new
+
+    def first_free_take(self, taken: Callable[[Path], bool]) -> RecordingSettings:
+        """These settings, moved on to the first take whose folder is not `taken`;
+        unchanged when the folder has no number to count up.
+        """
+        settings = self
+        for _ in range(MAX_TAKES_SKIPPED):
+            if not taken(Path(settings.save_dir)):
+                return settings
+            following = settings.next_take()
+            if following.save_dir == settings.save_dir:
+                break
+            settings = following
+        return self
 
     def _composed_save_dir(self) -> str:
         # A live edit and the next take join the relative part stripped; the
@@ -478,10 +553,11 @@ class RecordingSettings:
 
     def relative_save_dir(self) -> str:
         """The recording folder relative to the base directory: the explicit
-        `relative_directory`, else save_dir relative to the base, else (no
-        base, or a folder outside it such as an --output override) its name.
+        `relative_directory` (unless it leads out of the base), else save_dir
+        relative to the base, else (no base, or a folder outside it such as an
+        --output override) its name.
         """
-        if self.relative_directory.strip():
+        if self.relative_directory.strip() and is_beneath(self.relative_directory):
             return self.relative_directory
         if self.record_directory:
             try:
@@ -502,6 +578,60 @@ _SETTINGS_FIELDS = frozenset(f.name for f in dataclasses.fields(RecordingSetting
 # ---------------------------------------------------------------------------
 
 
+# Keys an older octacam read and this one ignores, by table ("" is the top
+# level). Old rig configs and recordings' config snapshots still carry them, and
+# they are not the typo `warn_unknown_keys` is there to catch.
+_RETIRED_KEYS: dict[str, frozenset[str]] = {
+    "": frozenset({"expected_cols", "grid", "layout", "nas"}),
+    "record": frozenset(
+        {"experiment", "experimenter", "subject_number", "trial_number"}
+    ),
+    "transcode": frozenset({"crf", "format", "pix_fmt", "preset"}),
+    "gui": frozenset(
+        {
+            "check_record_started_timer_interval_ms",
+            "crf_default",
+            "dock_max_width",
+            "dock_min_width",
+            "duration_default",
+            "duration_max",
+            "duration_min",
+            "duration_unit_default_index",
+            "fps_default",
+            "fps_max",
+            "fps_min",
+            "pix_fmt_default",
+            "preset_default",
+            "record_countdown_timer_interval_ms",
+            "record_form_default",
+            "save_dir_edit_height_factor",
+            "save_directory_default",
+            "save_frame_timestamps_default",
+            "trigger_source_default_index",
+            "video_writer_default",
+            "video_writer_default_index",
+        }
+    ),
+    # Older snapshots' 2P settings, which the twophoton plugin still reads.
+    "transfer": frozenset({"twophoton"}),
+}
+
+
+def warn_unknown_keys(
+    table: dict, known: Iterable[str], context: str, retired: Iterable[str] = ()
+) -> None:
+    """Warn about each key of `table` the config does not read: a misspelled
+    key would otherwise leave its setting at the default without a word.
+    """
+    known = list(known)
+    for key in table:
+        if key in known or key in retired:
+            continue
+        close = difflib.get_close_matches(str(key), known, n=1)
+        hint = f' (did you mean "{close[0]}"?)' if close else ""
+        log.warning('Ignoring unknown key "%s" in %s%s', key, context, hint)
+
+
 def _parse_visualization(src: object) -> list[VisualizationConfig]:
     """Parse the optional `[[visualization]]` array.
 
@@ -516,10 +646,11 @@ def _parse_visualization(src: object) -> list[VisualizationConfig]:
     result: list[VisualizationConfig] = []
     seen_names: set[str] = set()
     for index, entry in enumerate(src):
-        context = f'the {index}th "visualization" entry'
+        context = f'"visualization" entry {index + 1}'
         if not isinstance(entry, dict):
             log.warning("Ignoring %s as it is not a table", context)
             continue
+        warn_unknown_keys(entry, VisualizationConfig.model_fields, context)
         viz = _lenient_validate(VisualizationConfig, entry, context, None)
         if viz is None:
             continue
@@ -539,7 +670,8 @@ def _validate_visualization_cameras(config: OctacamConfig) -> None:
     """
     if not config.visualization or not config.cameras:
         return
-    known = {c.name for c in config.cameras if c.name}
+    # A camera without a name records, and is laid out, under its serial.
+    known = {c.name or c.serial_number for c in config.cameras}
     unknown = sorted(
         {
             cell
@@ -598,21 +730,21 @@ def _lenient_validate[ModelT: BaseModel, DefaultT](
                         'Ignoring %s: invalid "%s" (%s)', context, key, err["msg"]
                     )
                     return fallback
-            removable = {
-                err["loc"][0]
-                for err in exc.errors()
-                if err["loc"]
-                and isinstance(err["loc"][0], str)
-                and err["loc"][0] in data
-            }
+            # Each invalid field with its first error, which names the rule.
+            removable: dict[str, str] = {}
+            for err in exc.errors():
+                key = err["loc"][0] if err["loc"] else None
+                if isinstance(key, str) and key in data:
+                    removable.setdefault(key, err["msg"])
             if not removable:
-                log.warning(
-                    'Could not parse the "%s" config section; using defaults', context
-                )
+                log.warning("Could not parse %s; using defaults", context)
                 return fallback
-            for key in removable:
+            for key, msg in removable.items():
                 log.warning(
-                    'Ignoring invalid "%s" in %s; using the default', key, context
+                    'Ignoring invalid "%s" in %s (%s); using the default',
+                    key,
+                    context,
+                    msg,
                 )
                 data.pop(key, None)
 
@@ -638,6 +770,7 @@ def _parse_plugins(plugins_src: object) -> list[PluginConfig]:
             raw_name = entry.get("name")
             if isinstance(raw_name, str) and raw_name:
                 name = raw_name
+                warn_unknown_keys(entry, PluginConfig.model_fields, f'plugin "{name}"')
                 raw_options = entry.get("options", {})
                 if isinstance(raw_options, dict):
                     options = raw_options
@@ -647,9 +780,7 @@ def _parse_plugins(plugins_src: object) -> list[PluginConfig]:
                         name,
                     )
         if not name:
-            log.warning(
-                'Ignoring the %dth entry of "plugins" as it is malformed', index
-            )
+            log.warning('Ignoring "plugins" entry %d as it is malformed', index + 1)
             continue
         if name in seen:
             log.warning('Ignoring duplicate plugin "%s" in the config file', name)
@@ -680,6 +811,9 @@ def _parse_users(users_src: object) -> dict[str, UserConfig]:
             continue
         plugins = {k: dict(v) for k, v in entry.items() if isinstance(v, dict)}
         fields = {k: v for k, v in entry.items() if not isinstance(v, dict)}
+        warn_unknown_keys(
+            fields, UserConfig.model_fields.keys() - {"plugins"}, f"[users.{initials}]"
+        )
         try:
             users[initials] = UserConfig(**fields, plugins=plugins)
         except ValidationError as e:
@@ -714,10 +848,10 @@ def _parse_cameras(cameras_src: list) -> list[CameraConfig]:
     used_serial_numbers: set[str] = set()
     used_names: set[str] = set()
 
-    for index, src in enumerate(cameras_src):
+    for index, src in enumerate(cameras_src, start=1):
         if not isinstance(src, dict) or "serial_number" not in src:
             log.warning(
-                'Ignoring the %dth entry of "cameras" as its "serial_number" is absent',
+                'Ignoring "cameras" entry %d as its "serial_number" is absent',
                 index,
             )
             continue
@@ -725,31 +859,30 @@ def _parse_cameras(cameras_src: list) -> list[CameraConfig]:
             serial_number = _scalar_str(src["serial_number"])
         except ValueError:
             log.warning(
-                'Ignoring the %dth entry of "cameras" as its "serial_number" is not a '
-                "scalar",
+                'Ignoring "cameras" entry %d as its "serial_number" is not a scalar',
                 index,
             )
             continue
         if serial_number in used_serial_numbers:
             log.warning(
-                'Ignoring the %dth entry of "cameras" as its "serial_number" is not '
-                "unique",
+                'Ignoring "cameras" entry %d as its "serial_number" is not unique',
                 index,
             )
             continue
         used_serial_numbers.add(serial_number)
 
+        warn_unknown_keys(src, CameraConfig.model_fields, f'"cameras" entry {index}')
         fields = dict(src)
         fields["serial_number"] = serial_number
         camera = _lenient_validate(
             CameraConfig,
             fields,
-            f'the {index}th entry of "cameras"',
+            f'"cameras" entry {index}',
             CameraConfig(serial_number=serial_number),
         )
         if camera.name and not is_safe_segment(camera.name):
             log.warning(
-                'Ignoring unsafe "name" %r in the %dth entry of "cameras"; '
+                'Ignoring unsafe "name" %r in "cameras" entry %d; '
                 "falling back to the serial number",
                 camera.name,
                 index,
@@ -760,7 +893,7 @@ def _parse_cameras(cameras_src: list) -> list[CameraConfig]:
         effective_name = camera.name or serial_number
         if effective_name in used_names:
             log.warning(
-                'Ignoring the %dth entry of "cameras" as its "name" is not unique',
+                'Ignoring "cameras" entry %d as its "name" is not unique',
                 index,
             )
             continue
@@ -781,7 +914,10 @@ def _parse_section[ModelT: BaseModel, DefaultT](
     if not isinstance(src, dict):
         log.warning('Ignoring "%s" in octacam config as it is not a table', key)
         return default
-    return _lenient_validate(model_cls, src, key, model_cls())
+    warn_unknown_keys(
+        src, model_cls.model_fields, f"[{key}]", _RETIRED_KEYS.get(key, ())
+    )
+    return _lenient_validate(model_cls, src, f"[{key}]", model_cls())
 
 
 class ConfigError(Exception):
@@ -923,9 +1059,12 @@ def parse_config(file_path: str | Path) -> OctacamConfig:
 
     try:
         data = tomllib.loads(file_path.read_text())
-    except tomllib.TOMLDecodeError as e:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ConfigError(f"{file_path}: {e}") from e
 
+    warn_unknown_keys(
+        data, OctacamConfig.model_fields, "octacam config", _RETIRED_KEYS[""]
+    )
     config.backend = _parse_backend(data.get("backend"))
     config.record = parse_record_section(data)
     config.transcode = _parse_section(
@@ -957,6 +1096,27 @@ def parse_config(file_path: str | Path) -> OctacamConfig:
     log.info("Found %d camera(s) in octacam config file", len(config.cameras))
     _validate_visualization_cameras(config)
     return config
+
+
+@contextlib.contextmanager
+def captured_warnings() -> Generator[list[str]]:
+    """Collect, instead of logging, the warnings parsing a config logs while the
+    block runs (each ignored key or value), for a caller that reports them
+    itself, such as `octacam doctor`.
+    """
+    warnings: list[str] = []
+
+    def collect(record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.WARNING and record.pathname == __file__:
+            warnings.append(record.getMessage())
+            return False
+        return True
+
+    log.addFilter(collect)
+    try:
+        yield warnings
+    finally:
+        log.removeFilter(collect)
 
 
 def find_config_file(config_dir: str | Path) -> Path:

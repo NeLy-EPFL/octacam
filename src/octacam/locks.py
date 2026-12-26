@@ -1,9 +1,10 @@
-"""The rig instance lock: one octacam owns a rig, on any `--port`.
+"""The instance lock: one octacam per rig config folder, on any `--port`.
 
-An flock on a per-rig file in the temp dir, keyed on the resolved config dir so
-every spelling of one rig shares it. The OS drops it when its holder exits, even
-on SIGKILL, so it never goes stale. The holder writes its pid into the file for
-the messages that name it.
+An flock on a file in the temp dir, keyed on the resolved config dir so every
+spelling of it shares one. Two configs of the same cameras or board have two locks:
+between those, the cameras' and the serial port's own exclusive opens are the guard.
+The OS drops it when its holder exits, even on SIGKILL, so it never goes stale. The
+holder writes its pid into the file for the messages that name it.
 """
 
 from __future__ import annotations
@@ -47,7 +48,10 @@ def instance_lock(config_dir: Path) -> Iterator[None]:
     path = _lock_path(config_dir)
     try:
         # The handle outlives this block: it holds the lock.
-        handle = open(path, "a+")  # noqa: SIM115
+        try:
+            handle = open(path, "a+")  # noqa: SIM115
+        except PermissionError:  # another user made it: reading is enough to lock it
+            handle = open(path)  # noqa: SIM115
     except OSError as e:
         log.debug("Instance lock %s unavailable (%s); relying on camera lock", path, e)
         yield
@@ -58,10 +62,11 @@ def instance_lock(config_dir: Path) -> Iterator[None]:
         except OSError:
             handle.seek(0)
             raise RigInUse(handle.read().strip() or "unknown") from None
-        handle.seek(0)
-        handle.truncate()
-        handle.write(f"{os.getpid()}\n")
-        handle.flush()
+        if handle.writable():
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"{os.getpid()}\n")
+            handle.flush()
         yield
 
 

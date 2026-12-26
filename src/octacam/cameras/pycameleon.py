@@ -86,11 +86,7 @@ class PycameleonBackend(GenICamBackend):
             except Exception as e:
                 raise BackendError(str(e)) from e
             self._open = True
-            # Mono8, so receive() yields the 2-D uint8 array the GRAY8 writer takes.
-            try:
-                self.set_node("PixelFormat", "enum", "Mono8")
-            except BackendError as e:
-                log.warning("Could not set Mono8 on camera %s: %s", self._serial, e)
+            self._set_mono8()
 
     def close(self) -> None:
         if self._cam is None:  # a second close() is a no-op

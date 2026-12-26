@@ -18,9 +18,10 @@ GUI's status and its Stop button.
 
 import contextlib
 import dataclasses
+import datetime
+import itertools
 import logging
 import os
-import shutil
 import threading
 import time
 from collections import deque
@@ -28,7 +29,13 @@ from pathlib import Path
 
 from octacam import session_cache
 from octacam.cameras import CameraSystem
-from octacam.config import RecordingSettings, normalize_dir, safe_segment
+from octacam.config import (
+    RecordingSettings,
+    normalize_dir,
+    outdated_date,
+    safe_segment,
+)
+from octacam.disk_space import FreeSpace, answers, free_bytes, nearest_existing
 from octacam.plugins.base import PluginManager
 from octacam.recording_format import RECORDING_INFO_DIRNAME
 from octacam.take import (
@@ -42,6 +49,12 @@ from octacam.writer import resolve_capture_formats
 
 log = logging.getLogger("octacam")
 
+CRASHED = "Recording monitor crashed (see log); forced idle"
+
+
+def _today() -> datetime.date:
+    return datetime.datetime.now().astimezone().date()
+
 
 class StartResult:
     OK = "ok"
@@ -49,9 +62,10 @@ class StartResult:
     NEEDS_CONFIRM = "needs_confirm"
     ERROR = "error"
 
-    def __init__(self, status: str, message: str = ""):
+    def __init__(self, status: str, message: str = "", save_dir: str = ""):
         self.status = status
         self.message = message
+        self.save_dir = save_dir  # the folder NEEDS_CONFIRM asks about
 
     @property
     def ok(self) -> bool:
@@ -107,6 +121,7 @@ class RecordingController:
         self._session_id = session_id or session_cache.new_session_id()
         self._record_kind = record_kind
         self._recordings_made = 0
+        self._launched = _today()
         self._lock = threading.RLock()
         self._state = "idle"
         # Gates that refuse a recording or a benchmark while set (see _busy_reason):
@@ -125,6 +140,9 @@ class RecordingController:
         # recordings can still tell them apart.
         self._recording_seq = 0
         self._listeners: list = []
+        self._event_ids = itertools.count(1)
+        self._last_take: dict | None = None
+        self._free_space = FreeSpace()
         self.events: deque = deque(maxlen=100)
         self._last_diagnostic: dict | None = None
         self._diag_thread: threading.Thread | None = None
@@ -157,7 +175,13 @@ class RecordingController:
         is `"info"`, `"warning"` or `"error"`.
         """
         getattr(log, level)(message)
-        entry = {"time": time.time(), "level": level, "message": message}
+        # The id: a reconnecting page is sent events it already shows.
+        entry = {
+            "id": next(self._event_ids),
+            "time": time.time(),
+            "level": level,
+            "message": message,
+        }
         self.events.append(entry)
         self._notify("event", entry)
 
@@ -211,6 +235,18 @@ class RecordingController:
     @property
     def recording_active(self) -> bool:
         return self._state in ("waiting", "recording", "finishing")
+
+    @property
+    def starting(self) -> bool:
+        """True while a start claims the cameras, before `recording_active`."""
+        return self._starting
+
+    @property
+    def take_will_end(self) -> bool:
+        """True while a take runs that ends by itself (see `Take.will_end`)."""
+        if self._state == "waiting":
+            return self._take is not None and self._take.will_end
+        return self.recording_active
 
     @property
     def diagnosing(self) -> bool:
@@ -297,13 +333,12 @@ class RecordingController:
 
     def validate_save_dir(self, path_str: str) -> dict:
         resolved = Path(normalize_dir(path_str))
-        parent = next((p for p in [resolved, *resolved.parents] if p.exists()), None)
-        free_bytes = shutil.disk_usage(parent).free if parent else 0
+        parent = nearest_existing(resolved)
         return {
             "resolved": str(resolved),
             "exists": resolved.exists(),
             "creatable": parent is not None and os.access(parent, os.W_OK),
-            "free_bytes": free_bytes,
+            "free_bytes": free_bytes(resolved),
         }
 
     def browse_directory(self, path_str: str = "") -> dict:
@@ -512,7 +547,8 @@ class RecordingController:
         fps = self._settings.fps
         self.camera_system.stop_software_trigger()
         self.camera_system.set_software_trigger_frequency(fps)
-        self.camera_system.start_preview(mode, fps)
+        for name, reason in self.camera_system.start_preview(mode, fps).items():
+            self._event("error", f"Camera {name} cannot preview: {reason}")
         if mode == "software":
             self.camera_system.start_software_trigger()
         self._set_state("preview")
@@ -548,11 +584,16 @@ class RecordingController:
 
     def start_recording(
         self,
-        confirm_overwrite: bool = False,
+        confirm_overwrite: bool | str = False,
         plugin_params: dict | None = None,
     ) -> StartResult:
-        # Warm the NVENC probe off the lock: the resolve under it reuses the cache.
+        """Start a take. `confirm_overwrite`: the folder that may be overwritten, as
+        another browser can change it while one asks, or True for whichever is set.
+        """
         pre = self._settings
+        if not answers(pre.save_dir):
+            return StartResult(StartResult.ERROR, self._no_answer(pre.save_dir))
+        # Warm the NVENC probe off the lock: the resolve under it reuses the cache.
         if pre.save_method == "nvenc":
             with contextlib.suppress(Exception):
                 resolve_capture_formats(
@@ -574,12 +615,19 @@ class RecordingController:
             busy = self._busy_reason()
             if busy:
                 return StartResult(StartResult.BUSY, busy)
+            # Without a trigger the cameras would wait for frames that never come.
+            if self._settings.trigger_source == "managed" and (
+                refusal := self.plugins.trigger_refusal(plugin_params)
+            ):
+                return StartResult(StartResult.ERROR, refusal)
             save_dir = Path(self._settings.save_dir)
-            if save_dir.exists() and not confirm_overwrite:
+            confirmed = confirm_overwrite in (True, str(save_dir))
+            if save_dir.exists() and not confirmed:
                 return StartResult(
                     StartResult.NEEDS_CONFIRM,
                     f"Directory already exists: {save_dir}\n\n"
                     "Existing data will be overwritten.",
+                    str(save_dir),
                 )
             try:
                 save_dir.mkdir(parents=True, exist_ok=True)
@@ -592,8 +640,8 @@ class RecordingController:
             # trigger arm is canceled before the record grab starts, never
             # superseded by the recording's arm once the cameras grab: a re-arm
             # restarts the board's frame clock at an arbitrary phase, and a camera
-            # in overlapped readout then opens the take with a dark ramp (CLAUDE.md,
-            # recording pipeline). The preview grab stops here, while pulses still
+            # in overlapped readout then opens the take with a dark ramp
+            # (design/pipeline.md). The preview grab stops here, while pulses still
             # flow, so every grab loop exits within a frame. `_starting` holds off
             # anything that could re-arm the cameras until the record grab runs.
             disarm_preview = (
@@ -636,6 +684,7 @@ class RecordingController:
                 config_dir=self.config_dir,
                 session_id=self._session_id,
                 record_kind=self._record_kind,
+                free_space=self._free_space,
             )
             # Under the lock only in the rare race where the export was skipped.
             if pre_params is None:
@@ -644,7 +693,7 @@ class RecordingController:
                 )
             error = take.start_cameras()
             if error is not None:
-                resume_mode = self._resume_preview()
+                resume_mode = self._try_resume_preview("after the failed start")
             else:
                 take.write_start_files(pre_params)
                 self._set_state("waiting")
@@ -655,6 +704,7 @@ class RecordingController:
         if error is not None:
             self._dispatch_preview_arm(resume_mode)
             return StartResult(StartResult.ERROR, error)
+        self._warn_outdated_date(take.settings)
         take.start_sequence()
         return StartResult(StartResult.OK)
 
@@ -675,15 +725,18 @@ class RecordingController:
                 self._set_state("finishing")
             take.teardown()
             self._recordings_made += 1
+            self._last_take = _take_outcome(take)
             self._finish_take(take)
         except Exception:
             log.exception("Recording monitor crashed; forcing idle")
+            take.release_folder()
             with contextlib.suppress(Exception):
                 self.plugins.on_recording_stop(take.aborted)
+            self._last_take = _take_outcome(take, {"ok": False, "warnings": [CRASHED]})
             with self._lock:
                 self._tearing_down = False
                 self._set_state("idle")
-            self._event("error", "Recording monitor crashed (see log); forced idle")
+            self._event("error", CRASHED)
 
     def _finish_take(self, take: Take) -> None:
         """Advance the save dir, resume the preview and disarm the plugins. The
@@ -697,15 +750,7 @@ class RecordingController:
                 aborted = take.aborted
                 if not aborted:
                     self._settings = self._settings.next_take()
-                # A camera dropped mid-recording can make the re-arm raise: go
-                # idle rather than stay "finishing", and still disarm below.
-                try:
-                    resume_mode = self._resume_preview()
-                except Exception:
-                    log.exception("Preview re-arm failed after recording; going idle")
-                    self._event("error", "Preview could not resume after the recording")
-                    self._set_state("idle")
-                    resume_mode = None
+                resume_mode = self._try_resume_preview("after the recording")
             take.hooks_done.wait(take.hooks_timeout_s)
             self.plugins.on_recording_stop(aborted)
             # After the recording's cancel, so the record arm is torn down first.
@@ -725,6 +770,52 @@ class RecordingController:
             return self._arm_preview_locked()
         self._set_state("idle")
         return None
+
+    def _try_resume_preview(self, when: str) -> str | None:
+        """`_resume_preview`, but idle when no camera can preview (they were lost
+        during the take): the controller must never stay in the state before.
+        """
+        try:
+            return self._resume_preview()
+        except Exception:
+            log.exception("Preview re-arm failed %s; going idle", when)
+            self._event("error", f"Preview could not resume {when}")
+            self._set_state("idle")
+            return None
+
+    def start_at_free_take(self) -> None:
+        """Move on to the first take number that is not recorded yet (the config's
+        template always starts at its own, usually 001). A folder that does
+        not answer keeps it: the GUI must open, to pick another one.
+        """
+        if not answers(self._settings.save_dir):
+            log.warning("%s", self._no_answer(self._settings.save_dir))
+            return
+        with self._lock:
+            if self._busy_reason():  # another browser's take started meanwhile
+                return
+            first = self._settings
+            self._settings = first.first_free_take(session_cache.is_taken)
+            if self._settings.save_dir != first.save_dir:
+                log.info("Next take: %s", self._settings.save_dir)
+
+    @staticmethod
+    def _no_answer(save_dir: str) -> str:
+        return (
+            f"The recording folder does not answer: {save_dir} (is its network "
+            "connection down?)"
+        )
+
+    def _warn_outdated_date(self, settings: RecordingSettings) -> None:
+        """A GUI left open overnight still names its takes after yesterday."""
+        today = _today()
+        folder = settings.relative_directory or settings.save_dir
+        if code := outdated_date(folder, self._launched, today):
+            self._event(
+                "warning",
+                f"The recording folder is still named {code}, but today is "
+                f"{today.strftime('%y%m%d')}: {folder}",
+            )
 
     def stop_recording(self, abort: bool = False) -> None:
         """Finish (or abort) the current recording early."""
@@ -898,16 +989,6 @@ class RecordingController:
         failed = (
             {t.serial for t in take.camera_takes if t.writer.failed} if take else set()
         )
-        try:
-            free_bytes = shutil.disk_usage(
-                next(
-                    p
-                    for p in [Path(settings.save_dir), *Path(settings.save_dir).parents]
-                    if p.exists()
-                )
-            ).free
-        except StopIteration, OSError:
-            free_bytes = 0
         return {
             "state": self._state,
             "ready": self._ready,
@@ -919,14 +1000,33 @@ class RecordingController:
             "duration_limit_s": take.ceiling[1] if take and take.ceiling else None,
             "recording_id": recording_id,
             "recordings_made": self._recordings_made,
+            # When the running or last take began, in the events' clock.
+            "take_began": take.start_wall_ns / 1e9 if take else None,
+            "last_take": self._last_take,
             "save_dir": settings.save_dir,
-            "disk_free_bytes": free_bytes,
+            "disk_free_bytes": self._free_space.get(settings.save_dir),
             "settings": dataclasses.asdict(settings),
             "cameras": [
                 _camera_status(camera, camera.serial_number in failed)
                 for camera in self.camera_system
             ],
         }
+
+
+def _take_outcome(take: Take, sync: dict | None = None) -> dict:
+    """What the GUI says of a finished take until the next one; `sync` replaces the
+    result of its check (`check_sync`).
+    """
+    sync = sync or take.sync or {"ok": False, "warnings": []}
+    return {
+        "save_dir": take.settings.save_dir,
+        "aborted": take.aborted,
+        "in_sync": sync["ok"],
+        # Whether the first frames were found to show the same moment.
+        "start_checked": sync.get("start_checked", False),
+        "warnings": sync["warnings"],
+        "frames": {t.name: t.frames for t in take.camera_takes},
+    }
 
 
 def _camera_status(camera, writer_failed: bool) -> dict:

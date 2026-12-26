@@ -9,10 +9,16 @@ import typer
 
 from octacam.cli._common import Verbose, command, resolve_config_arg
 
+# An existing one: `users add` with a mistyped path must not start a new rig there.
+RigDir = Annotated[
+    Path,
+    typer.Argument(exists=True, file_okay=False, help="The rig's config directory."),
+]
+
 
 @command
 def users_list(
-    config_dir: Annotated[Path, typer.Argument(help="The rig's config directory.")],
+    config_dir: RigDir,
     verbose: Verbose = False,
 ) -> None:
     """List the rig's users and where each one's data goes."""
@@ -34,9 +40,8 @@ def users_list(
             if isinstance(value, str)
         ]
         for label, path in paths:
-            typer.echo(
-                f"    {label}: {path or '(the rig default)'} [{path_status(path)}]"
-            )
+            status = f"{path} [{path_status(path)}]" if path else "(the rig default)"
+            typer.echo(f"    {label}: {status}")
     found = discover_initials(config.users)
     if found:
         typer.echo(f"Also on the NAS, not set up yet: {', '.join(found)}")
@@ -44,7 +49,7 @@ def users_list(
 
 @command
 def users_add(
-    config_dir: Annotated[Path, typer.Argument(help="The rig's config directory.")],
+    config_dir: RigDir,
     initials: Annotated[str, typer.Argument(help="2 to 4 capital letters, like MD.")],
     name: Annotated[str, typer.Option("--name", help="Full name.")] = "",
     transfer_directory: Annotated[

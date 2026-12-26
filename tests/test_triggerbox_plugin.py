@@ -15,7 +15,7 @@ import pytest
 import serial
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from helpers import wait_until
+from helpers import becomes_true, wait_until
 
 from octacam.cameras.base import Camera
 from octacam.cameras.fake import FakeBackend
@@ -207,6 +207,7 @@ class FakeCamera:
 
 class FakeController:
     recording_active = False
+    starting = False
 
     def __init__(self, cameras):
         self.camera_system = list(cameras)
@@ -537,81 +538,99 @@ def test_on_preview_stop_cancels():
     assert link.snapshot()[-1] == bytes([CANCEL_MAGIC])
 
 
-def _spec_msg(duty):
+def _strobe_spec(duty):
+    """A camera/light edit as the tab sends it."""
+    strobe = {
+        "channel": 1,
+        "mode": "strobe",
+        "duty_mode": "manual",
+        "duty_percent": duty,
+    }
     return {
-        "type": "triggerbox_spec",
-        "spec": {
-            "fps": 80,
-            "cameras": [{"pin": "D13", "pulse_us": 500}],
-            "lights": [
-                {
-                    "channel": 1,
-                    "mode": "strobe",
-                    "duty_mode": "manual",
-                    "duty_percent": duty,
-                }
-            ],
-        },
+        "fps": 80,
+        "cameras": [{"pin": "D13", "pulse_us": 500}],
+        "lights": [strobe],
     }
 
 
-def test_on_ws_message_ignores_unrelated():
-    plugin, _link = _plugin_with_fake()
-    assert plugin.on_ws_message({"type": "jog"}, 1) is False
+def _strobe_plugin(duty) -> tuple[TriggerboxPlugin, FakeLink]:
+    spec = _strobe_spec(duty)
+    return _plugin_with_fake(cameras=spec["cameras"], lights=spec["lights"])
 
 
-def test_ws_spec_edit_updates_the_plugin_spec():
-    # A live tab edit becomes the source the managed preview arm reads.
-    plugin, _link = _plugin_with_fake(lights=[{"channel": 1, "mode": "off"}])
-    assert plugin.on_ws_message(_spec_msg(20.0), 1) is True
-    dsp = plugin.default_start_params(80.0, 10.0)
-    assert dsp["lights"][0]["mode"] == "strobe"
-    assert dsp["cameras"][0]["pin"] == "D13"
-
-
-def test_ws_spec_edit_does_not_arm_when_not_previewing():
+def test_an_edit_is_the_program_of_every_tab_and_of_the_next_arm():
     plugin, link = _plugin_with_fake(lights=[{"channel": 1, "mode": "off"}])
-    plugin.on_ws_message(_spec_msg(20.0), 1)
-    assert [f for f in link.snapshot() if f and f[0] == ARM_MAGIC] == []
+    plugin.broadcast = _Broadcasts()
+    before = plugin.status()["spec_rev"]
+    reply = _test_client(plugin).put("/api/triggerbox/spec", json=_strobe_spec(20.0))
+    assert reply.status_code == 200
+    push = plugin.broadcast.msgs[-1]
+    for told in (reply.json(), push, plugin.status()):
+        assert told["spec_rev"] == before + 1
+        assert told["lights"][0]["mode"] == "strobe"
+        assert told["cameras"][0]["pin"] == "D13"
+    assert plugin.default_start_params(80.0, 10.0)["lights"][0]["mode"] == "strobe"
+    assert _arms(link) == []  # no preview to re-arm
 
 
-def test_ws_spec_edit_rearms_a_running_managed_preview():
-    plugin, link = _plugin_with_fake(
-        lights=[
-            {
-                "channel": 1,
-                "mode": "strobe",
-                "duty_mode": "manual",
-                "duty_percent": 20.0,
-            }
-        ]
-    )
+def test_an_edit_rearms_a_running_managed_preview():
+    plugin, link = _strobe_plugin(20.0)
     plugin.on_preview_start(_preview_params(plugin))  # managed preview, config spec
-    before = len([f for f in link.snapshot() if f and f[0] == ARM_MAGIC])
-    plugin.on_ws_message(_spec_msg(50.0), 1)  # operator drags duty to 50%
-    arms = [f for f in link.snapshot() if f and f[0] == ARM_MAGIC]
-    assert len(arms) == before + 1  # re-armed in place
-    dec = _decode_frame(arms[-1])
+    before = len(_arms(link))
+    plugin.set_spec(_strobe_spec(50.0))  # operator drags duty to 50%
+    assert len(_arms(link)) == before + 1  # re-armed in place
+    dec = _last_arm(link)
     assert dec["duration_ms"] == 0  # still indefinite (preview)
     assert dec["lights"][0][3] == round(0.50 * (1_000_000 / 80))  # new 50% on-time
 
+    # The same program again changes nothing, and is no news to the tabs.
+    rev = plugin.status()["spec_rev"]
+    plugin.set_spec(_strobe_spec(50.0))
+    assert len(_arms(link)) == before + 1
+    assert plugin.status()["spec_rev"] == rev
 
-def test_ws_spec_edit_no_rearm_when_unchanged():
-    plugin, link = _plugin_with_fake(
-        lights=[
-            {
-                "channel": 1,
-                "mode": "strobe",
-                "duty_mode": "manual",
-                "duty_percent": 20.0,
-            }
-        ]
-    )
+
+def test_a_preview_arm_that_comes_late_is_not_sent(monkeypatch):
+    """Reading the exposures for an auto strobe takes a while; a take that started
+    meanwhile has canceled the preview, and an endless arm would replace its train.
+    """
+    plugin, link = _strobe_plugin(20.0)
     plugin.on_preview_start(_preview_params(plugin))
-    plugin.on_ws_message(_spec_msg(20.0), 1)  # first push adopts the spec (may re-arm)
-    n = len([f for f in link.snapshot() if f and f[0] == ARM_MAGIC])
-    plugin.on_ws_message(_spec_msg(20.0), 1)  # identical spec (a redraw push) -> no-op
-    assert len([f for f in link.snapshot() if f and f[0] == ARM_MAGIC]) == n
+    before = len(_arms(link))
+
+    def read_slowly():
+        plugin.on_preview_stop()
+        return 5000.0
+
+    monkeypatch.setattr(plugin, "_auto_led_on_us", read_slowly)
+    spec = _strobe_spec(50.0)
+    spec["lights"][0]["duty_mode"] = "auto"
+    plugin.set_spec(spec)
+    assert len(_arms(link)) == before
+    assert plugin.default_start_params(80, 1)["lights"][0]["duty_mode"] == "auto"
+
+
+def test_an_edit_of_an_older_program_is_refused():
+    plugin, _link = _strobe_plugin(20.0)
+    client = _test_client(plugin)
+    seen = plugin.status()["spec_rev"]
+    theirs = {**_strobe_spec(50.0), "spec_rev": seen}
+    assert client.put("/api/triggerbox/spec", json=theirs).json()["spec_rev"] == 1
+    mine = {**_strobe_spec(35.0), "spec_rev": seen}
+    refused = client.put("/api/triggerbox/spec", json=mine)
+    assert refused.status_code == 409
+    assert "Another browser" in refused.json()["detail"]
+    assert plugin.status()["lights"][0]["duty_percent"] == 50.0
+    # The same edit in both: nothing is lost.
+    assert client.put("/api/triggerbox/spec", json=theirs).status_code == 200
+
+
+def test_a_program_without_a_camera_line_keeps_the_default_one():
+    plugin, link = _strobe_plugin(20.0)
+    plugin.set_spec({**_strobe_spec(20.0), "cameras": []})
+    assert [c["pin"] for c in plugin.status()["cameras"]] == ["D13"]
+    plugin.on_preview_start(_preview_params(plugin))
+    assert len(_last_arm(link)["cams"]) == 1
 
 
 # ===========================================================================
@@ -802,9 +821,9 @@ def test_snapshot_options_carry_the_armed_lights_and_cameras():
         ch3={"mode": "continuous"},
     )
     spec["cameras"] = [{"pin": "D13", "pulse_us": 700, "delay_us": 0}]
-    # The tab pushes each edit to the plugin as it happens, well before the
+    # The tab sends each edit to the plugin as it happens, well before the
     # recording starts; that must not hide the edit from the snapshot.
-    assert plugin.on_ws_message({"type": "triggerbox_spec", "spec": spec}, 1)
+    plugin.set_spec(spec)
     options = plugin.snapshot_options(spec)
     assert options is not None
     assert options["cameras"] == [{"pin": "D13", "pulse_us": 700, "delay_us": 0}]
@@ -822,8 +841,8 @@ def test_snapshot_options_none_after_edits_are_reverted():
     plugin = TriggerboxPlugin.from_options(_SNAPSHOT_RIG)
     edited = _tab_spec(plugin, ch1={"duty_percent": 60.0})
     original = _tab_spec(plugin)
-    plugin.on_ws_message({"type": "triggerbox_spec", "spec": edited}, 1)
-    plugin.on_ws_message({"type": "triggerbox_spec", "spec": original}, 1)
+    plugin.set_spec(edited)
+    plugin.set_spec(original)
     assert plugin.snapshot_options(original) is None
 
 
@@ -905,7 +924,7 @@ def test_arm_recovery_success_rearms_and_clears_error(monkeypatch):
     # Ack only the SECOND arm (after the USB-reset recovery), simulating a board
     # that comes back to life once its link is reset.
     def ack():
-        if wait_until(lambda: len(link.snapshot()) >= 2, timeout=2.0, interval=0.001):
+        if becomes_true(lambda: len(link.snapshot()) >= 2, timeout=2.0, interval=0.001):
             link._feed(b"R\n")
 
     t = threading.Thread(target=ack)
@@ -1395,10 +1414,11 @@ def test_flash_firmware_refused_while_running():
     assert "running" in result.message
 
 
-def test_flash_firmware_refused_while_recording():
+@pytest.mark.parametrize("state", ["starting", "recording_active"])
+def test_flash_firmware_refused_while_recording(state):
     plugin, _link = _plugin_with_fake()
     controller = FakeController([])
-    controller.recording_active = True
+    setattr(controller, state, True)
     PluginManager([plugin]).attach(controller=controller)
     result = plugin.flash_firmware()
     assert not result.ok

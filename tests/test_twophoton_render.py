@@ -144,7 +144,44 @@ def test_renders_plain_and_fastz_takes(tmp_path, planes):
     assert out == take / "Renderings" / SYNCED_VIDEO_FILENAME
     # 40 behavior edges, 50 samples apart at 1 kHz = 1.95 s first-to-last.
     assert _frame_count(out) == 20
-    assert not list((take / "Renderings").glob("*.partial.mp4"))
+    assert _renders(take) == ["grid.mp4", "synced_2p.mp4"]
+
+
+def _renders(take: Path) -> list[str]:
+    """What is in the take's folder of videos, a temp of a render included."""
+    return sorted(p.name for p in (take / "Renderings").iterdir())
+
+
+def test_a_render_never_grabs_the_terminal(tmp_path, monkeypatch):
+    # A decoder stopped with the terminal on its stdin left it without echo, and a
+    # typed `q` ended the behavior half early.
+    from octacam.plugins.twophoton import render as sr
+
+    launches = []
+    real_popen = subprocess.Popen
+
+    def popen(cmd, *args, **kwargs):
+        launches.append((cmd, kwargs.get("stdin")))
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(sr.subprocess, "Popen", popen)
+    take = _make_take(tmp_path, planes=1, timepoints=10)
+    launches.clear()
+    assert render_synced_video(take, SyncedRenderOptions(fps=10, height=64))
+    others = [(cmd, stdin) for cmd, stdin in launches if stdin != subprocess.PIPE]
+    assert len(launches) == 3 and len(others) == 2  # the encoder reads its frames
+    for cmd, stdin in others:
+        assert "-nostdin" in cmd and stdin == subprocess.DEVNULL, cmd
+
+
+def test_a_render_clears_what_a_killed_one_left(tmp_path):
+    from octacam.files import partial_path
+
+    take = _make_take(tmp_path, planes=1, timepoints=10)
+    out = take / "Renderings" / SYNCED_VIDEO_FILENAME
+    partial_path(out, extension_last=True).write_bytes(b"cut short")
+    assert render_synced_video(take, SyncedRenderOptions(fps=10, height=64)) == out
+    assert _renders(take) == ["grid.mp4", "synced_2p.mp4"]
 
 
 def test_renders_a_flat_layout_take_beside_its_grid(tmp_path):
@@ -219,7 +256,7 @@ def test_render_skips_a_take_whose_own_segment_is_missing(tmp_path, caplog):
     summary.write_text(json.dumps({"cameras": [{"name": "camera_F", "frames": 4000}]}))
     assert render_synced_video(take, SyncedRenderOptions(fps=10, height=64)) is None
     assert not (take / "Renderings" / SYNCED_VIDEO_FILENAME).exists()
-    assert not list((take / "Renderings").glob("*.partial.mp4"))
+    assert _renders(take) == ["grid.mp4"]
 
 
 def test_failed_render_leaves_no_partial_file(tmp_path, monkeypatch):
@@ -249,8 +286,7 @@ def test_failed_render_leaves_no_partial_file(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         sr._render(take, SyncedRenderOptions(fps=10, height=64), force=False)
     assert started["encode"]
-    names = sorted(p.name for p in (take / "Renderings").glob("*.mp4"))
-    assert names == ["grid.mp4"]  # no synced_2p.mp4, no synced_2p.partial.mp4
+    assert _renders(take) == ["grid.mp4"]
 
 
 def test_a_capture_stopped_early_may_scan_a_frame_it_never_saved(tmp_path, caplog):

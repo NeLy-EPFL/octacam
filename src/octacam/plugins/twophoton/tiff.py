@@ -54,15 +54,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from octacam.plugins.twophoton.layout import STACK_TEMP_SUFFIX
 from octacam.plugins.twophoton.matching import (
     EXPERIMENT_XML_FILENAME,
+    _fastz_geometry,
     thorimage_timepoints,
 )
+from octacam.transfer import drop_cached
 
 log = logging.getLogger("octacam")
 
 _FRAME_RE_TEMPLATE = r"^{chan}_(\d+)_(\d+)_(\d+)_(\d+)\.tiff?$"
-_TEMP_SUFFIX = ".octacam-assemble-part"
 
 
 def tifffile_available() -> bool:
@@ -165,30 +167,18 @@ def _matching_frame_files(
     """
     pattern = re.compile(_FRAME_RE_TEMPLATE.format(chan=re.escape(channel)))
     found: list[tuple[Path, tuple[int, int, int, int]]] = []
-    for entry in folder.iterdir():
-        if not entry.is_file():
-            continue
-        m = pattern.match(entry.name)
-        if m:
-            a, b, c, d = (int(g) for g in m.groups())
-            found.append((entry, (a, b, c, d)))
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            m = pattern.match(entry.name)
+            if m and entry.is_file():
+                a, b, c, d = (int(g) for g in m.groups())
+                found.append((folder / entry.name, (a, b, c, d)))
     return found
 
 
 def _varying_positions(groups: list[tuple[int, int, int, int]]) -> list[int]:
     """Every one of the 4 numeric positions that varies across *groups*."""
     return [i for i in range(4) if len({g[i] for g in groups}) > 1]
-
-
-def _varying_position(groups: list[tuple[int, int, int, int]]) -> int | None:
-    """Which single one of the 4 numeric positions actually varies across
-    *groups* -- generic over streaming (position 3 varies, confirmed real
-    data) vs. Z-stack (position 2 varies, confirmed real data) file layouts,
-    never a hardcoded position. None when zero or more than one position
-    varies (ambiguous file set -- never guessed).
-    """
-    varying = _varying_positions(groups)
-    return varying[0] if len(varying) == 1 else None
 
 
 def _plan_fastz_channel(
@@ -302,10 +292,10 @@ class AssemblyPlan:
 
 def plan_assembly(folder: Path) -> AssemblyPlan:
     """Never raises. Empty `.channels` when tifffile is unavailable, when
-    `Experiment.xml` is missing/unparseable, or no `<Wavelength>` entries
-    are found -- caller treats an empty plan as "nothing to assemble, use a
-    plain transfer_tree copy", exactly like `h5py_available() is False`
-    degrades `signals` to "no verification" today. A channel
+    `Experiment.xml` is missing/unparseable, when no `<Wavelength>` entries
+    are found or *folder* cannot be listed -- caller treats an empty plan as
+    "nothing to assemble, use a plain copy" (and finds out there what cannot be
+    read). A channel
     with exactly one matching file, or a channel declared but with zero
     matching files on disk (e.g. an aborted `rawData="1"` test capture),
     produces no entry at all -- there's nothing to assemble and nothing wrong
@@ -323,10 +313,15 @@ def plan_assembly(folder: Path) -> AssemblyPlan:
         return empty
     timepoints = thorimage_timepoints(experiment_xml)
     zsteps = _thorimage_zstage_steps(experiment_xml)
+    fastz = _fastz_geometry(experiment_xml)
 
     plans: list[ChannelPlan] = []
     for channel in channel_names:
-        found = _matching_frame_files(folder, channel)
+        try:
+            found = _matching_frame_files(folder, channel)
+        except OSError as e:
+            log.warning("2P stacks: %s could not be listed: %s", folder, e)
+            return empty
         if len(found) <= 1:
             continue  # nothing to assemble either way
         dest_name = f"{channel}.tif"
@@ -352,6 +347,19 @@ def plan_assembly(folder: Path) -> AssemblyPlan:
                 )
             continue
         pos = varying[0] if len(varying) == 1 else None
+        if pos is not None and fastz is not None and fastz[0] > 1:
+            # Frames of several planes, or of one alone: never a time series.
+            plans.append(
+                ChannelPlan(
+                    channel,
+                    "problem",
+                    [p for p, _ in found],
+                    dest_name,
+                    reason=f"{len(found)} frame(s) of a {fastz[0]}-plane FastZ "
+                    "capture, not one whole volume after another",
+                )
+            )
+            continue
         if pos is None:
             plans.append(
                 ChannelPlan(
@@ -533,7 +541,7 @@ def assemble_channel_stack(
         metadata = _ome_metadata(plan_stub, experiment_xml)
 
     temp_path = dest_path.with_name(
-        f"{dest_path.name}{_TEMP_SUFFIX}-{uuid.uuid4().hex[:8]}"
+        f"{dest_path.name}{STACK_TEMP_SUFFIX}-{uuid.uuid4().hex[:8]}"
     )
 
     def _frames():
@@ -565,6 +573,8 @@ def assemble_channel_stack(
         temp_path.unlink(missing_ok=True)
         raise
 
+    if full_verify:
+        drop_cached(temp_path)  # check what the destination stored
     try:
         with tifffile.TiffFile(temp_path) as tf:
             written = len(tf.pages)

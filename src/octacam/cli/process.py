@@ -13,7 +13,14 @@ from typing import TYPE_CHECKING, Annotated, Self
 import typer
 from typer.core import TyperCommand
 
-from octacam.cli._common import Verbose, command, resolve_config_arg, stderr_console
+from octacam.cli._common import (
+    Verbose,
+    command,
+    log_as_job,
+    positive,
+    resolve_config_arg,
+    stderr_console,
+)
 
 if TYPE_CHECKING:
     from rich.progress import TaskID
@@ -93,7 +100,8 @@ def _resolve_transcode_paths(
 
 
 class FileProgressBar:
-    """`process`'s progress bar on the stderr console, one rich task per file.
+    """`process`'s progress bar on the stderr console, one rich task per running
+    file.
 
     Each file gets a fresh task: rich keeps a task's total when updated with
     `total=None`, so a reused task would give a file of unknown length the
@@ -121,7 +129,8 @@ class FileProgressBar:
             console=stderr_console(),
             transient=True,
         )
-        self._task: TaskID | None = None
+        # By the file's index; transfers, one at a time, share None.
+        self._tasks: dict[int | None, TaskID] = {}
 
     def __enter__(self) -> Self:
         self._progress.start()
@@ -130,17 +139,28 @@ class FileProgressBar:
     def __exit__(self, *exc) -> None:
         self._progress.stop()
 
-    def _start(self, description: str, total: float | None) -> TaskID:
-        if self._task is not None:
-            self._progress.remove_task(self._task)
-        self._task = self._progress.add_task(description, total=total, stats="")
-        return self._task
+    def _start(
+        self, index: int | None, description: str, total: float | None
+    ) -> TaskID:
+        self.done(index)
+        task = self._progress.add_task(description, total=total, stats="")
+        self._tasks[index] = task
+        return task
+
+    def done(self, index: int | None) -> None:
+        """Take file *index*'s bar down."""
+        task = self._tasks.pop(index, None)
+        if task is not None:
+            self._progress.remove_task(task)
 
     def file(self, index: int, path: Path, label: str = "") -> ProgressCallback:
-        """Start the bar for one ffmpeg encode and return its progress callback."""
+        """Start the bar for one ffmpeg encode and return its progress callback,
+        for any thread, until `done(index)`.
+        """
         from octacam.transcode import TranscodeProgress
 
-        task = self._start(f"[{index}/{self._total_files}] {label}{path.name}", None)
+        name = f"{label}{path.name}"
+        task = self._start(index, f"[{index}/{self._total_files}] {name}", None)
 
         def on_progress(p: TranscodeProgress) -> None:
             stats = [f"{p.frame} frames"]
@@ -179,11 +199,13 @@ class FileProgressBar:
                 current = (p.file_index, p.phase)
                 verb = "verify" if p.phase == "verify" else "copy"
                 desc = f"[{p.file_index}/{p.file_count}] {verb}: {p.filename}"
-                self._start(desc, p.file_size)
-            assert self._task is not None  # started above for the first event
+                self._start(None, desc, p.file_size)
             speed = f"{p.speed_mbs:.1f} MB/s" if p.speed_mbs > 0 else ""
             self._progress.update(
-                self._task, completed=p.bytes_done, stats=speed, refresh=p.done
+                self._tasks[None],
+                completed=p.bytes_done,
+                stats=speed,
+                refresh=p.done,
             )
 
         return on_progress
@@ -229,7 +251,9 @@ def check(
     fps: Annotated[
         float | None,
         typer.Option(
-            "--fps", help="Trigger rate to check against (default: each summary's)."
+            "--fps",
+            help="Trigger rate to check against (default: each summary's).",
+            callback=positive,
         ),
     ] = None,
     as_json: Annotated[
@@ -519,6 +543,8 @@ def process(
         and job_dir is None
         and stderr_console().is_terminal
     )
+    if job_dir is not None:
+        log_as_job()
     try:
         with process_jobs.worker(job_dir) as reporter:
             pipeline.run(

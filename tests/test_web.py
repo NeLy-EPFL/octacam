@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from helpers import wait_until
+from starlette.websockets import WebSocketDisconnect
 
 from octacam.cameras import CameraSystem
 from octacam.config import OctacamConfig, RecordingSettings
@@ -731,7 +732,7 @@ def _wait_for_take(client):
 
     def done():
         states.append(client.get("/api/state").json())
-        return states[-1]["state"] == "preview" and states[-1]["cameras"][0]["frames"]
+        return states[-1]["state"] == "preview"
 
     wait_until(done, timeout=25, interval=0.2)
     return states[-1]
@@ -834,9 +835,9 @@ def test_live_transform_is_baked_into_display_recording(client, tmp_path):
     r = client.put("/api/cameras/0/transform", json={"rotation_deg": 90})
     assert r.status_code == 200
     assert r.json()["transform"] == {
-        "rotation_deg": 90,
-        "flip_h": False,
-        "flip_v": False,
+        "scale_x": 1.0,
+        "scale_y": 1.0,
+        "rotation_deg": 90.0,
     }
 
     response = client.post("/api/recording/start", json={"confirm_overwrite": False})
@@ -1066,6 +1067,67 @@ def test_transform_endpoint_locked_while_recording(client):
     )
     blocked = client.put("/api/cameras/0/transform", json={"rotation_deg": 90})
     assert blocked.status_code == 409
+
+
+def test_system_gives_the_live_transform_beside_the_saved_one(tmp_path):
+    """What is recorded now, for every page; a scale's size, which a video cannot
+    hold, stays the config's, or the next save would rewrite it.
+    """
+    active = _config_dir(
+        tmp_path / "rig",
+        "".join(
+            f'[[cameras]]\nserial_number = "{s}"\nscale_x = 1.5\n'
+            for s in EMULATED_SERIALS
+        ),
+    )
+    controller, app = _save_client(tmp_path, active)
+    saved = {"scale_x": 1.5, "scale_y": 1.0, "rotation_deg": 0.0}
+    live = {"scale_x": -1.5, "scale_y": 1.0, "rotation_deg": 90.0}
+    try:
+        with TestClient(app) as client, client.websocket_connect("/api/ws") as ws:
+            client.put("/api/cameras/0/transform", json=live)
+            assert _next_message(ws, "camera_transform")["transform"] == live
+            first, second = client.get("/api/system").json()["cameras"]
+            assert (first["transform"], first["saved_transform"]) == (live, saved)
+            assert (second["transform"], second["saved_transform"]) == (saved, saved)
+    finally:
+        controller.close()
+
+
+def test_another_web_page_can_neither_drive_octacam_nor_watch_it(client):
+    foreign = {"Origin": "http://evil.example"}
+    assert client.post("/api/recording/start", headers=foreign).status_code == 403
+    assert _state(client) == "preview"
+    with (
+        pytest.raises(WebSocketDisconnect),
+        client.websocket_connect("/api/ws", headers=foreign),
+    ):
+        pass
+    own = {"Origin": "http://testserver"}
+    assert client.post("/api/diagnostics/cancel", headers=own).status_code == 202
+    with client.websocket_connect("/api/ws", headers=own):
+        pass
+
+
+def test_a_loopback_server_answers_only_to_this_machines_names(tmp_path, caplog):
+    controller = RecordingController(
+        CameraSystem.pending("fake"), RecordingSettings(save_dir=str(tmp_path / "001"))
+    )
+    with TestClient(create_app(controller, OctacamConfig(), loopback=True)) as client:
+        for host, status in (
+            ("localhost:8765", 200),
+            ("127.0.0.1:9000", 200),  # through `ssh -L 9000:127.0.0.1:8765`
+            ("127.0.0.2:8765", 200),
+            ("evil.example", 403),
+            ("evil.example", 403),
+            ("[::1", 403),
+        ):
+            answer = client.get("/api/state", headers={"Host": host})
+            assert answer.status_code == status, host
+    # Told once each, with the way out: a tunnel or a proxy looks the same.
+    refused = [m for m in caplog.messages if "Refused" in m]
+    assert len(refused) == 2
+    assert "evil.example" in refused[0] and "--host" in refused[0]
 
 
 # --------------------------------------------- camera parameters / config save
@@ -1633,6 +1695,20 @@ def test_consecutive_active_saves_patch_the_last_one(tmp_path):
                 for c in client.get("/api/system").json()["cameras"]
             ]
             assert transforms == [180.0, 90.0]
+    finally:
+        controller.close()
+
+
+def test_config_save_refuses_another_rigs_cameras(tmp_path):
+    # A page left open from another rig would write its cameras into this config.
+    active = _config_dir(tmp_path / "rig")
+    controller, app = _save_client(tmp_path, active)
+    cams = [{"serial": s} for s in (EMULATED_SERIALS[0], "0815-0009")]
+    try:
+        with TestClient(app) as client:
+            r = client.post("/api/config/save", json={"cameras": cams})
+            assert r.status_code == 409 and "0815-0009" in r.json()["detail"]
+            assert (active / "octacam_config.toml").read_text() == "[gui]\n"
     finally:
         controller.close()
 

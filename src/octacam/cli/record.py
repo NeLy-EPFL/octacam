@@ -17,13 +17,16 @@ from octacam.cli._common import (
     Verbose,
     check_user,
     command,
+    lock_rig,
     open_rig,
+    positive,
     resolve_config_arg,
     resolve_enabled,
     stderr_console,
     warn_if_transcoding,
     with_sets,
 )
+from octacam.cli._signals import hold_signals, stop_after_hangup, stop_on_signals
 from octacam.cli.flash import preflight_firmware
 
 log = logging.getLogger("octacam")
@@ -61,9 +64,9 @@ def _say_who_records(
         )
 
 
-def _confirm_gate(question: str, *, force: bool, forced: str, headless: str) -> None:
-    """Ask *question* on a terminal and exit 1 unless it is confirmed; under
-    --force, or with no terminal to ask on, warn (*forced* / *headless*) and go on.
+def _confirm_gate(question: str, *, force: bool, forced: str, refused: str) -> None:
+    """Ask *question* on a terminal and exit 1 unless it is confirmed. --force goes on
+    with a warning (*forced*); without a terminal to ask on, exit 1 saying *refused*.
     """
     if force:
         log.warning(forced)
@@ -71,7 +74,7 @@ def _confirm_gate(question: str, *, force: bool, forced: str, headless: str) -> 
         if not typer.confirm(question):
             raise typer.Exit(1)
     else:
-        log.warning(headless)
+        sys.exit(refused)
 
 
 def _drive_record_progress(controller, duration_s: float) -> None:
@@ -143,6 +146,7 @@ def _drive_record_progress(controller, duration_s: float) -> None:
 
 @command
 def record(
+    ctx: typer.Context,
     config_dir: Annotated[
         Path,
         typer.Argument(
@@ -156,7 +160,10 @@ def record(
     fps: Annotated[
         float | None,
         typer.Option(
-            "--fps", "-f", help="Frame rate (default: the config's `record.fps`)."
+            "--fps",
+            "-f",
+            help="Frame rate (default: the config's `record.fps`).",
+            callback=positive,
         ),
     ] = None,
     duration: Annotated[
@@ -167,6 +174,7 @@ def record(
             help="Recording duration in seconds (default: the config's "
             "`record.duration` and `record.duration_unit`). Given here, it is "
             "exact: a plugin that would end the take itself does not.",
+            callback=positive,
         ),
     ] = None,
     out: Annotated[
@@ -184,8 +192,8 @@ def record(
             "--yes",
             "-y",
             help="Before recording, reflash without asking a serial plugin's board "
-            "that runs an old build of its firmware (a blank or foreign board is "
-            "only warned about).",
+            "that runs another build of its firmware, or one with an older protocol "
+            "(a newer protocol, a blank or a foreign board is only warned about).",
         ),
     ] = False,
     force: Annotated[
@@ -193,8 +201,8 @@ def record(
         typer.Option(
             "--force",
             "-F",
-            help="Overwrite an existing save directory without the interactive "
-            "confirmation prompt.",
+            help="Overwrite a take in the save directory, and record with cameras "
+            "missing, without asking. Without a terminal to ask on, both are refused.",
         ),
     ] = False,
     enabled_plugins: EnabledPlugins = None,
@@ -213,10 +221,13 @@ def record(
     from octacam import session_cache
     from octacam.config import RecordingSettings, load_config_dir, override_keys
     from octacam.controller import RecordingController
+    from octacam.disk_space import answers
     from octacam.plugins import build_plugins
+    from octacam.recording_format import holds_take
     from octacam.users import recording_user, settings_for_user
 
     config_dir = resolve_config_arg(config_dir)
+    lock_rig(ctx, config_dir)
     config = with_sets(load_config_dir(config_dir), sets)
 
     check_user(config, user)
@@ -232,6 +243,15 @@ def record(
         # Bypasses the template; the summary's relative_directory falls back to
         # the folder name.
         settings = settings.with_save_dir(str(out))
+    if not answers(settings.save_dir):
+        sys.exit(
+            f"The recording folder does not answer: {settings.save_dir} (is its "
+            "network connection down?)"
+        )
+    pinned = override_keys(sets) & {"record.directory", "record.relative_directory"}
+    if out is None and not pinned:
+        settings = settings.first_free_take(session_cache.is_taken)
+
     if initials:
         _say_who_records(
             config.users[initials].name,
@@ -243,6 +263,9 @@ def record(
 
     warn_if_transcoding()
 
+    controller: RecordingController | None = None
+    stop_on_signals()
+    stop_after_hangup(lambda: controller is not None and controller.take_will_end)
     system = open_rig(config, config_dir)
     # Until the controller owns the cameras, every exit closes them.
     try:
@@ -260,18 +283,19 @@ def record(
                 "configured cameras opened. Record anyway?",
                 force=force,
                 forced="Recording with an incomplete rig (--force).",
-                headless=(
-                    "Recording with an incomplete rig (pass --force to silence this)."
+                refused=(
+                    f"Only {len(system)} of {len(system.requested_serial_numbers)} "
+                    "configured cameras opened; not recording (--force records anyway)"
                 ),
             )
-        if Path(settings.save_dir).exists():
+        if holds_take(settings.save_dir):
             _confirm_gate(
-                f"Save directory already exists and will be overwritten:\n"
+                f"The save directory already holds a take, which will be overwritten:\n"
                 f"  {settings.save_dir}\nContinue?",
                 force=force,
-                forced=f"Save directory exists; overwriting: {settings.save_dir}",
-                headless=f"Save directory exists, data may be overwritten: "
-                f"{settings.save_dir} (pass --force to silence this)",
+                forced=f"Overwriting the take in {settings.save_dir}",
+                refused=f"{settings.save_dir} already holds a take; not recording "
+                "(--force overwrites it)",
             )
 
         plugins = build_plugins(config, resolve_enabled(enabled_plugins, no_plugins))
@@ -318,10 +342,17 @@ def record(
                 confirm_overwrite=True, plugin_params=plugin_params or None
             )
             if not result.ok:
-                sys.exit(f"Failed to start recording: {result.message}")
+                hint = (
+                    " (if another device triggers the cameras, add --no-plugins)"
+                    if settings.trigger_source == "external"
+                    and controller.get_settings().trigger_source == "managed"
+                    else ""
+                )
+                sys.exit(f"Failed to start recording: {result.message}{hint}")
             _drive_record_progress(controller, settings.duration_s)
             controller.join()
         finally:
+            hold_signals()
             # close() joins the monitor (which writes the summary and timestamps),
             # then closes the cameras; system.close() would race the monitor on a
             # Ctrl-C and lose them.

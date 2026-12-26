@@ -1,0 +1,1 @@
+../../../../arduino/triggerbox/fw_build_info.h

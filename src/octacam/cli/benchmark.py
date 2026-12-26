@@ -15,12 +15,16 @@ from typing import Annotated, Self
 import typer
 
 from octacam.cli._common import (
+    Sets,
     Verbose,
     command,
+    lock_rig,
     open_rig,
+    positive,
     resolve_config_arg,
     stderr_console,
     warn_if_transcoding,
+    with_sets,
 )
 
 log = logging.getLogger("octacam")
@@ -154,6 +158,15 @@ def _render_benchmark(report) -> None:
             Text(
                 f"  \N{CHECK MARK} {r.target_fps:g} fps is ACHIEVABLE",
                 style="bold green",
+            )
+        )
+    elif r.software_only and r.bottleneck != diag.ENCODE:
+        console.print(
+            Text(
+                f"  ? {r.target_fps:g} fps was not reached with software triggers, "
+                "which are slower than this rig's own: measure the free run "
+                "(without --no-freerun) for a verdict",
+                style="bold yellow",
             )
         )
     else:
@@ -295,6 +308,7 @@ def _render_benchmark(report) -> None:
 
 @command
 def benchmark(
+    ctx: typer.Context,
     config_dir: Annotated[
         Path,
         typer.Argument(
@@ -308,13 +322,19 @@ def benchmark(
     fps: Annotated[
         float | None,
         typer.Option(
-            "--fps", "-f", help="Target fps to test (default: from the config)."
+            "--fps",
+            "-f",
+            help="Target fps to test (default: from the config).",
+            callback=positive,
         ),
     ] = None,
     duration: Annotated[
         float,
         typer.Option(
-            "--duration", "-d", help="Seconds per measurement window (each scenario)."
+            "--duration",
+            "-d",
+            help="Seconds per measurement window (each scenario).",
+            callback=positive,
         ),
     ] = 5.0,
     find_max: Annotated[
@@ -357,6 +377,7 @@ def benchmark(
         bool,
         typer.Option("--json", help="Emit the report as JSON instead of the table."),
     ] = False,
+    sets: Sets = None,
     verbose: Verbose = False,
 ) -> None:
     """Benchmark a rig: is the target fps achievable, what is the max, and what limits
@@ -376,13 +397,14 @@ def benchmark(
     from octacam.config import RecordingSettings, load_config_dir
 
     config_dir = resolve_config_arg(config_dir)
-    config = load_config_dir(config_dir)
+    config = with_sets(load_config_dir(config_dir), sets)
     settings = RecordingSettings.from_config(config, fps=fps)
     if record_form is not None:
         settings.record_form = record_form.value
 
     warn_if_transcoding()
 
+    lock_rig(ctx, config_dir)
     system = open_rig(config, config_dir, backend)
     try:
         log.info(
@@ -413,8 +435,8 @@ def benchmark(
     else:
         _render_benchmark(report)
 
-    # The verdict comes from a software-trigger trial. Hardware-triggered cameras
-    # overlap exposure and transfer, so on an external rig it is only a lower
-    # bound, not a failure.
-    if not report.achievable and settings.trigger_source != "external":
+    # A software-trigger trial is only a lower bound for a rig its board triggers;
+    # an encoder that is too slow is too slow for both.
+    bound_only = report.software_only and report.bottleneck != diag.ENCODE
+    if not report.achievable and not bound_only:
         raise typer.Exit(1)

@@ -473,6 +473,8 @@ def write_board_syncs(
     from octacam.files import atomic_write_text
 
     boards = [b for t in takes if (b := read_board_take(t)) is not None]
+    if all(b.has_thorsync for b in boards):
+        return []
     given = {b.take for b in boards}
     pool = boards + [
         b for t in references if t not in given and (b := read_board_take(t))

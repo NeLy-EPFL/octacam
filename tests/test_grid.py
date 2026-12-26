@@ -228,6 +228,33 @@ def test_grid_letterboxes_non_uniform_sizes(tmp_path):
     assert a.min() > 60 and a.max() < 140, (int(a.min()), int(a.max()))
 
 
+def test_a_short_video_turns_black_instead_of_ending_the_grid(tmp_path, caplog):
+    # A camera that died mid-take must not cut the others' part of the grid.
+    for name, frames in (("a", 30), ("b", 10)):
+        source = f"color=white:size={W}x{H}:rate=10,format=gray"
+        subprocess.run(
+            [find_ffmpeg(), "-loglevel", "error", "-f", "lavfi", "-i", source]
+            + ["-frames:v", str(frames), "-c:v", "libx264", "-crf", "10"]
+            + [str(tmp_path / f"{name}.mp4")],
+            check=True,
+        )
+    with caplog.at_level(logging.WARNING, logger="octacam"):
+        out = build_grid_video(tmp_path, layout=[["b", "a"]])
+    assert out is not None
+    assert "b.mp4 ends 2.0 s before the longest video" in caplog.text
+    raw = subprocess.run(
+        [find_ffmpeg(), "-loglevel", "error", "-i", str(out)]
+        + ["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    grid = np.frombuffer(raw, dtype=np.uint8).reshape(-1, H, 2 * W)
+    assert len(grid) == 30
+    assert grid[5, :, :W].min() > 200  # b still runs
+    assert grid[20, :, :W].max() < 20  # b is over: black
+    assert grid[20, :, W:].min() > 200  # a runs on
+
+
 def test_fps_value_handles_degenerate_zero_denominator():
     # ffprobe emits "0/0" for a stream with no defined frame rate; it must not
     # raise ZeroDivisionError (it is called outside _probe_video's try/except).
@@ -441,6 +468,19 @@ def test_two_visualizations_do_not_rebuild_each_other(tmp_path, monkeypatch):
         NullReporter(),
     )
     assert built == [], f"rebuilt grids that were already current: {built}"
+
+
+def test_a_grid_needs_an_ffmpeg_with_its_encoder(tmp_path, monkeypatch, caplog):
+    # The bundled ffmpeg has no NVENC. The grid must ask for one that does, and be
+    # skipped where there is none: raising ended the run before its last transfer.
+    def none_has_it(require_encoder=None):
+        raise RuntimeError(f"no ffmpeg with {require_encoder}")
+
+    monkeypatch.setattr("octacam.grid.find_ffmpeg", none_has_it)
+    _gray_mp4_sized(tmp_path, "a", 64, 48, 100)
+    grid = build_grid_video(tmp_path, [["a"]], ffmpeg_params="-c:v h264_nvenc -cq 19")
+    assert grid is None
+    assert "no ffmpeg with h264_nvenc" in caplog.text
 
 
 def test_a_grid_older_than_its_source_is_still_rebuilt(tmp_path, monkeypatch):

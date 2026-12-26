@@ -92,14 +92,12 @@ class Assignment:
     no pulse of the train and is discarded); `missed` the pulses skipped
     since the previous frame; `residual_ns` how much later this exposure
     trails its pulse than the previous frame trailed its own (the interval's
-    excursion from a whole number of periods), and `late_ns` that excursion
-    when it exceeds the late threshold (both 0 when the index came from a
-    trigger sequence rather than a timestamp).
+    excursion from a whole number of periods; 0 when the index came from a trigger
+    sequence rather than a timestamp).
     """
 
     pulse: int | None
     missed: range = range(0)
-    late_ns: int = 0
     residual_ns: int = 0
 
     @property
@@ -235,8 +233,7 @@ class PulseTracker:
         excursion = int(round(dt - steps * self._period))  # noqa: RUF046
         missed = range(self.last_pulse + 1, pulse)
         self.missed.extend(missed)
-        late = excursion if excursion > self.late_threshold_ns else 0
-        if late:
+        if excursion > self.late_threshold_ns:
             self.late.append(pulse)
         if steps == 1 and abs(excursion) < self._nominal * _CLEAN_FRACTION:
             self._clean_intervals += 1
@@ -250,7 +247,7 @@ class PulseTracker:
             self._backlog = max(0, self._backlog + dh - dt)
         if host_ns is not None:
             self._last_host = host_ns
-        return Assignment(pulse, missed, late, excursion)
+        return Assignment(pulse, missed, excursion)
 
     # ----------------------------------------------------------- internals
 

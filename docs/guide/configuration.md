@@ -16,7 +16,9 @@ subfolder is a snapshot of the setup it was recorded with, and
 Everything below is optional and has a sensible default — an empty or missing
 `octacam_config.toml` uses all detected cameras with defaults. octacam parses the
 file **leniently**: a malformed value is warned about and falls back to its
-default rather than crashing the rig.
+default rather than crashing the rig, and a key octacam does not know (often a
+typo) is warned about with the key it probably meant. `octacam doctor
+<config_dir>` lists every such warning, so check a new or edited config with it.
 
 See [configs/](https://github.com/NeLy-EPFL/octacam/tree/main/configs) for
 complete, working examples.
@@ -73,7 +75,7 @@ trigger_source = "software"    # software | managed | external
 directory = "/data/octacam"
 relative_directory = "%y%m%d-genotype/Fly1/001-bhv"   # strftime template
 
-save_method = "ffmpeg"         # ffmpeg | raw
+save_method = "ffmpeg"         # ffmpeg | nvenc | raw
 ffmpeg_params = "-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p"
 save_transformed = true
 save_timestamps = false
@@ -81,27 +83,34 @@ save_timestamps = false
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `fps` | `100.0` | Frame rate. |
-| `duration` | `5.0` | Recording length, in `duration_unit`. |
+| `fps` | `100.0` | Frame rate (above 0). |
+| `duration` | `5.0` | Recording length, in `duration_unit` (above 0). |
 | `duration_unit` | `"seconds"` | `frames` \| `seconds` \| `minutes` \| `hours`. |
 | `trigger_source` | `"software"` | `software`, `managed` (octacam drives the hardware trigger), or an `external` hardware trigger. |
 | `preview_trigger_source` | `"auto"` | How preview is triggered so it approximates the recording: `auto` (mirror `trigger_source`), `software`, or `free_running`. |
 | `directory` | `"./"` | Base save directory. |
-| `relative_directory` | `""` | Sub-path appended to `directory`; a `strftime` template (e.g. `%y%m%d/…`), so trials sort into a date/subject/trial tree. |
-| `save_method` | `"ffmpeg"` | `ffmpeg` (encoded video) or `raw` (a `.raw` byte dump per camera). |
+| `relative_directory` | `""` | Sub-path appended to `directory`; a `strftime` template (e.g. `%y%m%d/…`), so trials sort into a date/subject/trial tree. The date is filled in when octacam starts; a GUI left open overnight warns when the folder still has the old one. |
+| `save_method` | `"ffmpeg"` | `ffmpeg` (video encoded on the CPU), `nvenc` (H.264 encoded on an NVIDIA GPU) or `raw` (a `.raw` byte dump per camera). |
 | `ffmpeg_params` | ultrafast x264, see above | Encoder args used at record time. octacam writes Mono8 frames as full-range 4:2:0 (`yuv420p`, neutral chroma), so the pixel values are unchanged. An older `-pix_fmt gray` (monochrome 4:0:0) is also written as `yuv420p` for libx264/libx265, because NVIDIA hardware decoders (VLC's default on an NVIDIA machine) show 4:0:0 H.264 as flat gray frames. Frames with an odd width or height stay 4:0:0, since 4:2:0 can't encode them. |
+| `nvenc_params` | `-c:v h264_nvenc -preset p5 -tune hq -rc vbr -cq 16 -bf 0 -pix_fmt yuv420p` | Encoder args used at record time with `save_method = "nvenc"`. |
+| `max_nvenc_sessions` | what the GPU allows | How many cameras to encode on the GPU at once; the others are encoded on the CPU. With `save_method = "nvenc"`, `octacam doctor <config_dir>` prints what the GPU allows. |
+| `writer_queue_size` | `64` | Frames each camera may have waiting for its encoder. More rides out a longer stall and takes more memory (this many frames per camera). |
 | `save_transformed` | `true` | Bake each camera's rotation/flips into the file (see [Recording](recording.md#transformed-vs-raw-frames)). |
 | `save_timestamps` | `false` | Also write a single compressed per-frame timestamp file (`timestamps.npz`, in the recording's `octacam_recording/` subfolder) covering all cameras. |
 
 ## `[transcode]`
 
 Encoder args `octacam process` uses to re-encode recordings to archival mp4.
-Usually a slower, higher-quality preset than the record-time params.
+Usually a slower preset than the record-time params. `slow` is a good choice:
+`veryslow` takes more than twice as long for files about 2% smaller.
 
 ```toml
 [transcode]
-ffmpeg_params = "-c:v libx264 -preset veryslow -crf 20 -pix_fmt yuv420p"
+ffmpeg_params = "-c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p"
+jobs = 2                             # videos transcoded at once (default)
 ```
+
+`jobs = 2` suits a machine with many cores, where one encode leaves most of them idle. Set `1` on a small machine, or for a GPU encoder with few sessions.
 
 ## `[transfer]`
 
@@ -117,7 +126,7 @@ delete_after_transfer = false        # keep the local recording (default)
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `directory` | `""` | Destination base folder; recordings mirror into it under their relative directory. Blank disables transfer. |
+| `directory` | `""` | Destination base folder; recordings mirror into it under their relative directory. Date codes such as `%y%m%d` mean the day of the recording. Blank disables transfer. |
 | `checksum` | `true` | blake2b content-verify each copy. `false` = faster size-only verify. |
 | `delete_after_transfer` | `false` | Remove the local recording once every file in it is accounted for at the destination: content-verified copies, and each capture once its mp4 is there. See [Deleting the local copy](processing.md#transfer). |
 
@@ -128,10 +137,10 @@ See [Processing → Transfer](processing.md#transfer).
 `[users.<initials>]` lists who records on this rig, each with where their data
 goes. Picking a user (the Record tab's **User**, or `--user MD` on `gui` and
 `record`) replaces `[transfer].directory` with theirs, gives each plugin their
-own folders (a sub-table named after the plugin), brings back the last folder
-name they recorded under, and notes them in each recording's summary. The last
-user is remembered on this machine; `octacam record` without `--user` records
-as them, and warns so, naming where the data goes.
+own folders (a sub-table named after the plugin), brings back the folder name they
+used earlier that day (else the config's), and notes them in each recording's
+summary. The last user is remembered on this machine; `octacam record` without
+`--user` records as them, and warns so, naming where the data goes.
 
 ```toml
 [users.MD]
@@ -244,6 +253,7 @@ cameras and resolves the save/transfer paths:
 
 ```bash
 octacam doctor <config_dir>
+octacam doctor <config_dir> --set record.save_method=nvenc   # with a key changed
 ```
 
 See [`doctor`](../cli.md#octacam-doctor).

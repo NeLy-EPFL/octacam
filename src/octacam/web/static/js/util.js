@@ -39,18 +39,27 @@ export function clamp(value, lo, hi) {
 }
 
 // Clamp a number input to its min/max attributes; returns the clamped value
-// and writes it back if it changed.
-export function clampInput(input) {
+// and writes it back if it changed. A blank one gets `fallback`: the value in
+// force, by default the one the page was made with.
+export function clampInput(input, fallback = parseFloat(input.defaultValue)) {
   let v = parseFloat(input.value);
   const lo = input.min !== "" ? parseFloat(input.min) : -Infinity;
   const hi = input.max !== "" ? parseFloat(input.max) : Infinity;
+  if (!Number.isFinite(v)) v = fallback;
   if (!Number.isFinite(v)) v = Number.isFinite(lo) ? lo : 0;
   const c = clamp(v, lo, hi);
   if (String(c) !== input.value) input.value = c;
   return c;
 }
 
-export function formatBytes(n) {
+// Lost frames, of a camera or a take: `missed` trigger pulses gave no frame, and
+// where the video is filled for them `dropped` counts them too.
+export function lossText(dropped, missed) {
+  if (!dropped) return missed ? `${missed} missed` : "";
+  return `${dropped} dropped${missed ? ` (${missed} missed)` : ""}`;
+}
+
+export function formatBytes(n, digits = 2) {
   const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let v = Math.max(0, n);
   let i = 0;
@@ -58,7 +67,7 @@ export function formatBytes(n) {
     v /= 1000;
     i += 1;
   }
-  return `${v.toFixed(2)} ${units[i]}`;
+  return `${v.toFixed(digits)} ${units[i]}`;
 }
 
 export function formatHMS(ms) {
@@ -73,9 +82,15 @@ export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const openModals = [];
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") openModals.at(-1)?.dismiss();
+});
+
 // A .modal overlay: open() shows it, moves focus into its card and traps Tab
 // there; close() hides it and gives focus back to the opener. A backdrop click
-// or Escape calls dismiss(), which a subclass overrides to resolve a choice.
+// or Escape calls dismiss(), which a subclass overrides to resolve a choice; with
+// one modal over another, Escape reaches the top one only.
 export class Modal {
   constructor(overlay) {
     this.overlay = overlay;
@@ -98,9 +113,6 @@ export class Modal {
     overlay.addEventListener("click", (e) => {
       if (e.target === overlay) this.dismiss();
     });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this.isOpen) this.dismiss();
-    });
   }
 
   get isOpen() {
@@ -121,6 +133,7 @@ export class Modal {
   open(first) {
     if (this.isOpen) return;
     this.overlay.classList.remove("hidden");
+    openModals.push(this);
     this.opener = document.activeElement;
     this.card.addEventListener("keydown", this._trapTab);
     (first || this._focusable()[0] || this.card).focus();
@@ -129,6 +142,7 @@ export class Modal {
   close() {
     if (!this.isOpen) return;
     this.overlay.classList.add("hidden");
+    openModals.splice(openModals.indexOf(this), 1);
     this.card.removeEventListener("keydown", this._trapTab);
     const opener = this.opener;
     this.opener = null;
@@ -140,10 +154,37 @@ export class Modal {
   }
 }
 
+// The settings changes on their way to the server (see settingsSaved).
+const pendingChanges = new Set();
+
+// Once no settings change is on its way: whether all were taken. An answer can send
+// the next one (a second rotation waits for the first), before the timer runs.
+export async function settingsSaved() {
+  let saved = true;
+  while (pendingChanges.size) {
+    const answers = await Promise.allSettled([...pendingChanges]);
+    saved &&= answers.every((a) => a.status === "fulfilled" && a.value.ok);
+    await new Promise((resolve) => setTimeout(resolve));
+  }
+  return saved;
+}
+
 // fetch wrapper: returns {ok, status, data} where data is the parsed JSON
-// body (or null). Network errors propagate as exceptions.
-export async function api(method, url, body) {
+// body (or null). Network errors, and no answer within `timeoutMs` when given,
+// propagate as exceptions.
+export function api(method, url, body, options) {
+  const answer = send(method, url, body, options);
+  if (method === "PUT" || url === "/api/users/select") {
+    pendingChanges.add(answer);
+    const done = () => pendingChanges.delete(answer);
+    answer.then(done, done);
+  }
+  return answer;
+}
+
+async function send(method, url, body, { timeoutMs } = {}) {
   const opts = { method };
+  if (timeoutMs) opts.signal = AbortSignal.timeout(timeoutMs);
   if (body !== undefined) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
@@ -160,10 +201,10 @@ export async function api(method, url, body) {
 
 // api() for a caller that only needs the outcome: the JSON body on success
 // ({} when empty), else null after notify("error", "<action> failed: ...").
-export async function request(method, url, body, { action, notify } = {}) {
+export async function request(method, url, body, { action, notify, timeoutMs } = {}) {
   let r;
   try {
-    r = await api(method, url, body);
+    r = await api(method, url, body, { timeoutMs });
   } catch {
     notify?.("error", `${action} failed: server unreachable`);
     return null;

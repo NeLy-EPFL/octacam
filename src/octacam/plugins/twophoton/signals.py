@@ -1,20 +1,12 @@
-"""Verify a ThorSync<->behavior pairing by reading its actual recorded signals.
+"""What ThorSync recorded of a take: the signals its pairing is checked by.
 
-`twophoton_transfer.py` pairs a behavior take with a ThorSync/ThorImage folder
-by wall-clock time overlap alone -- a heuristic. Real-data testing found it can
-be made airtight instead, whenever ThorSync actually ran: a `SyncData*`
-folder's `Episode*.h5` records the Arduino's camera-trigger pulse on its own
-DAQ clock (digital input channel `Cameras`), and its edge count on a real
-recording matched **exactly** the paired take's own recorded frame count
-(19399 == 19399); `FrameOut`'s edge count likewise matched ThorImage's own
-`Experiment.xml <Timelapse timepoints="...">` (1500 == 1500). `CaptureOn`
-gates the DAQ's own "recording active" window (one rising + one falling edge
-per take actually recorded -- treated generically as N >= 0 segments here, since
-a `SyncData` folder can span more than one take).
-
-This only helps when a `SyncData` folder exists at all -- a purely
-ThorImage-only session (confirmed real case) has no signal to check against,
-and stays on the timestamp-only path in `twophoton_transfer.py`.
+A `SyncData*` folder's `Episode*.h5` holds the Arduino's camera-trigger pulses on
+the DAQ's own clock (digital input `Cameras`): as many edges as the take has
+frames. `FrameOut` has one per 2P frame (`Experiment.xml`'s `<Timelapse
+timepoints>`), and `CaptureOn` is high while ThorImage captures: one segment per
+take the episode spans. `matching` pairs by them, among the captures that started
+with the take, as takes of a day are mostly equally long. A session without
+ThorSync has no signal to check and is paired by time alone.
 
 Everything here is best-effort and never raises: `h5py` is an optional
 dependency (the `twophoton` extra) so a rig without it -- or a corrupt/
@@ -29,6 +21,12 @@ import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from octacam.plugins.twophoton.layout import DELETING_SUFFIX
+
+if TYPE_CHECKING:
+    import h5py
 
 log = logging.getLogger("octacam")
 
@@ -129,24 +127,28 @@ class CaptureSegment:
         return (self.end_sample - self.start_sample) / self.sample_rate
 
 
-def _rising_edge_indices(signal) -> list[int]:
-    """Sample indices where *signal* transitions from 0 to non-zero -- a
-    signal already high at the first sample rises at 0 (ThorSync started
-    after the capture: its CaptureOn segment must not be lost).
+# Samples of a digital line read at a time: ten minutes at 100 kHz are 240 MB a
+# line, on a computer that may be recording.
+_CHUNK_SAMPLES = 4_000_000
+
+
+def _edges(line: h5py.Dataset) -> tuple[list[int], list[int]]:
+    """The samples where *line* (a column of an episode) goes from 0 to non-zero
+    and back. One already high at the first sample rises at 0: ThorSync started
+    after the capture, whose segment must not be lost.
     """
     import numpy as np
 
-    nonzero = signal.astype(bool)
-    diff = np.diff(nonzero.astype(np.int8), prepend=np.int8(0))
-    return [int(i) for i in np.flatnonzero(diff == 1)]
-
-
-def _falling_edge_indices(signal) -> list[int]:
-    import numpy as np
-
-    nonzero = signal.astype(bool)
-    diff = np.diff(nonzero.astype(np.int8))
-    return [int(i) for i in np.flatnonzero(diff == -1) + 1]
+    rises: list[int] = []
+    falls: list[int] = []
+    level = False
+    for start in range(0, len(line), _CHUNK_SAMPLES):
+        high = line[start : start + _CHUNK_SAMPLES, 0].astype(bool)
+        changes = np.flatnonzero(np.diff(high, prepend=level))
+        rises += (changes[high[changes]] + start).tolist()
+        falls += (changes[~high[changes]] + start).tolist()
+        level = bool(high[-1])
+    return rises, falls
 
 
 # The board stops stop_idle_ms after its input's last pulse (FrameOut): the
@@ -192,9 +194,9 @@ def read_capture_segments(sync_folder: Path) -> list[CaptureSegment] | None:
         )
     episode_path = episodes[0]
     # One full read per episode per process: matching, the sweep's
-    # correlation and the manifest all ask, and each read is ~384 MB of a
-    # 32 M-sample episode over the network. Keyed by size + mtime, so a file
-    # still growing is never served stale.
+    # correlation and the manifest all ask, and each read is hundreds of MB over
+    # the network. Keyed by size + mtime, so a file still growing is never served
+    # stale.
     try:
         stat = episode_path.stat()
         cache_key = (str(episode_path), stat.st_size, stat.st_mtime)
@@ -205,9 +207,13 @@ def read_capture_segments(sync_folder: Path) -> list[CaptureSegment] | None:
     segments = _load_segments(cache_key) if cache_key is not None else None
     if segments is None:
         segments = _read_capture_segments(sync_folder, episode_path)
-        if cache_key is not None and segments is not None:
-            _save_segments(cache_key, segments)
-    if cache_key is not None and segments is not None:
+        # Without a rate the settings may not have been readable just now: kept,
+        # its captures would be misplaced in time for good.
+        rated = segments is not None and all(s.sample_rate for s in segments)
+        if cache_key is None or segments is None or not rated:
+            return segments
+        _save_segments(cache_key, segments)
+    if cache_key is not None:
         _SEGMENT_CACHE[cache_key] = tuple(segments)
     return segments
 
@@ -270,30 +276,27 @@ def _read_capture_segments(
 
     import h5py
 
-    def _column(group: h5py.Group, name: str):
+    def line(group: h5py.Group, name: str) -> tuple[list[int], list[int]]:
         node = group.get(name)
-        return node[:, 0] if isinstance(node, h5py.Dataset) else None
+        return _edges(node) if isinstance(node, h5py.Dataset) else ([], [])
 
     try:
         with h5py.File(episode_path, "r") as f:
             di = f.get("DI")
             if not isinstance(di, h5py.Group):
                 return None
-            capture_on = _column(di, _CAPTUREON_CHANNEL)
-            if capture_on is None:
+            capture_on = di.get(_CAPTUREON_CHANNEL)
+            if not isinstance(capture_on, h5py.Dataset):
                 return None
-            cameras = _column(di, _CAMERAS_CHANNEL)
-            frameout = _column(di, _FRAMEOUT_CHANNEL)
+            n_samples = len(capture_on)
+            rises, falls = _edges(capture_on)
+            cameras_edges_all, _ = line(di, _CAMERAS_CHANNEL)
+            frameout_edges_all, frameout_falls = line(di, _FRAMEOUT_CHANNEL)
     except Exception:
         log.warning("twophoton verify: could not read %s", episode_path, exc_info=True)
         return None
 
-    rises = _rising_edge_indices(capture_on)
-    falls = _falling_edge_indices(capture_on)
-    cameras_edges_all = _rising_edge_indices(cameras) if cameras is not None else []
-    frameout_edges_all = _rising_edge_indices(frameout) if frameout is not None else []
-    frameout_falls = _falling_edge_indices(frameout) if frameout is not None else []
-    frameout_high_at_end = frameout is not None and bool(frameout[-1])
+    frameout_high_at_end = len(frameout_edges_all) > len(frameout_falls)
 
     segments: list[CaptureSegment] = []
     # Pair each rise with the next fall after it -- tolerates a trailing
@@ -301,7 +304,6 @@ def _read_capture_segments(
     # it rather than guessing an end sample.
     fall_iter = iter(falls)
     next_fall = next(fall_iter, None)
-    n_samples = len(capture_on)
     for i, rise in enumerate(rises):
         while next_fall is not None and next_fall <= rise:
             next_fall = next(fall_iter, None)
@@ -417,8 +419,8 @@ def read_segment_edge_times(
                 frameout, h5py.Dataset
             ):
                 return None
-            cameras_col = cameras[:, 0]
-            frameout_col = frameout[:, 0]
+            cameras_edges, _ = _edges(cameras)
+            frameout_edges, _ = _edges(frameout)
     except Exception:
         log.warning("synced render: could not read %s", episodes[0], exc_info=True)
         return None
@@ -426,13 +428,14 @@ def read_segment_edge_times(
     start = segment.start_sample
     cameras_end = segment.cameras_end_sample or segment.end_sample
 
-    def _times(col, end: int) -> list[float]:
-        return [
-            (e - start) / rate for e in _rising_edge_indices(col) if start <= e < end
-        ]
+    def _times(edges: list[int], end: int) -> list[float]:
+        return [(e - start) / rate for e in edges if start <= e < end]
 
     # The camera pulses run past the capture by the synced stop's idle time.
-    return _times(cameras_col, cameras_end), _times(frameout_col, segment.end_sample)
+    return (
+        _times(cameras_edges, cameras_end),
+        _times(frameout_edges, segment.end_sample),
+    )
 
 
 def _active_board(settings_xml: Path):
@@ -563,7 +566,11 @@ def latest_thorsync_limit(source_root: Path) -> tuple[Path, float | None] | None
     when the share holds no SyncData folder or can't be listed.
     """
     try:
-        folders = [d for d in source_root.glob("*/SyncData*") if d.is_dir()]
+        folders = [
+            d
+            for d in source_root.glob("*/SyncData*")
+            if d.is_dir() and not d.name.endswith(DELETING_SUFFIX)
+        ]
         newest = max(folders, key=lambda d: d.stat().st_mtime, default=None)
     except OSError:
         return None

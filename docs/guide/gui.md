@@ -22,16 +22,26 @@ By default it binds to `http://127.0.0.1:8765` and opens your default browser.
 
 If the config directory is omitted it defaults to the current directory (`.`).
 
-## Instant startup
+## While octacam starts
 
-The GUI serves the page **before** it opens the cameras, so it appears
-immediately — time-to-first-paint no longer waits on vendor-SDK camera
-enumeration or a trigger-board handshake. The preview area shows a *"Connecting
-to cameras…"* placeholder while the cameras and serial plugins are opened in
-parallel on a background thread; the grid fills in on its own once they are
-ready, with no reload. If the cameras cannot be opened (for example another
-octacam already holds them — see below), the reason is shown in the preview area
-instead of a spinner, and the server stays up.
+The page opens before the cameras do and says *"Connecting to cameras…"*; the images
+appear by themselves, without a reload. If the cameras cannot be opened, for example
+because another octacam holds them (see below), the reason is shown in their place.
+
+## During a take
+
+A bar above the cameras, on every tab, shows the time left, the lost frames, the
+disk space (after ten seconds as the time it will last, in red when that is
+shorter than the take) and the worst message so far, with a **Stop** button. The
+time left is also in the browser tab's title. A camera that stops delivering
+frames is marked **NO FRAMES** on its image. Afterwards the bar says where the
+take was saved, how many frames each camera has, and whether they are aligned,
+until the next start. "Alignment at the start not checked" is not an error: when
+the first frame of each camera arrived cannot be compared between cameras that
+differ in model, image size or exposure.
+
+Press `?` for the keyboard shortcuts. `Ctrl+Enter` starts and stops a recording
+from any tab; a value you were typing is applied first.
 
 ## The tabs
 
@@ -48,9 +58,12 @@ instead of a spinner, and the server stays up.
   [Processing](processing.md) and [Users](configuration.md#users).
 - **Camera** — per-camera sensor controls (exposure, gain, ROI). Save them back
   to the per-camera sensor file from the *Save…* dialog.
-- **View** — arrange the preview layout and set each camera's rotation/flips.
-  These display transforms are baked into recordings by default (see
-  [transformed vs raw](recording.md#transformed-vs-raw-frames)).
+- **View** — set each camera's rotation and flips, and show a crosshair. Drag the
+  tiles themselves to arrange them. Rotation and flips are baked into recordings
+  by default (see [transformed vs raw](recording.md#transformed-vs-raw-frames)),
+  so they are the same in every browser and locked during a take. octacam starts
+  with the config's again unless you save them; a note above the buttons at the
+  bottom names the cameras not saved yet.
 - **Benchmark** — test whether a target frame rate is achievable on this rig and
   find the limiting step (the same check as `octacam benchmark`).
 - **Flywheel** / **2-Photon** / **Triggerbox** — appear only when the matching
@@ -64,8 +77,10 @@ directory — even on a different `--port` — is refused with a clear message
 rather than fighting over the cameras. Two genuinely different configs can run
 side by side.
 
-If the chosen port is already taken, octacam fails immediately and suggests a
-free one, instead of dying later with an opaque error.
+Several browsers can show one octacam at once: they share its settings, rotations
+and light program. When two change the triggers or lights at the same moment, the
+second is told to make the change again. A page left open from an earlier octacam
+reloads by itself.
 
 ## Automatic browser open
 
@@ -80,16 +95,30 @@ In those cases it prints the URL so you can open it yourself.
 
 ## Remote operation over SSH
 
-Keep the default loopback bind and forward the port from your machine:
+Keep the default loopback bind, forward the port from your machine, and start octacam in
+that shell:
 
 ```bash
-ssh -L 8765:127.0.0.1:8765 <rig-hostname> octacam gui <config_dir>
+ssh -L 8765:127.0.0.1:8765 <rig-hostname>
+octacam gui <config_dir> --port 8765      # on the rig
 # then open http://localhost:8765
 ```
+
+Closing the browser tab does not stop octacam: press Ctrl-C in its shell, or use the
+GUI's shut-down button. When the connection drops, a take that is running finishes and
+octacam then stops. To keep it running, start it inside `tmux` on the rig.
 
 This runs octacam on the rig and tunnels the GUI to your browser — no need to
 expose the server on the network. octacam raises the websocket keepalive window
 so the preview stream survives a congested tunnel.
+
+If the page only says that octacam answers its own page, you reached it under
+another name than `localhost` (a tunnel shared with other computers, a proxy).
+Start octacam with `--host 0.0.0.0` for that, and read the warning below first.
+
+!!! warning "`--host 0.0.0.0` has no login"
+    Anyone who can reach the rig over the network can then watch the cameras and
+    start or stop recordings.
 
 !!! warning "Transcoding competes with capture"
     Transcoding (via `octacam process`) is CPU-heavy and can cause dropped

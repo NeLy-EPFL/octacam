@@ -9,7 +9,9 @@ acquisition-bound.
 
 import json
 import math
+import threading
 import time
+from functools import partial
 from itertools import pairwise
 
 import pytest
@@ -432,10 +434,41 @@ def test_diagnose_external_trigger_skips_max_search(fake_system):
     # max-fps sweep is meaningless for a hardware-clocked rig and is skipped.
     assert report.ceilings is not None
     assert report.measured_max_fps is None
-    assert any("external hardware trigger" in n for n in report.notes)
+    assert any("records with a hardware trigger" in n for n in report.notes)
     # ...but the free-run ceiling still gives the external rig a hardware max.
     assert report.ceilings.freerun_fps
     assert report.hardware_max_fps is not None
+
+
+@pytest.mark.parametrize("source", ["managed", "external"])
+def test_a_hardware_triggered_rig_is_judged_by_its_free_run(
+    fake_system, monkeypatch, source
+):
+    # A software trigger is slower than the board: its failure says nothing here.
+    def ceiling(fps):
+        return lambda cameras, *a, **k: {c.serial_number: fps for c in cameras}
+
+    monkeypatch.setattr(dg, "measure_grab_ceiling", ceiling(20.0))
+    monkeypatch.setattr(dg, "measure_grab_ceiling_solo", ceiling(20.0))
+    settings = RecordingSettings(fps=60.0, trigger_source=source)
+
+    def verdict(free_run_fps, **kwargs):
+        monkeypatch.setattr(dg, "measure_freerun_ceiling", ceiling(free_run_fps))
+        return dg.diagnose(
+            fake_system,
+            settings,
+            target_fps=60.0,
+            duration_s=0.3,
+            sink="null",
+            **kwargs,
+        )
+
+    assert verdict(100.0).achievable
+    slow = verdict(40.0)
+    assert not slow.achievable
+    assert slow.bottleneck != dg.NONE
+    assert not slow.software_only
+    assert verdict(100.0, measure_freerun=False).software_only
 
 
 # --------------------------------------------------------------- free-run ceiling
@@ -869,3 +902,33 @@ def test_cli_benchmark_report_shows_queue_peaks_of_the_rigs_queue(
     out = capsys.readouterr().out
     assert " of 7" in out
     assert " of 64" not in out
+
+
+@pytest.mark.parametrize("step", ["measure_grab_ceiling", "measure_encode_ceiling"])
+def test_ctrl_c_ends_the_measuring_threads(fake_system, monkeypatch, step):
+    # Left running, they kept `octacam benchmark` from ever exiting.
+    def interrupt(*_a, **_k):
+        raise KeyboardInterrupt
+
+    if step == "measure_grab_ceiling":
+        monkeypatch.setattr(dg, "_wait", interrupt)
+        call = partial(dg.measure_grab_ceiling, list(fake_system), 60.0)
+    else:
+        join = threading.Thread.join
+        joins = []
+
+        def interrupt_first(thread, timeout=None):
+            joins.append(thread)
+            if len(joins) == 1:
+                raise KeyboardInterrupt
+            return join(thread, timeout)
+
+        monkeypatch.setattr(threading.Thread, "join", interrupt_first)
+        raw = RecordingSettings(save_method="raw").video_format()
+        call = partial(
+            dg.measure_encode_ceiling, {"s": raw}, {"s": (64, 48)}, 30.0, 60.0
+        )
+    with pytest.raises(KeyboardInterrupt):
+        call()
+    left = [t.name for t in threading.enumerate() if t.name[:5] in ("rate-", "encce")]
+    assert left == []

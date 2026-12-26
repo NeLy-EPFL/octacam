@@ -52,6 +52,7 @@ from octacam import firmware as fw
 from octacam.plugins.serial import SerialLink, SerialPlugin
 from octacam.plugins.twophoton.layout import TAKE_INFO_FILENAME
 from octacam.plugins.twophoton.process import TwoPhotonSteps
+from octacam.plugins.twophoton.settings import TwoPhotonSettings
 
 log = logging.getLogger("octacam")
 
@@ -333,6 +334,17 @@ class TwoPhotonPlugin(SerialPlugin[TwoPhotonLink]):
     reconnect_path = "/api/twophoton/reconnect"
     state_topic = "twophoton_state"
     process_steps = TwoPhotonSteps
+    known_options: ClassVar = {
+        "device": (),
+        "baud": (),
+        "default_fps": (),
+        "default_duration_ms": (),
+        "auto_flash": (),
+        "match_thorimage": (),
+        "stop_idle_ms": (),
+        "max_duration_s": (),
+        **dict.fromkeys(TwoPhotonSettings.model_fields, ()),
+    }
     # Each user's own 2P folder on the share ([users.MD.twophoton] source).
     user_options: ClassVar[dict[str, str]] = {
         "source": "Your 2P data on the share (ThorImage/ThorSync)"
@@ -551,10 +563,6 @@ class TwoPhotonPlugin(SerialPlugin[TwoPhotonLink]):
             report["edges"],
             report["high_ms"] / 1000,
         )
-
-    def _on_link_broken(self) -> None:
-        # Pushes ready=False: the GUI stops offering to arm a dead link.
-        self._set_state("idle")
 
     def teardown(self) -> None:
         self._watching.set()

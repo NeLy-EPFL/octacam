@@ -21,13 +21,15 @@ ulimit -Hn        # check the hard limit — an 8-camera rig needs ~1200
 
 ```bash
 cat /sys/module/usbcore/parameters/usbfs_memory_mb    # want 1000
-# set usbcore.usbfs_memory_mb=1000 on the kernel command line
 ```
+
+[Prepare the machine](../installation.md#prepare-the-machine-once) says how to raise it.
 
 ## "Another octacam instance is already running for this config"
 
 Only one octacam can own a rig's cameras at a time. Open the running instance's
-GUI in your browser, or stop it first. This guard is keyed on the config
+GUI in your browser, or stop it first (its shut-down button, or `kill <pid>`; both end a
+running take cleanly). This guard is keyed on the config
 directory, not the port — relaunching the same rig on a different `--port` is
 still refused. Two different configs can run at once.
 
@@ -52,8 +54,7 @@ octacam gui <config_dir> --port 8766
 
 If a config pins `backend = "flir"` without PySpin installed, octacam exits with a
 clear message. The FLIR vendor tier needs the Spinnaker SDK and its PySpin wheel
-(Spinnaker 4.4 ships PySpin wheels for cp310–cp314 — install the one matching your
-interpreter) — see
+(the cp314 one, which Spinnaker 4.4 brings) — see
 [Tier 1 — FLIR / Teledyne](../guide/backends.md#tier-1-flir-teledyne-spinnaker-pyspin).
 When PySpin is not installed, the default `auto` cascade instead drives FLIR
 cameras through the `spinnaker` C-API tier (or the pycameleon floor), so no pin is
@@ -110,7 +111,7 @@ Disable*).
 ## Colour looks wrong after transcoding
 
 octacam resolves an ffmpeg binary (bundled `imageio-ffmpeg` by default), and
-colour-range flags can differ between ffmpeg versions. `octacam doctor` reports
+color-range flags can differ between ffmpeg versions. `octacam doctor` reports
 which ffmpeg is in use and whether a different system ffmpeg is on `PATH`. To
 force a specific binary, set `OCTACAM_FFMPEG=/path/to/ffmpeg`.
 

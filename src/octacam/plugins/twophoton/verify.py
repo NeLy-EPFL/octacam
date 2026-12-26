@@ -7,10 +7,17 @@ says a copy was made, not that it was checked.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from octacam.plugins.twophoton.copying import verify_stack
+from octacam.plugins.twophoton.copying import (
+    Listing,
+    Verified,
+    listing,
+    stack_pages,
+    verify_stack,
+)
 from octacam.plugins.twophoton.matching import (
     TwoPhotonFolder,
     is_settled,
@@ -56,16 +63,25 @@ def find_copy(index: NasIndex, source: Path) -> Path | None:
     return next((c for c in same_name if _maybe_same_acquisition(source, c)), None)
 
 
-def compare(source: Path, copy: Path) -> list[str]:
-    """Every way *copy* differs from *source*; [] when all of it is there. A
-    ThorImage channel stacked on the copy is compared page by page with its
-    frames.
+def compare(source: Path, copy: Path, files: Listing) -> list[str]:
+    """Every way *copy* differs from *source*, whose files are *files*; [] when
+    all of it is there. A ThorImage channel stacked on the copy is compared page
+    by page with its frames. Raises OSError when a file cannot be read.
     """
     from octacam.plugins.twophoton.tiff import plan_assembly
 
+    if not files:
+        return ["the share folder holds no file"]
     problems: list[str] = []
     covered: set[Path] = set()
-    for channel in plan_assembly(source).ready:
+    plan = plan_assembly(source)
+    # Of a problem channel, some frames may be deleted already.
+    halved = [
+        c
+        for c in plan.problems
+        if (stack_pages(copy / c.dest_name) or 0) > len(c.source_files)
+    ]
+    for channel in [*plan.ready, *halved]:
         stack = copy / channel.dest_name
         if not stack.is_file():
             continue  # copied frame by frame: compared below
@@ -73,16 +89,16 @@ def compare(source: Path, copy: Path) -> list[str]:
         problem = verify_stack(stack, channel.source_files)
         if problem:
             problems.append(problem)
-    for src in sorted(p for p in source.rglob("*") if p.is_file()):
+    for rel in sorted(files):
+        src = source / rel
         if src in covered:
             continue
-        rel = src.relative_to(source)
         dst = copy / rel
         if not dst.is_file():
             problems.append(f"missing: {rel}")
         elif src.stat().st_size != dst.stat().st_size:
             problems.append(f"size mismatch: {rel}")
-        elif file_digest(src) != file_digest(dst):
+        elif file_digest(src) != file_digest(dst, uncached=True):
             problems.append(f"content mismatch: {rel}")
     return problems
 
@@ -93,8 +109,9 @@ class VerifyReport:
     not_transferred: int = 0
     writing: int = 0
     mismatched: int = 0
-    # The share folders found identical at the destination.
-    safe_paths: list[Path] = field(default_factory=list)
+    # The share folders found identical at the destination, with their files as
+    # they were compared.
+    safe_paths: Verified = field(default_factory=dict)
 
 
 def verify(
@@ -102,19 +119,33 @@ def verify(
 ) -> VerifyReport:
     """Report, folder by folder, which of *folders* are safe to delete."""
     report = VerifyReport()
+    ahead_s = index.clock_offsets_s(time.time())[0]
     for folder in sorted(folders, key=lambda f: f.path.name):
-        if not is_settled(folder, settle_s):
-            log.info("2P verify: %s still writing \N{EM DASH} skipped", folder.path)
-            report.writing += 1
+        files: Listing = {}
+        problems: list[str] = []
+        try:
+            if not is_settled(folder, settle_s, ahead_s=ahead_s):
+                log.info("2P verify: %s still writing \N{EM DASH} skipped", folder.path)
+                report.writing += 1
+                continue
+            copy = find_copy(index, folder.path)
+            if copy is not None:
+                files = listing(folder.path)
+                problems = compare(folder.path, copy, files)
+        except OSError as e:
+            report.mismatched += 1
+            log.error(
+                "2P verify: %s could not be read \N{EM DASH} do NOT delete: %s",
+                folder.path,
+                e,
+            )
             continue
-        copy = find_copy(index, folder.path)
         if copy is None:
             log.info(
                 "2P verify: %s not transferred yet \N{EM DASH} keep it", folder.path
             )
             report.not_transferred += 1
             continue
-        problems = compare(folder.path, copy)
         if problems:
             report.mismatched += 1
             log.error(
@@ -127,7 +158,7 @@ def verify(
             )
         else:
             report.safe += 1
-            report.safe_paths.append(folder.path)
+            report.safe_paths[folder.path] = (files, copy)
             log.info(
                 "2P verify: %s -> %s verified \N{EM DASH} safe to delete",
                 folder.path,

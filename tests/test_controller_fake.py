@@ -4,11 +4,14 @@ Proves the shared controller/grab-loop/writer/timestamps path works end to end
 without PYLON_CAMEMU, driven by the same software-trigger timer as the real rig.
 """
 
+import datetime
 import json
 
 import pytest
 from helpers import wait_until
 
+from octacam import controller as controller_module
+from octacam import session_cache
 from octacam.cameras import CameraSystem
 from octacam.config import RecordingSettings
 from octacam.controller import RecordingController, StartResult
@@ -88,6 +91,137 @@ def test_all_cameras_capture_the_same_frame_count(fake_system, tmp_path):
     # Every camera captured the same number, and none exceeded the intended cap.
     assert len(set(counts)) == 1, counts
     assert counts[0] == 50, counts  # round(50 fps * 1.0 s)
+
+
+def _settings(directory, relative):
+    return RecordingSettings(
+        fps=50.0,
+        duration_s=0.2,
+        save_dir=str(directory / relative),
+        record_directory=str(directory),
+        relative_directory=relative,
+        save_method="raw",
+    )
+
+
+def test_a_launch_starts_at_the_first_take_not_recorded_yet(fake_system, tmp_path):
+    (tmp_path / "Fly1" / "001").mkdir(parents=True)
+    (tmp_path / "Fly1" / "001" / "camera.mp4").touch()
+    # `process` moved this one to the server.
+    session_cache.record_recording(tmp_path / "Fly1" / "002", "s")
+    (tmp_path / "Fly1" / "003").mkdir()  # empty: nothing to lose
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "Fly1/001"), auto_preview=False
+    )
+    controller.start_at_free_take()
+    assert controller.snapshot()["settings"]["relative_directory"] == "Fly1/003"
+
+
+def test_a_running_take_keeps_its_number(fake_system, tmp_path):
+    """Choosing a user in another browser looks for a free take; the running one's
+    folder is taken, and its end counts up.
+    """
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "Fly1/001"), auto_preview=False
+    )
+    assert controller.start_recording().ok
+    controller.start_at_free_take()
+    assert controller.get_settings().relative_directory == "Fly1/001"
+    controller.join(timeout=20)
+    assert controller.get_settings().relative_directory == "Fly1/002"
+
+
+def test_a_take_that_crashed_is_not_reported_as_the_one_before(
+    fake_system, tmp_path, monkeypatch
+):
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "Fly1/001"), auto_preview=False
+    )
+    assert controller.start_recording().ok
+    controller.join(timeout=20)
+    assert controller.snapshot()["last_take"]["in_sync"]
+
+    def crash(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(controller_module.Take, "teardown", crash)
+    assert controller.start_recording().ok
+    controller.join(timeout=20)
+    last = controller.snapshot()["last_take"]
+    assert last["save_dir"].endswith("Fly1/002") and not last["in_sync"]
+    assert "crashed" in last["warnings"][0]
+
+
+def test_an_overwrite_is_confirmed_for_one_folder(fake_system, tmp_path):
+    (tmp_path / "Fly1" / "001").mkdir(parents=True)
+    (tmp_path / "Fly1" / "007").mkdir()
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "Fly1/001"), auto_preview=False
+    )
+    asked = controller.start_recording()
+    assert asked.save_dir == str(tmp_path / "Fly1" / "001")
+    # Another browser changes the folder while the question is open.
+    controller.update_settings(relative_directory="Fly1/007")
+    again = controller.start_recording(confirm_overwrite=asked.save_dir)
+    assert again.status == again.NEEDS_CONFIRM
+    assert again.save_dir == str(tmp_path / "Fly1" / "007")
+    assert controller.start_recording(confirm_overwrite=again.save_dir).ok
+    controller.join(timeout=20)
+
+
+def test_a_take_after_midnight_warns_about_yesterdays_folder(
+    fake_system, tmp_path, monkeypatch
+):
+    launched, today = datetime.date(2026, 12, 10), datetime.date(2026, 12, 11)
+    monkeypatch.setattr(controller_module, "_today", lambda: launched)
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "261210/Fly1/001"), auto_preview=False
+    )
+    warnings = []
+    controller.add_listener(
+        lambda kind, payload: (
+            warnings.append(payload["message"])
+            if kind == "event" and payload["level"] == "warning"
+            else None
+        )
+    )
+    monkeypatch.setattr(controller_module, "_today", lambda: today)
+    assert controller.start_recording().ok
+    controller.join(timeout=20)
+    (warning,) = [w for w in warnings if "261210" in w]
+    assert "today is 261211" in warning
+
+
+def test_process_leaves_a_running_take_alone_and_keeps_its_every_frame(
+    fake_system, tmp_path, monkeypatch, cache_dir
+):
+    # Another account, with another cache folder, sees no capture marker: it must
+    # still tell the running take, whose growing captures transcode without error.
+    from octacam import session_cache
+    from octacam.process import ProcessOptions, run
+    from octacam.process_jobs import NullReporter
+    from octacam.recording_format import being_recorded
+
+    folder = tmp_path / "rec" / "001"
+    settings = RecordingSettings(fps=50.0, duration_s=3.0, save_dir=str(folder))
+    controller = RecordingController(fake_system, settings, auto_preview=False)
+    assert controller.start_recording().ok
+    # Listed from the start: octacam may die during the take.
+    assert session_cache.all_folders() == [folder.resolve()]
+    monkeypatch.setenv("OCTACAM_CACHE_DIR", str(tmp_path / "other-cache"))
+    options = ProcessOptions(delete_source=True)
+    wait_until(lambda: len(list(folder.glob("*.mkv"))) == 2)
+    assert being_recorded(folder)
+    with pytest.raises(SystemExit):
+        run([folder], options, NullReporter())
+    assert controller.recording_active
+    assert len(list(folder.glob("*.mkv"))) == 2 and not list(folder.glob("*.mp4"))
+    controller.join(timeout=20)
+
+    assert not being_recorded(folder)
+    # The transcode refuses any other frame count than the summary's.
+    run([folder], options, NullReporter())
+    assert len(list(folder.glob("*.mp4"))) == 2 and not list(folder.glob("*.mkv"))
 
 
 def test_writer_queue_size_reaches_each_writer(fake_system, tmp_path):

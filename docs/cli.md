@@ -80,6 +80,7 @@ $ octacam doctor [OPTIONS] [config_dir]
 * `--json`: Emit machine-readable JSON instead of the report.
 * `--check`: Exit nonzero on warnings too (for CI), not only on errors.
 * `--probe-serial`: Also open each detected serial port briefly to read its firmware identity. It writes to each board, even one a running session holds (except on Windows), so skip this while a board may be armed.
+* `--set KEY=VALUE`: Override one config key for this launch by its dotted path, `table.key=value`; repeatable. The value is read as TOML (a list may drop its brackets), and `none` restores the default.
 * `-v, --verbose`: Debug messages, and a traceback on errors.
 * `--help`: Show this message and exit.
 
@@ -130,8 +131,8 @@ $ octacam record [OPTIONS] [config_dir]
 * `-f, --fps <float>`: Frame rate (default: the config's `record.fps`).
 * `-d, --duration <float>`: Recording duration in seconds (default: the config's `record.duration` and `record.duration_unit`). Given here, it is exact: a plugin that would end the take itself does not.
 * `-o, --out <path>`: Save directory, overriding the config's templated `record.directory` and `record.relative_directory`.
-* `-y, --yes`: Before recording, reflash without asking a serial plugin's board that runs an old build of its firmware (a blank or foreign board is only warned about).
-* `-F, --force`: Overwrite an existing save directory without the interactive confirmation prompt.
+* `-y, --yes`: Before recording, reflash without asking a serial plugin's board that runs another build of its firmware, or one with an older protocol (a newer protocol, a blank or a foreign board is only warned about).
+* `-F, --force`: Overwrite a take in the save directory, and record with cameras missing, without asking. Without a terminal to ask on, both are refused.
 * `--plugin <str>`: Enable a plugin (repeatable); adds to the config's `plugins` (e.g. --plugin flywheel). See `octacam doctor`.
 * `--no-plugins`: Disable all plugins for this launch, ignoring the config.
 * `--set KEY=VALUE`: Override one config key for this launch by its dotted path, `table.key=value`; repeatable. The value is read as TOML (a list may drop its brackets), and `none` restores the default.
@@ -192,6 +193,7 @@ $ octacam benchmark [OPTIONS] [config_dir]
 * `--backend <str>`: Override the config's camera backend.
 * `--record-form <display|sensor>`: 'display' (bake the transform) or 'sensor' (default: from the config).
 * `--json`: Emit the report as JSON instead of the table.
+* `--set KEY=VALUE`: Override one config key for this launch by its dotted path, `table.key=value`; repeatable. The value is read as TOML (a list may drop its brackets), and `none` restores the default.
 * `-v, --verbose`: Debug messages, and a traceback on errors.
 * `--help`: Show this message and exit.
 
@@ -278,7 +280,7 @@ $ octacam jobs [OPTIONS] COMMAND [ARGS]...
 
 * `list`: List detached processing jobs and their...
 * `attach`: Follow a detached job's live log +...
-* `pause`: Pause a running detached job (it parks at...
+* `pause`: Pause a running detached job (a copy, or...
 * `resume`: Clear a manual pause (a gui/record...
 * `cancel`: Cancel a running detached job (a clean...
 
@@ -318,7 +320,7 @@ $ octacam jobs attach [OPTIONS] [JOB]
 
 ### `octacam jobs pause`
 
-Pause a running detached job (it parks at its next file/folder boundary).
+Pause a running detached job (a copy, or an encode on the GPU, ends first).
 
 **Usage**:
 
@@ -609,7 +611,7 @@ $ octacam twophoton reconcile [OPTIONS] [paths]...
 
 ### `octacam twophoton reassemble`
 
-Stack ThorImage folders still holding per-frame TIFFs (copied by hand, or before stacking existed): one stack per channel, every page compared with its frame, then the frames deleted.
+Stack ThorImage folders still holding per-frame TIFFs (copied by hand, or before stacking existed): one stack per channel, every page compared with its frame, then the frames deleted. A stack already there is replaced only when it holds the first of the frames beside it and no other.
 
 **Usage**:
 

@@ -1,12 +1,20 @@
 """`octacam process`: the transcoder + CLI folder/file/summary resolution."""
 
 import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import wait_until
 from typer.testing import CliRunner
 
 from octacam.cli import app
+from octacam.ffmpeg import video_frames
 from octacam.files import PARTIAL_INFIX, is_partial, partial_path
 from octacam.recording_format import RECORDING_INFO_DIRNAME
 from octacam.transcode import (
@@ -155,6 +163,252 @@ def test_transcode_file_sizes_an_encoded_inputs_bar_from_frames(tmp_path, monkey
     assert captured["total_frames"] is None  # no count: an indeterminate bar
 
 
+FAST = "-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p"
+
+
+def _capture(path, frames, *, fps=125, size=(320, 240)):
+    """A capture of *frames* noisy frames, piped into ffmpeg as the recorder does."""
+    from octacam.ffmpeg import find_ffmpeg, output_args, rawvideo_input_args
+
+    width, height = size
+    noise = np.random.default_rng(0).integers(0, 40, (height, width), np.uint8)
+    pipe = b"".join(np.roll(noise, k).tobytes() for k in range(frames))
+    source = rawvideo_input_args(width, height, fps)
+    cmd = [find_ffmpeg(), "-loglevel", "error", *source, *output_args(FAST, size)]
+    subprocess.run([*cmd, "-y", str(path)], input=pipe, check=True)
+    return path
+
+
+@pytest.mark.parametrize("raw_output", [False, True], ids=["bar", "ffmpeg"])
+@pytest.mark.parametrize("damage", ["cut", "zeroed"])
+def test_a_damaged_capture_fails_and_leaves_no_output(tmp_path, damage, raw_output):
+    # ffmpeg exits 0 for both: it stops at the end of a cut file, and may repeat
+    # frames over a damaged stretch, so the count can be right (None here) and
+    # only its messages tell.
+    src = _capture(tmp_path / "cam.mkv", 250)
+    data = bytearray(src.read_bytes())
+    half = len(data) // 2
+    if damage == "cut":
+        del data[half:]
+    else:
+        data[half : half + 65536] = bytes(65536)
+    src.write_bytes(data)
+    frames = 250 if damage == "cut" else None
+    out = tmp_path / "cam.mp4"
+    with pytest.raises(RuntimeError, match="could not read all of"):
+        transcode_file(src, out, FAST, frames=frames, raw_output=raw_output)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cam.mkv"]
+
+
+def test_a_short_transcode_fails_unless_the_capture_was_cut_short(tmp_path, caplog):
+    # The summary counted more frames than the video holds: something was lost,
+    # unless the capture's own writer died, which the recording already reported.
+    src = _capture(tmp_path / "cam.mkv", 20)
+    out = tmp_path / "cam.mp4"
+    with pytest.raises(RuntimeError, match="encoded 20 of 30 frames"):
+        transcode_file(src, out, FAST, frames=30)
+    assert not out.exists()
+    transcode_file(src, out, FAST, frames=30, cut_short=True)
+    assert out.exists()
+    assert any("encoded 20 of 30 frames" in m for m in caplog.messages)
+
+
+@pytest.mark.parametrize(("schema", "frames"), [(3, 28), (4, 30)])
+def test_an_old_summary_counts_the_frames_its_writer_dropped(tmp_path, schema, frames):
+    # Until schema 4 a dropped frame had no video frame; since then, it is filled.
+    from octacam.process import transcode_jobs
+
+    (tmp_path / "cam.mkv").write_bytes(b"x")
+    camera = {"file": "cam.mkv", "frames": 30, "dropped": 2}
+    (tmp_path / "recording_summary.json").write_text(
+        json.dumps({"schema_version": schema, "cameras": [camera]})
+    )
+    (job,) = transcode_jobs([tmp_path], recursive=False)
+    assert job.frames == frames
+
+
+@pytest.mark.parametrize("params", ["-r 25", "-vf fps=25", "-t 0.1"])
+def test_encoder_args_that_change_the_frame_count_are_not_a_loss(tmp_path, params):
+    src = _capture(tmp_path / "cam.mkv", 20)
+    out = transcode_file(src, tmp_path / "cam.mp4", f"{FAST} {params}", frames=20)
+    assert out.exists()
+
+
+def test_every_frame_of_a_very_fast_capture_is_kept(tmp_path):
+    # The capture's millisecond timestamps repeat above 1000 fps.
+    src = _capture(tmp_path / "cam.mkv", 90, fps=1500, size=(64, 48))
+    out = transcode_file(src, tmp_path / "cam.mp4", FAST, frames=90, fps=1500)
+    assert cv2.VideoCapture(str(out)).get(cv2.CAP_PROP_FRAME_COUNT) == 90
+
+
+def test_a_video_file_is_read_at_the_rate_it_was_written_at(tmp_path):
+    # Set to 1500 fps, the camera reached 900: the capture's timestamps still repeat,
+    # and a raw stream has none.
+    from octacam.process import transcode_jobs
+
+    cameras = [
+        {"file": f"cam.{ext}", "frames": 90, "fps": 900.0} for ext in ("mkv", "raw")
+    ]
+    _summary(tmp_path, cameras, fps_target=1500)
+    _capture(tmp_path / "cam.mkv", 90, fps=1500, size=(64, 48))
+    (tmp_path / "cam.raw").write_bytes(b"x")
+    video, raw = transcode_jobs([tmp_path], recursive=False)
+    assert (video.fps, raw.fps) == (1500, 900)
+    out = tmp_path / "cam.mp4"
+    transcode_file(video.input_path, out, FAST, frames=video.frames, fps=video.fps)
+    assert video_frames(out) == 90
+
+
+@pytest.mark.parametrize("codec", ["-c:v copy", "-vcodec copy -movflags +faststart"])
+def test_a_copied_stream_is_counted_too(tmp_path, codec):
+    # ffmpeg reports no frame for a copy.
+    src = _capture(tmp_path / "cam.mkv", 20)
+    out = tmp_path / "cam.mp4"
+    with pytest.raises(RuntimeError, match="has 20 of 30 frames"):
+        transcode_file(src, out, codec, frames=30)
+    assert not out.exists()
+    transcode_file(src, out, codec, frames=20)
+    assert video_frames(out) == 20
+
+
+def test_a_copied_stream_that_cannot_be_counted_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr("octacam.transcode.video_frames", lambda video: None)
+    src = _capture(tmp_path / "cam.mkv", 20)
+    with pytest.raises(RuntimeError, match="needs ffprobe"):
+        transcode_file(src, tmp_path / "cam.mp4", "-c:v copy", frames=20)
+
+
+def test_an_output_is_on_the_disk_before_it_appears(tmp_path, monkeypatch):
+    # Its capture may be deleted a moment later, and the power fail then.
+    done = []
+    fsync, replace = os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: done.append("fsync") or fsync(fd))
+    monkeypatch.setattr(
+        os, "replace", lambda a, b: done.append("replace") or replace(a, b)
+    )
+    transcode_file(_capture(tmp_path / "cam.mkv", 5), tmp_path / "cam.mp4", FAST)
+    assert done == ["fsync", "replace"]
+
+
+def test_a_capture_written_during_its_transcode_fails(tmp_path, monkeypatch):
+    # Still being recorded (by another account, or an older octacam): the output
+    # would hold only the start, and its source must never pass for transcoded.
+    src = tmp_path / "cam.mkv"
+    src.write_bytes(b"start")
+
+    def growing(args, src, **kwargs):
+        open(args[-1], "wb").close()
+        src.write_bytes(b"start and more")
+
+    monkeypatch.setattr("octacam.transcode.run_ffmpeg", growing)
+    with pytest.raises(RuntimeError, match="still being recorded"):
+        transcode_file(src, tmp_path / "cam.mp4")
+    assert not (tmp_path / "cam.mp4").exists()
+
+
+def test_an_nvenc_transcode_runs_an_ffmpeg_that_has_it(tmp_path, monkeypatch):
+    # The preferred (bundled) ffmpeg has no NVENC; capture already searches for one.
+    asked = {}
+    monkeypatch.setattr(
+        "octacam.transcode.find_ffmpeg",
+        lambda require_encoder=None: asked.update(encoder=require_encoder) or "ffmpeg",
+    )
+    monkeypatch.setattr("octacam.transcode.run_ffmpeg", lambda *a, **k: 0)
+    transcode_file(tmp_path / "a.mkv", tmp_path / "a.mp4", "-c:v h264_nvenc -cq 19")
+    assert asked == {"encoder": "h264_nvenc"}
+
+
+def test_an_encode_yields_the_cpu(tmp_path, monkeypatch):
+    # One file can encode for over an hour, and a recording may start meanwhile.
+    from octacam import transcode
+
+    src = _capture(tmp_path / "cam.mkv", 20)
+    levels = []
+
+    def look(_progress):
+        (proc,) = transcode._running
+        levels.append(os.getpriority(os.PRIO_PROCESS, proc.pid))
+
+    transcode_file(src, tmp_path / "cam.mp4", FAST, on_progress=look)
+    assert levels and set(levels) <= {19}
+
+
+def _state(pid):
+    """The process's state letter (T: stopped), or None once it is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return stat.rpartition(")")[2].split()[0]
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_a_running_encode_stops_while_the_cameras_are_used(tmp_path, monkeypatch):
+    from octacam import process_jobs, transcode
+
+    capturing = threading.Event()
+    monkeypatch.setattr(
+        process_jobs.session_cache, "capture_active", lambda: capturing.is_set()
+    )
+    paused = []
+
+    class Reporter(process_jobs.NullReporter):
+        def set_paused(self, flag, reason):
+            paused.append((flag, reason))
+
+    src = _capture(tmp_path / "cam.mkv", 20)
+    endless = ["-re", "-stream_loop", "-1", "-i", str(src), "-f", "null", "-"]
+    encode = threading.Thread(
+        target=lambda: pytest.raises(
+            RuntimeError, transcode.run_ffmpeg, [transcode.find_ffmpeg(), *endless], src
+        )
+    )
+    with process_jobs.encodes_held(Reporter()):
+        encode.start()
+        wait_until(lambda: transcode._running)
+        (proc,) = transcode._running
+        assert transcode.hold_encodes(False) == 1
+        capturing.set()
+        wait_until(lambda: _state(proc.pid) == "T")
+        capturing.clear()
+        wait_until(lambda: _state(proc.pid) != "T")
+        monkeypatch.setattr(proc, "args", ["ffmpeg", "-c:v", "h264_nvenc"])
+        assert transcode.hold_encodes(True) == 0 and _state(proc.pid) != "T"
+        monkeypatch.setattr(proc, "args", ["ffmpeg"])
+        capturing.set()
+        wait_until(lambda: _state(proc.pid) == "T")
+        transcode.kill_encodes()  # a stopped one too
+        encode.join(10)
+        assert not encode.is_alive()
+    assert paused[0] == (True, "capture-active") and (False, None) in paused
+
+
+@pytest.mark.skipif(shutil.which("setpriv") is None, reason="needs setpriv")
+def test_an_encode_ends_with_a_killed_octacam(tmp_path):
+    src = _capture(tmp_path / "cam.mkv", 20)
+    code = (
+        "import sys, threading\n"
+        "from pathlib import Path\n"
+        "from octacam import transcode\n"
+        "args = [transcode.find_ffmpeg(), '-re', '-stream_loop', '-1', '-i',"
+        " sys.argv[1], '-f', 'null', '-']\n"
+        "told = []\n"
+        "def tell(_progress):\n"
+        "    if not told:\n"
+        "        told.append(1)\n"
+        "        print(next(iter(transcode._running)).pid, flush=True)\n"
+        "transcode.run_ffmpeg(args, Path(sys.argv[1]), on_progress=tell)\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", code, str(src)], stdout=subprocess.PIPE, text=True
+    ) as octacam:
+        assert octacam.stdout is not None
+        pid = int(octacam.stdout.readline())
+        assert _state(pid) not in (None, "Z")
+        octacam.kill()
+    wait_until(lambda: _state(pid) in (None, "Z"))
+
+
 def _no_ffmpeg(*args, **kwargs):
     raise RuntimeError("no ffmpeg")
 
@@ -220,7 +474,8 @@ def test_reporting_args_octacam_adds_progress_stream():
     assert out[out.index("-progress") + 1] == "pipe:1"
     assert "-nostats" in out
     assert out.count("-loglevel") == 1
-    assert out[out.index("-loglevel") + 1] == "warning"
+    # Each message names its level: an error fails the encode, a warning does not.
+    assert out[out.index("-loglevel") + 1] == "level+warning"
     # The core encode args survive untouched.
     assert out[out.index("-i") + 1] == "x.raw" and out[-1] == "out.mkv"
 
@@ -228,9 +483,9 @@ def test_reporting_args_octacam_adds_progress_stream():
 def test_reporting_args_ffmpeg_mode_streams_native_stats():
     args = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-i", "x.raw", "out.mkv"]
     out = _reporting_args(args, raw_output=True)
-    assert "-progress" not in out  # no machine-readable stream in raw mode
     assert "-stats" in out
-    assert out[out.index("-loglevel") + 1] == "info"
+    assert out[out.index("-loglevel") + 1] == "level+info"
+    assert "-progress" in out  # the frame count is checked in this mode too
 
 
 def test_reporting_args_replaces_prebaked_flags_without_duplication():
@@ -247,8 +502,7 @@ def test_reporting_args_replaces_prebaked_flags_without_duplication():
         "out",
     ]
     out = _reporting_args(args, raw_output=True)
-    assert out.count("-progress") == 0
-    assert out.count("-loglevel") == 1
+    assert out.count("-progress") == out.count("-loglevel") == 1
     assert out.count("-nostats") == 0 and out.count("-stats") == 1
 
 
@@ -422,7 +676,9 @@ def test_progress_bar_indeterminate_after_determinate(tmp_path):
     indeterminate = bar.file(2, tmp_path / "b.mkv")
     indeterminate(TranscodeProgress(30, 10.0, 3.0, 1.0, total_frames=None, done=False))
     assert bar._progress.tasks[-1].total is None  # not the stale 100
-    assert len(bar._progress.tasks) == 1  # only one bar is kept visible
+    # Both files are encoding: each keeps its bar until it is done.
+    bar.done(1)
+    assert [t.description for t in bar._progress.tasks] == ["[2/2] b.mkv"]
 
 
 def test_progress_bar_snaps_to_full_when_total_overshoots(tmp_path):
@@ -815,51 +1071,61 @@ def test_process_cli_octacam_progress_style_is_default(tmp_path):
     assert str(tmp_path / "cam0.mp4") in result.output  # result path on stdout
 
 
-def test_process_cli_keyboardinterrupt_stops_gracefully(tmp_path, monkeypatch):
-    # Ctrl-C mid-batch through the REAL transcode_file/atomic_output path: stop
-    # cleanly with the SIGINT exit code, keep the finished file's renamed output,
-    # and leave the interrupted file with neither a final nor a temp artifact.
-    from octacam import transcode
-
-    frame = _frame(16, 12)
-    _write_raw(tmp_path / "a.raw", frame)
-    _write_raw(tmp_path / "b.raw", frame)
-    _summary(
-        tmp_path,
-        [_camera_entry("a.raw", frame), _camera_entry("b.raw", frame)],
+def _fake_ffmpeg(tmp_path, monkeypatch):
+    """An `ffmpeg` that finishes `a.*` at once and hangs on any other input."""
+    exe = tmp_path / "ffmpeg.sh"
+    exe.write_text(
+        "#!/bin/sh\n"
+        'for out; do :; done; : > "$out"\n'
+        'case "$*" in *a.raw*) echo frame=1; echo progress=end; exit 0;; esac\n'
+        "exec sleep 60\n"
     )
-    calls: list = []
+    exe.chmod(0o755)
+    monkeypatch.setattr("octacam.transcode.find_ffmpeg", lambda **_: str(exe))
 
-    def fake_run_ffmpeg(args, src, **kwargs):
-        calls.append(src)
-        open(args[-1], "wb").close()  # ffmpeg writes the temp output...
-        if len(calls) == 2:
-            raise KeyboardInterrupt  # ...then Ctrl-C lands during the 2nd file
 
-    monkeypatch.setattr(transcode, "run_ffmpeg", fake_run_ffmpeg)
-    result = _run(str(tmp_path), "--no-grid", "--no-transfer")
+def test_process_cli_keyboardinterrupt_stops_gracefully(tmp_path, monkeypatch):
+    # Ctrl-C with two encodes running: both end at once, with neither a final nor a
+    # temp file, no further one starts, and the finished one stays.
+    from octacam import process, transcode
+
+    folder, frame = tmp_path / "rec", _frame(16, 12)
+    folder.mkdir()
+    names = ["a", "b", "c", "d"]
+    for name in names:
+        _write_raw(folder / f"{name}.raw", frame)
+    _summary(folder, [_camera_entry(f"{n}.raw", frame) for n in names])
+    _fake_ffmpeg(tmp_path, monkeypatch)
+
+    class Pool(process.ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            future = super().submit(*args, **kwargs)
+            if args[1].name == "c.raw":  # as it starts, before the run knows of it
+                wait_until(lambda: len(transcode._running) == 2)
+                raise KeyboardInterrupt
+            return future
+
+    monkeypatch.setattr(process, "ThreadPoolExecutor", Pool)
+    result = _run(str(folder), "--no-grid", "--no-transfer")
     assert result.exit_code == 130, result.output  # 128 + SIGINT
-    assert len(calls) == 2  # stopped at the interrupted file, no further jobs
-    assert (tmp_path / "a.mp4").exists()  # finished output renamed into place
-    assert not (tmp_path / "b.mp4").exists()  # interrupted output absent
-    # the interrupted encode's temp is discarded, not orphaned
-    assert not any(is_partial(p) for p in tmp_path.iterdir())
+    assert not transcode._running
+    assert sorted(p.name for p in folder.glob("*")) == sorted(
+        ["a.mp4", "recording_summary.json", *(f"{n}.raw" for n in names)]
+    )
 
 
 def test_raw_output_interrupt_cleans_temp(tmp_path, monkeypatch):
-    # The --progress-style ffmpeg path runs ffmpeg via subprocess.run (not Popen);
-    # a Ctrl-C there must still discard the partial temp -- the cleanup lives in
-    # atomic_output, wrapping both progress modes.
+    # A Ctrl-C under --progress-style ffmpeg discards the partial temp too, and
+    # leaves no ffmpeg running.
     from octacam import transcode
 
     raw = tmp_path / "cam.raw"
     _write_raw(raw, _frame(16, 12))
 
-    def fake_run(args, *a, **k):
-        open(args[-1], "wb").close()  # ffmpeg wrote a partial file...
-        raise KeyboardInterrupt  # ...then the terminal's SIGINT arrives
+    def interrupt(*_args):
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(transcode.subprocess, "run", fake_run)
+    monkeypatch.setattr(transcode, "_parse_progress", interrupt)
     with pytest.raises(KeyboardInterrupt):
         transcode_file(
             raw,
@@ -870,6 +1136,7 @@ def test_raw_output_interrupt_cleans_temp(tmp_path, monkeypatch):
             fps=10.0,
             raw_output=True,
         )
+    assert not transcode._running
     assert not (tmp_path / "cam.mkv").exists()
     assert not any(is_partial(p) for p in tmp_path.iterdir())
 
@@ -1106,3 +1373,48 @@ def test_process_nested_recording_end_to_end_keeps_its_metadata(tmp_path):
     assert not (tmp_path / "cam0.raw").exists()
     assert (tmp_path / RECORDING_INFO_DIRNAME / "recording_summary.json").exists()
     assert not (tmp_path / RECORDING_INFO_DIRNAME / "cam0.mp4").exists()
+
+
+def _interrupted(folder, cameras):
+    """The summary a take writes at its start, still on disk: octacam died."""
+    info = folder / RECORDING_INFO_DIRNAME
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "recording_summary.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 4,
+                "aborted": True,
+                "provisional": True,
+                "fps_target": 10.0,
+                "cameras": cameras,
+            }
+        )
+    )
+
+
+def test_an_interrupted_take_transcodes_what_reached_the_disk(tmp_path, caplog):
+    from octacam.process import transcode_jobs
+
+    # Its provisional summary counts no frame, yet the videos hold frames.
+    _write_raw(tmp_path / "cam0.raw", np.concatenate([_frame(16, 12)] * 3))
+    _make_mkv(tmp_path / "cam1.mkv", _frame(16, 12))
+    (tmp_path / "cam2.raw").write_bytes(b"")
+    (tmp_path / "cam3.mkv").write_bytes(b"\x00" * 64)  # header-only
+    _interrupted(
+        tmp_path,
+        [
+            {"file": f"cam{i}.{ext}", "frames": 0, "width": 16, "height": 12}
+            for i, ext in enumerate(["raw", "mkv", "raw", "mkv"])
+        ],
+    )
+    jobs = transcode_jobs([tmp_path], recursive=False)
+    assert sorted(j.input_path.name for j in jobs) == ["cam0.raw", "cam1.mkv"]
+    assert all(j.frames is None for j in jobs)  # sized from the file
+    assert any("provisional" in m for m in caplog.messages)
+    result = _run(str(tmp_path), "--no-grid", "--no-transfer")
+    assert result.exit_code == 0, result.output
+    import cv2
+
+    capture = cv2.VideoCapture(str(tmp_path / "cam0.mp4"))
+    assert capture.get(cv2.CAP_PROP_FRAME_COUNT) == 3
+    capture.release()

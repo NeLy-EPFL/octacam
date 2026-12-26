@@ -2,6 +2,7 @@
 share: pairing, the sweep, renumbering, and both recording layouts.
 """
 
+import errno
 import json
 import os
 import time
@@ -210,8 +211,10 @@ def test_takes_are_renumbered_and_the_grids_follow(tmp_path, monkeypatch):
     ]
 
 
-def test_a_fly_s_unclaimed_zstack_is_filed_under_it(tmp_path):
-    dest_root = tmp_path / "dest"
+@pytest.mark.parametrize("dated", ["", "%Y"], ids=["plain", "dated"])
+def test_a_fly_s_unclaimed_zstack_is_filed_under_it(tmp_path, dated):
+    # A date code in the destination is the take's, for the 2P data as well.
+    dest_root = tmp_path / "dest" / dated
     source_root = tmp_path / "share"
     take_start = 1_000_000_000.0  # a real-looking day for the same-day check
     _make_image_folder(
@@ -241,7 +244,8 @@ def test_a_fly_s_unclaimed_zstack_is_filed_under_it(tmp_path):
     summary.write_text(json.dumps(data))
     result = runner.invoke(app, ["process", "--no-transcode", "--no-grid", str(folder)])
     assert result.exit_code == 0, result.output
-    fly = dest_root / day / "Fly1"
+    year = time.strftime(dated, time.localtime(take_start))
+    fly = tmp_path / "dest" / year / day / "Fly1"
     assert (fly / "001" / "2P" / "Fly1_001").is_dir()
     assert (fly / "2P_only" / "Fly1_Zstack").is_dir()
     assert (fly / "2P_only" / "Fly1_Zstack" / ".octacam_2p_source.json").is_file()
@@ -353,3 +357,27 @@ def test_the_destination_walk_stops_at_the_layout_s_depth(tmp_path, monkeypatch)
     assert [t.path for t in index.takes] == [take]
     assert index.twophoton_dirs == [take / "2P" / "Fly1_Streaming"]
     assert max(len(d.relative_to(tmp_path).parts) for d in walked) <= nas.MAX_DEPTH
+
+    # A folder of analysis outputs (thousands of folders, 80 s over the share)
+    # stays out of it altogether.
+    walked.clear()
+    assert [t.path for t in nas.NasIndex.build(tmp_path, skip=["analysis"]).takes]
+    assert tmp_path / "261020_Exp" in walked and tmp_path / "analysis" not in walked
+
+
+def test_a_share_that_drops_during_the_walk_is_no_empty_day(tmp_path, monkeypatch):
+    # A take the walk could not see has its 2P data swept as nobody's.
+    from octacam.plugins.twophoton import nas
+
+    day = tmp_path / "261020_Exp"
+    day.mkdir()
+    real_scandir = os.scandir
+
+    def scandir(path):
+        if Path(path) == day:
+            raise OSError(errno.EHOSTDOWN, "Host is down", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(OSError, match="Host is down"):
+        nas.NasIndex.build(tmp_path)

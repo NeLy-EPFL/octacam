@@ -4,6 +4,7 @@ A pylon `InstantCamera` per camera, enumerated through `tl_factory`;
 parameters persist as `.pfs` feature-stream files.
 """
 
+import itertools
 import logging
 import math
 import os
@@ -24,6 +25,12 @@ from octacam.cameras.registry import BackendSpec, select_serials
 log = logging.getLogger("octacam")
 
 TRIGGER_READY_TIMEOUT_MS = 1000
+# Images pylon holds for a grab thread that a busy machine stalled. pylon's default is
+# too short for a recording (0.1 s at 100 fps), where a longer stall loses frames.
+# They may draw on the kernel's shared USB memory, so a pool that cannot start is
+# halved, down to the default.
+DEFAULT_BUFFERS = 10
+RECORD_BUFFERS = 64
 # Stream-grabber counters a recording reports, where the transport layer has them.
 _STREAM_STATISTICS = (
     "Statistic_Total_Buffer_Count",
@@ -164,7 +171,8 @@ _GENAPI = _PylonGenApi()
 def _normalize_pfs_triggers(content: str, original_source: str | None) -> str:
     """Undo a live preview's FrameStart trigger overrides in a saved .pfs:
     TriggerMode back to Off (the shipped convention), TriggerSource to the one
-    load_params captured. Other selectors are left alone. The TSV counterpart is
+    load_params captured (a Software one is left out if there is none). Other
+    selectors are left alone. The TSV counterpart is
     `octacam.cameras.genicam.normalize_trigger_source`.
     """
     out = []
@@ -185,8 +193,25 @@ def _normalize_pfs_triggers(content: str, original_source: str | None) -> str:
                 elif key == "TriggerSource" and original_source is not None:
                     fields[-1] = original_source
                     line = "\t".join(fields)
+                elif key == "TriggerSource" and fields[-1] == "Software":
+                    continue
         out.append(line)
     return "\n".join(out) + "\n"
+
+
+# The capture settings a streaming camera locks, with their types, binning before the
+# size it limits.
+_STREAM_LOCKED = (
+    ("BinningHorizontal", "int"),
+    ("BinningVertical", "int"),
+    ("Width", "int"),
+    ("Height", "int"),
+    ("OffsetX", "int"),
+    ("OffsetY", "int"),
+    ("PixelFormat", "enum"),
+    ("SensorReadoutMode", "enum"),
+    ("AcquisitionBurstFrameCount", "int"),
+)
 
 
 def _drop_empty_pfs_values(content: str) -> str:
@@ -215,8 +240,17 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
         self.raw: Any = pylon.InstantCamera(device)  # None once closed
         info = self.raw.GetDeviceInfo()
         super().__init__(str(info.GetSerialNumber()), _GENAPI)
-        # Whether grab timestamps count ns (USB3 Vision; a GigE camera's count ticks).
-        self._stamps_ns = info.GetDeviceClass() == "BaslerUsb"
+        # Whether grab timestamps count ns (USB3 Vision). A GigE camera's count ticks,
+        # and the emulated camera has none: their frames carry no timestamp.
+        device_class = info.GetDeviceClass()
+        self._stamps_ns = device_class == "BaslerUsb"
+        if not self._stamps_ns and device_class != "BaslerCamEmu":
+            log.warning(
+                "Camera %s is not a USB camera (%s): octacam cannot read its clock, so "
+                "a recording cannot tell which trigger pulses it missed",
+                self._serial,
+                device_class,
+            )
         # Grabs pylon flagged failed (bandwidth gaps, packet loss).
         self._incomplete_grabs = 0
 
@@ -226,6 +260,7 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
         except genicam.GenericException as e:
             raise BackendError(str(e)) from e
         self._nodemap = self.raw.GetNodeMap()
+        self._set_mono8()
 
     def close(self) -> None:
         # Destroy the device while the pylon runtime lives: pypylon runs
@@ -280,10 +315,41 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
                 )
             except genicam.GenericException as e:
                 raise BackendError(str(e)) from e
-        self._original_trigger_source = self.get_node("TriggerSource", "enum")
+            asked = self.config_values(config_str).get("PixelFormat", "Mono8")
+            if asked != "Mono8":
+                log.warning(
+                    "Camera %s: its parameter file asks for %s, but octacam records "
+                    "Mono8",
+                    self._serial,
+                    asked,
+                )
+                self._set_mono8()
+        self._note_trigger_source()
 
     def save_params(self) -> str:
+        """The `.pfs` text. pylon leaves a locked node out, so one saved during the
+        preview (a GUI save, a recording's snapshot) gets the image size and the
+        other `_STREAM_LOCKED` nodes added at its top.
+        """
         content = pylon.FeaturePersistence.SaveToString(self.raw.GetNodeMap())
+        saved = self.config_values(content)
+        # A centered image has no offset to set: pylon refuses a file with one.
+        centered = {
+            f"Offset{axis}"
+            for axis in "XY"
+            if saved.get(f"Center{axis}") == "1"
+            or self.get_node(f"Center{axis}", "bool")
+        }
+        added = [
+            f"{name}\t{value}\n"
+            for name, kind in _STREAM_LOCKED
+            if name not in saved
+            and name not in centered
+            and (value := self.get_node(name, kind)) is not None
+        ]
+        lines = content.splitlines(keepends=True)
+        header = sum(1 for _ in itertools.takewhile(lambda x: x[0] == "#", lines))
+        content = "".join([*lines[:header], *added, *lines[header:]])
         return _normalize_pfs_triggers(content, self._original_trigger_source)
 
     def _count_incomplete(self, result) -> None:
@@ -321,26 +387,40 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
 
     # ------------------------------------------------------------- grabbing
 
-    def _start_grabbing(self, strategy) -> None:
-        try:
-            self.raw.StartGrabbing(strategy)
-        except genicam.GenericException as e:
-            # pylon's error names only a USB address.
-            log.error(
-                "Failed to start streaming on camera %s. For 'insufficient "
-                "system resources' errors, raise the open file limit "
-                "(ulimit -n; pylon needs ~150 file descriptors per camera) "
-                "and check usbfs_memory_mb.",
-                self._serial,
-            )
-            raise BackendError(str(e)) from e
+    def _start_grabbing(self, strategy, buffers: int = DEFAULT_BUFFERS) -> None:
+        while True:
+            try:
+                self.raw.MaxNumBuffer.SetValue(buffers)
+                self.raw.StartGrabbing(strategy)
+                break
+            except genicam.GenericException as e:
+                if buffers > DEFAULT_BUFFERS:
+                    log.warning(
+                        "Camera %s could not start with %d image buffers (%s); "
+                        "retrying with fewer. Raise usbcore.usbfs_memory_mb to keep "
+                        "them all: they absorb stalls of a busy machine.",
+                        self._serial,
+                        buffers,
+                        e,
+                    )
+                    buffers = max(buffers // 2, DEFAULT_BUFFERS)
+                    continue
+                # pylon's error names only a USB address.
+                log.error(
+                    "Failed to start streaming on camera %s. For 'insufficient "
+                    "system resources' errors, raise the open file limit "
+                    "(ulimit -n; pylon needs ~150 file descriptors per camera) "
+                    "and check usbfs_memory_mb.",
+                    self._serial,
+                )
+                raise BackendError(str(e)) from e
         self.trigger.begin_grab()
 
     def start_grab_preview(self) -> None:
         self._start_grabbing(pylon.GrabStrategy_LatestImageOnly)
 
     def start_grab_record(self) -> bool:
-        self._start_grabbing(pylon.GrabStrategy_OneByOne)
+        self._start_grabbing(pylon.GrabStrategy_OneByOne, RECORD_BUFFERS)
         # A ready gate for the first software trigger only: retrieve fires the
         # next trigger once the previous one is answered or given up, so
         # exposures never pile up in OneByOne's bounded queue.
@@ -388,15 +468,13 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
             if not result.IsValid():
                 return None
             succeeded = result.GrabSucceeded()
+            timestamp = int(result.TimeStamp) if succeeded and self._stamps_ns else 0
             if answers_trigger:
-                # A failed grab answers its trigger too; the clock check needs ns.
-                self.trigger.answered(
-                    int(result.TimeStamp) if succeeded and self._stamps_ns else None
-                )
+                # A failed grab answers its trigger too.
+                self.trigger.answered(timestamp or None)
             if not succeeded:
                 self._count_incomplete(result)
                 return None
-            timestamp = result.TimeStamp
             return (result.Array if wants_array() else None, timestamp)
         except genicam.GenericException:
             return None

@@ -113,9 +113,9 @@ export default class TriggerboxTab extends SerialTab {
   constructor(ctx) {
     super(ctx, MARKUP);
     const status = ctx.status;
-    this.send = ctx.send; // pushes a JSON message over the WS (live spec edits)
     this._getRecordSettings = ctx.getRecordSettings;
     this.firmwareOk = true;
+    this.busy = false; // a recording runs on the board
     this.error = status.error || null;
     this.arduinoState = "idle";
     this.guardUs = Number.isFinite(status.guard_us) ? status.guard_us : DEFAULT_GUARD_US;
@@ -123,6 +123,11 @@ export default class TriggerboxTab extends SerialTab {
     this.dims = []; // [{pin, percent}]: the levels the board holds
     this._dimWanted = {}; // pin -> the newest level the operator asked for
     this._dimBusy = new Set(); // pins with a dim request in flight
+    this._serverSpec = null; // the newest camera lines and lights from the server
+    this._shownRev = status.spec_rev; // the spec_rev the shown ones come from
+    this._pushTimer = null; // an edit not sent yet
+    this._pushes = 0; // edits sent and not answered yet
+    this._lastPush = Promise.resolve(true);
 
     this._seedCameras(status.cameras);
     this._seedLights(status.lights);
@@ -139,6 +144,10 @@ export default class TriggerboxTab extends SerialTab {
     this.dimsEl = document.getElementById("triggerbox-dims");
 
     this.addCameraBtn.addEventListener("click", () => this._addCamera());
+    // Deferred: a redraw inside an edit's own handler takes the focus out too.
+    for (const root of [this.camerasEl, this.lightsEl]) {
+      root.addEventListener("focusout", () => setTimeout(() => this._showServerSpec()));
+    }
     document.addEventListener("tab-shown", (e) => {
       if (e.detail?.tab === "triggerbox") this._renderTiming();
     });
@@ -161,9 +170,9 @@ export default class TriggerboxTab extends SerialTab {
     this._loadExposures();
   }
 
-  // A flash would cut a running train.
+  // A flash would cut a recording's train (a preview's is armed again after it).
   boardBusy() {
-    return this.arduinoState === "running";
+    return this.busy;
   }
 
   // --------------------------------------------------------- seeding
@@ -224,7 +233,9 @@ export default class TriggerboxTab extends SerialTab {
   applyLink(msg) {
     if (msg.arduino_state) this.arduinoState = msg.arduino_state;
     if (typeof msg.firmware_ok === "boolean") this.firmwareOk = msg.firmware_ok;
+    if (typeof msg.busy === "boolean") this.busy = msg.busy;
     if (Array.isArray(msg.dim)) this._setDims(msg.dim);
+    this._adoptSpec(msg);
     super.applyLink(msg);
   }
 
@@ -276,20 +287,20 @@ export default class TriggerboxTab extends SerialTab {
       );
       row.querySelector(".tb-cam-pin").addEventListener("change", (e) => {
         cam.pin = e.target.value;
-        this._renderTiming();
+        this._edited();
       });
       row.querySelector(".tb-cam-pulse").addEventListener("input", (e) => {
         cam.pulse_us = this._num(e.target.value, 0);
-        this._renderTiming();
+        this._edited();
       });
       row.querySelector(".tb-cam-delay").addEventListener("input", (e) => {
         cam.delay_us = this._num(e.target.value, 0);
-        this._renderTiming();
+        this._edited();
       });
       row.querySelector(".tb-cam-remove").addEventListener("click", () => {
         this.cameras.splice(i, 1);
         this._renderCameras();
-        this._renderTiming();
+        this._edited();
       });
       this.camerasEl.appendChild(row);
     });
@@ -300,7 +311,7 @@ export default class TriggerboxTab extends SerialTab {
     if (this.cameras.length >= 12) return;
     this.cameras.push({ pin: "D13", pulse_us: 0, delay_us: 0 });
     this._renderCameras();
-    this._renderTiming();
+    this._edited();
   }
 
   // --------------------------------------------------------- light cards
@@ -316,7 +327,7 @@ export default class TriggerboxTab extends SerialTab {
         `<div class="tb-light-card">
            <div class="tb-light-head">
              <span>Channel ${ch} · ${esc(l.pin)}</span>
-             <select class="tb-light-mode">${modeOpts}</select>
+             <select class="tb-light-mode" aria-label="Light ${ch} mode">${modeOpts}</select>
            </div>
            <div class="tb-light-fields"></div>
          </div>`
@@ -325,7 +336,7 @@ export default class TriggerboxTab extends SerialTab {
       card.querySelector(".tb-light-mode").addEventListener("change", (e) => {
         l.mode = e.target.value;
         this._renderLightFields(fields, l);
-        this._renderTiming();
+        this._edited();
       });
       this._renderLightFields(fields, l);
       this.lightsEl.appendChild(card);
@@ -348,15 +359,15 @@ export default class TriggerboxTab extends SerialTab {
       fields.querySelector(".tb-l-dutymode").addEventListener("change", (e) => {
         l.duty_mode = e.target.value;
         this._renderLightFields(fields, l);
-        this._renderTiming();
+        this._edited();
       });
       fields.querySelector(".tb-l-duty")?.addEventListener("input", (e) => {
         l.duty_percent = clamp(this._num(e.target.value, 20), 0, 100);
-        this._renderTiming();
+        this._edited();
       });
       fields.querySelector(".tb-l-delay").addEventListener("input", (e) => {
         l.delay_us = this._num(e.target.value, 0);
-        this._renderTiming();
+        this._edited();
       });
     } else if (l.mode === "pulse_train") {
       fields.innerHTML =
@@ -366,19 +377,19 @@ export default class TriggerboxTab extends SerialTab {
         `<label class="tb-field" title="0 = for the whole recording">train ms<input type="number" class="tb-l-train" min="0" step="1" value="${l.train_ms}"></label>`;
       fields.querySelector(".tb-l-freq").addEventListener("input", (e) => {
         l.freq_hz = this._num(e.target.value, 10);
-        this._renderTiming();
+        this._edited();
       });
       fields.querySelector(".tb-l-pulse").addEventListener("input", (e) => {
         l.pulse_us = this._num(e.target.value, 1000);
-        this._renderTiming();
+        this._edited();
       });
       fields.querySelector(".tb-l-start").addEventListener("input", (e) => {
         l.start_delay_ms = this._num(e.target.value, 0);
-        this._renderTiming();
+        this._edited();
       });
       fields.querySelector(".tb-l-train").addEventListener("input", (e) => {
         l.train_ms = this._num(e.target.value, 0);
-        this._renderTiming();
+        this._edited();
       });
     } else if (l.mode === "continuous") {
       fields.innerHTML = `<span class="hint">On for the whole recording.</span>`;
@@ -424,7 +435,7 @@ export default class TriggerboxTab extends SerialTab {
         this._queueDim(pin, parseFloat(range.value));
       });
       number.addEventListener("change", () => {
-        const value = clampInput(number);
+        const value = clampInput(number, Number(range.value));
         range.value = value;
         this._queueDim(pin, value);
       });
@@ -595,24 +606,90 @@ export default class TriggerboxTab extends SerialTab {
     return { fps, periodUs, rows, maxCoverage, guardUs: this.guardUs, exps };
   }
 
-  // Push the camera/light spec to the server (debounced): the managed preview
-  // arms from it and re-strobes to match. The arm-with-recording checkbox
-  // gates only the recording arm.
-  _pushSpec() {
+  // ------------------------------------------------ one program, the server's
+
+  // The server holds the camera lines and lights: every tab shows them, and a
+  // preview or a take arms them. An edit here goes there (debounced); a redraw
+  // sends nothing.
+  _edited() {
     clearTimeout(this._pushTimer);
-    this._pushTimer = setTimeout(() => {
+    this._pushTimer = setTimeout(() => this._sendSpec(), 250);
+    this._renderTiming();
+  }
+
+  // One request at a time, so the newest edit lands last; whether it did.
+  _sendSpec() {
+    clearTimeout(this._pushTimer);
+    this._pushTimer = null;
+    this._pushes += 1;
+    this._lastPush = this._lastPush.then(async () => {
       const s = this._getRecordSettings();
-      const fps = Math.max(1, Math.round(s?.fps || 80));
-      const lights = [1, 2, 3].map((ch) => ({ ...this.lights[ch] }));
-      this.send({
-        type: "triggerbox_spec",
-        spec: { fps, cameras: this.cameras.map((c) => ({ ...c })), lights },
-      });
-    }, 250);
+      const reply = await request(
+        "PUT",
+        "/api/triggerbox/spec",
+        {
+          fps: Math.max(1, Math.round(s?.fps || 80)),
+          cameras: this.cameras,
+          lights: [1, 2, 3].map((ch) => this.lights[ch]),
+          spec_rev: this._shownRev, // refused if another page changed it since
+        },
+        { action: "Setting the triggers and lights", notify: this.notify }
+      );
+      this._pushes -= 1;
+      if (reply) {
+        this._shownRev = reply.spec_rev; // this page's own edit
+        this._adoptSpec(reply);
+      } else this._showServerSpec({ force: true });
+      return Boolean(reply);
+    });
+    return this._lastPush;
+  }
+
+  // A take arms what is shown: an edit still on its way arrives first, and one
+  // that fails cancels the start. Another page's edit held back while a number is
+  // typed here is shown, so armed, too.
+  async confirmStart() {
+    while (this._pushTimer || this._pushes) {
+      if (await (this._pushTimer ? this._sendSpec() : this._lastPush)) continue;
+      this.notify("error", "Start cancelled: the last trigger or light change was not taken");
+      return false;
+    }
+    this._showServerSpec({ force: true });
+    return true;
+  }
+
+  // `msg`: a status, state push or reply.
+  _adoptSpec(msg) {
+    if (msg.spec_rev > (this._serverSpec?.spec_rev ?? -1)) this._serverSpec = msg;
+    this._showServerSpec();
+  }
+
+  // Show the server's program, unless an edit here is about to replace it or a
+  // number is being typed (its focusout calls this again; `force`: even then).
+  _showServerSpec({ force = false } = {}) {
+    const spec = this._serverSpec;
+    if (!spec || this._pushTimer || this._pushes) return;
+    const field = document.activeElement;
+    if (
+      !force &&
+      field?.type === "number" &&
+      (this.camerasEl.contains(field) || this.lightsEl.contains(field))
+    )
+      return;
+    this._shownRev = spec.spec_rev;
+    const { cameras, lights } = this;
+    this._seedCameras(spec.cameras);
+    this._seedLights(spec.lights);
+    if (JSON.stringify([cameras, lights]) === JSON.stringify([this.cameras, this.lights])) {
+      Object.assign(this, { cameras, lights }); // the drawn fields edit these objects
+      return;
+    }
+    this._renderCameras();
+    this._renderLights();
+    this._renderTiming();
   }
 
   _renderTiming() {
-    this._pushSpec(); // every camera/light edit funnels through here
     const m = this._timingModel();
     // A hidden tab measures 0: keep the last known width.
     const cw = Math.round(this.timingViz.clientWidth) || this._lastVizW || 240;

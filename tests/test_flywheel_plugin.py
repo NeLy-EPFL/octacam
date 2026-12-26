@@ -2,6 +2,7 @@
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -411,7 +412,7 @@ class StallingLink(FakeLink):
         if not self.entered.is_set():
             self.entered.set()
             self.release.wait(2.0)  # bounded so a broken test can't hang
-        super().write_command(command)
+        return super().write_command(command)
 
 
 def test_stop_join_reports_wedged_thread(monkeypatch):
@@ -443,13 +444,22 @@ def _client(plugin) -> TestClient:
     return TestClient(app)
 
 
-def test_serial_command_endpoint_503_when_closed():
+@pytest.mark.parametrize("is_open", [False, True], ids=["closed", "failed write"])
+def test_a_command_that_does_not_reach_the_board_is_reported(monkeypatch, is_open):
     plugin = FlywheelPlugin()
-    plugin._link = FakeLink(is_open=False)
-    response = _client(plugin).post(
-        "/api/serial/command", json=dict.fromkeys(COMMAND_FIELDS, 1)
-    )
+    plugin._link = FakeLink(is_open=is_open)
+    monkeypatch.setattr(plugin._link, "_write", lambda _data: False)
+    events = []
+    plugin.controller = SimpleNamespace(event=lambda *event: events.append(event))
+    command = dict.fromkeys(COMMAND_FIELDS, 1)
+    response = _client(plugin).post("/api/serial/command", json=command)
     assert response.status_code == 503
+    assert not events  # the button's own answer says it
+
+    plugin.on_first_frame(command)
+    [(level, message)] = events
+    assert level == "error"
+    assert "did not reach the board" in message
 
 
 def test_serial_command_endpoint_writes_when_open():
@@ -599,12 +609,11 @@ def test_configured_command_arms_on_first_frame_headlessly():
     command = Command(n_steps=1024, step_interval_us=900)
     plugin = FlywheelPlugin(device=None, command=command)
 
-    written = []
-    plugin._link = type("L", (), {"write_command": lambda _s, c: written.append(c)})()
+    plugin._link = link = FakeLink()
 
     manager = PluginManager([plugin])
     manager.on_first_frame(manager.default_start_params(100.0, 10.0))
-    assert written == [command]
+    assert link.written == [command.to_bytes()]
 
 
 class _BoardSerial:

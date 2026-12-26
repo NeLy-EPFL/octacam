@@ -11,7 +11,7 @@ import pytest
 import serial
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from helpers import wait_until
+from helpers import becomes_true, wait_until
 
 from octacam.plugins import twophoton
 from octacam.plugins.base import PluginManager
@@ -451,7 +451,7 @@ def test_on_recording_start_no_warning_when_ack_arrives(caplog):
 
     def ack():
         # Deliver the firmware 'A' from another thread, as the reader does.
-        if wait_until(link.snapshot, timeout=0.5, interval=0.001):
+        if becomes_true(link.snapshot, timeout=0.5, interval=0.001):
             link._feed(b"A")
 
     t = threading.Thread(target=ack)

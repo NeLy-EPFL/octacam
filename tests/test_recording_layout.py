@@ -10,6 +10,8 @@ that every reader goes through.
 
 from pathlib import Path
 
+import pytest
+
 from octacam.config import find_config_file, resolve_config_dir
 from octacam.recording_format import (
     CONFIG_SNAPSHOT_FILENAME,
@@ -193,3 +195,33 @@ def test_resolve_config_dir_keeps_a_rig_config_that_was_recorded_into(tmp_path):
     rig = _nested(tmp_path / "rig", config=True)
     (rig / CONFIG_SNAPSHOT_FILENAME).write_text("# rig\n")
     assert resolve_config_dir(rig) == rig
+
+
+def test_timestamps_are_written_whole_into_the_subfolder(tmp_path):
+    import numpy as np
+
+    from octacam.recording_format import write_timestamps
+
+    path = write_timestamps(tmp_path, {"cam0_timestamp_ns": np.arange(3)})
+    assert path == tmp_path / RECORDING_INFO_DIRNAME / "timestamps.npz"
+    with np.load(path) as data:
+        assert data["cam0_timestamp_ns"].tolist() == [0, 1, 2]
+    assert [p.name for p in path.parent.iterdir()] == ["timestamps.npz"]
+
+
+@pytest.mark.parametrize(
+    "summary, provisional",
+    [
+        ({"provisional": True, "cameras": [{"frames": 3}]}, True),
+        ({"provisional": False, "aborted": True, "cameras": [{"frames": 0}]}, False),
+        # Before the key: aborted, no verdict and no frame anywhere.
+        ({"aborted": True, "cameras": [{"frames": 0}, {"frames": 0}]}, True),
+        ({"aborted": True, "completed": False, "cameras": [{"frames": 0}]}, False),
+        ({"aborted": True, "cameras": [{"frames": 0}, {"frames": 5}]}, False),
+        ({"aborted": False, "cameras": [{"frames": 0}]}, False),
+    ],
+)
+def test_a_summary_left_from_the_take_start_is_provisional(summary, provisional):
+    from octacam.recording_format import is_provisional
+
+    assert is_provisional(summary) is provisional

@@ -89,15 +89,37 @@ def from_camera_config(cfg: CameraConfig) -> DisplayTransform:
 
 
 def apply_display_transform(array: np.ndarray, t: DisplayTransform) -> np.ndarray:
-    """`array` rotated then flipped per `t`, C-contiguous (the writer casts
-    it to raw bytes).
+    """`array` rotated then flipped per `t`, C-contiguous (the writer casts it
+    to raw bytes).
+
+    It runs in each camera's grab loop for every recorded frame, so it uses
+    OpenCV's SIMD kernels: numpy's strided copy took 8-14 ms for a quarter turn
+    of a 2048x2048 frame, longer than a 125 fps frame period (OpenCV: 0.7 ms).
     """
     if t.is_identity:
         return array
-    # CSS rotate(+deg) is clockwise; np.rot90's positive k is counter-clockwise.
-    out = np.rot90(array, k=-(t.rotation_deg // 90))
-    if t.flip_h:
-        out = np.fliplr(out)
+    import cv2
+
+    rotation, flip = t.rotation_deg, t.flip_h
     if t.flip_v:
-        out = np.flipud(out)
-    return np.ascontiguousarray(out)
+        # A vertical flip is a horizontal one of the frame turned half a turn
+        # more, so both flips together are that half turn alone.
+        rotation, flip = (rotation + 180) % 360, not flip
+    if not flip:
+        clockwise = {
+            0: None,
+            90: cv2.ROTATE_90_CLOCKWISE,
+            180: cv2.ROTATE_180,
+            270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+        }[rotation]
+        return array if clockwise is None else cv2.rotate(array, clockwise)
+    # Turned, then mirrored left-right.
+    if rotation == 0:
+        return cv2.flip(array, 1)
+    if rotation == 180:
+        return cv2.flip(array, 0)
+    transposed = cv2.transpose(array)
+    if rotation == 270:
+        # In place: a second fresh frame-sized buffer costs more than the flip.
+        cv2.flip(transposed, -1, dst=transposed)
+    return transposed

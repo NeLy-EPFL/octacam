@@ -1,5 +1,5 @@
 // View tab: a per-camera selector (kept in sync with the grid and the Camera
-// tab), runtime rotate/flip transforms, and the crosshair toggle.
+// tab), rotation and flips, and the crosshair toggle.
 
 import { el } from "./util.js";
 
@@ -44,6 +44,14 @@ export class ViewTab {
     document
       .getElementById("display-cross")
       .addEventListener("change", (e) => grid.setCrossVisible(e.target.checked));
+  }
+
+  // Rotation and flips are locked during a take (see CameraGrid.applyView).
+  setRecording(recording) {
+    for (const id of ["rotate-ccw", "rotate-cw", "flip-h", "flip-v", "view-reset"]) {
+      document.getElementById(id).disabled = recording;
+    }
+    document.getElementById("view-locked").hidden = !recording;
   }
 
   // Keep the picker in sync when the selection changes elsewhere (a tile click

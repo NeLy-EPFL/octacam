@@ -1,12 +1,13 @@
 """`octacam record` end to end on fake cameras, through the CLI.
 
 Pins what an operator or a script sees: the exit code, the videos and the
-recording summary on disk, and the warnings for an incomplete rig or an existing
-save directory. A take is 20 software-triggered pulses of small raw frames.
+recording summary on disk, and what happens on an incomplete rig or an existing
+take. A take is 20 software-triggered pulses of small raw frames.
 """
 
 import json
 import re
+import shutil
 
 import pytest
 from typer.testing import CliRunner
@@ -91,12 +92,16 @@ def test_record_writes_one_frame_per_pulse_from_every_camera(tmp_path):
         assert video.stat().st_size == PULSES * FRAME_BYTES
 
 
-@pytest.mark.parametrize("args", [["--force"], []], ids=["force", "non-interactive"])
-def test_record_on_an_incomplete_rig_records_the_cameras_it_has(tmp_path, args):
+def test_an_incomplete_rig_is_recorded_only_with_force(tmp_path):
     save_dir = tmp_path / "data" / "001"
+    rig = _rig(tmp_path, [*SERIALS, "FAKE-9"])
 
-    result = _record(_rig(tmp_path, [*SERIALS, "FAKE-9"]), *args)
+    refused = _record(rig)
+    assert refused.exit_code == 1
+    assert "Only 2 of 3 configured cameras opened; not recording" in _text(refused)
+    assert not save_dir.exists()
 
+    result = _record(rig, "--force")
     assert result.exit_code == 0, result.output
     text = _text(result)
     assert "INCOMPLETE RIG" in text
@@ -108,32 +113,44 @@ def test_record_on_an_incomplete_rig_records_the_cameras_it_has(tmp_path, args):
     assert all(c["frames"] == PULSES for c in summary["cameras"])
 
 
-@pytest.mark.parametrize(
-    ("args", "warning"),
-    [
-        ([], "Save directory exists, data may be overwritten"),
-        (["--force"], "Save directory exists; overwriting"),
-    ],
-    ids=["non-interactive", "force"],
-)
-def test_record_into_an_existing_save_directory_replaces_the_takes_files(
-    tmp_path, args, warning
-):
-    save_dir = tmp_path / "data" / "001"
-    save_dir.mkdir(parents=True)
+def test_each_run_takes_the_next_free_number(tmp_path):
+    # A script that runs twice must not write over its first take, even one that
+    # `octacam process` has moved to the server since.
+    rig, data = _rig(tmp_path), tmp_path / "data"
+    assert _record(rig).stdout.splitlines() == _videos(data / "001")
+    assert _record(rig).stdout.splitlines() == _videos(data / "002")
+    shutil.rmtree(data / "002")
+    assert _record(rig).stdout.splitlines() == _videos(data / "003")
+
+
+def test_a_folder_named_on_the_command_line_is_overwritten_only_with_force(tmp_path):
+    save_dir = tmp_path / "given"
+    save_dir.mkdir()
     earlier_video = save_dir / "FAKE-0.raw"
     earlier_video.write_bytes(b"an earlier take")
     earlier_grid = save_dir / "grid.mp4"
     earlier_grid.write_bytes(b"an earlier take's grid")
+    rig = _rig(tmp_path)
 
-    result = _record(_rig(tmp_path), *args)
+    refused = _record(rig, "--out", str(save_dir))
+    assert refused.exit_code == 1
+    assert "already holds a take; not recording" in _text(refused)
+    assert earlier_video.read_bytes() == b"an earlier take"
 
+    result = _record(rig, "--out", str(save_dir), "--force")
     assert result.exit_code == 0, result.output
-    assert warning in _text(result)
+    assert "Overwriting the take" in _text(result)
     assert _summary(save_dir)["completed"] is True
     # The take's own videos are rewritten, not appended to; nothing else goes.
     assert earlier_video.stat().st_size == PULSES * FRAME_BYTES
     assert earlier_grid.read_bytes() == b"an earlier take's grid"
+
+
+def test_an_empty_folder_named_on_the_command_line_is_used(tmp_path):
+    save_dir = tmp_path / "made-by-a-script"
+    save_dir.mkdir()
+    result = _record(_rig(tmp_path), "--out", str(save_dir))
+    assert result.stdout.splitlines() == _videos(save_dir)
 
 
 def test_record_fails_when_a_camera_records_nothing(tmp_path, monkeypatch):
@@ -162,3 +179,19 @@ def test_record_fails_when_a_camera_records_nothing(tmp_path, monkeypatch):
     assert any(
         "FAKE-1 did not start recording" in w for w in summary["sync"]["warnings"]
     )
+
+
+@pytest.mark.parametrize("option", ["--fps", "--duration"])
+def test_a_rate_or_duration_that_is_not_positive_is_a_usage_error(tmp_path, option):
+    # --fps 0 recorded "at 0 fps", and every encoder refused the rate.
+    result = runner.invoke(app, ["record", str(tmp_path), option, "0"])
+    assert result.exit_code == 2
+    assert "must be greater than 0" in result.output
+
+
+def test_a_log_without_a_terminal_keeps_each_message_on_its_line(tmp_path):
+    folder = tmp_path / ("deep" * 30) / "001"
+    lines = _record(_rig(tmp_path), "--out", str(folder)).stderr.splitlines()
+    about_summary = [line for line in lines if "recording_summary.json" in line]
+    assert about_summary and all(str(folder) in line for line in about_summary)
+    assert all(line == line.rstrip() for line in lines)

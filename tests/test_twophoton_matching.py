@@ -3,6 +3,7 @@ octacam takes -- all synthetic folder trees in tmp_path, no real 2P hardware
 or hardware-derived fixtures needed.
 """
 
+import dataclasses
 import os
 import time
 from pathlib import Path
@@ -114,19 +115,16 @@ def test_discover_last_mtime_is_max_across_nested_files(tmp_path):
 # --- is_settled ---------------------------------------------------------------
 
 
-def test_is_settled_true_after_quiescence():
-    folder = TwoPhotonFolder(Path("x"), "sync", start_time=0.0, last_mtime=1000.0)
-    assert is_settled(folder, settle_s=300.0, now=1301.0) is True
-
-
-def test_is_settled_false_while_recently_touched():
-    folder = TwoPhotonFolder(Path("x"), "sync", start_time=0.0, last_mtime=1000.0)
-    assert is_settled(folder, settle_s=300.0, now=1200.0) is False
-
-
-def test_is_settled_defaults_now_to_current_time():
-    folder = TwoPhotonFolder(Path("x"), "sync", start_time=0.0, last_mtime=time.time())
-    assert is_settled(folder, settle_s=300.0) is False
+def test_a_folder_settles_once_its_files_are_old_enough_now(tmp_path):
+    folder = _make_sync_folder(tmp_path, "exp", "SyncData001", mtime=1000.0)
+    (found,) = discover_twophoton_folders(tmp_path)
+    assert last_write(found) == 1000.0  # as the matching asked, hours ago
+    assert is_settled(found, settle_s=300.0, now=1301.0)
+    assert not is_settled(found, settle_s=300.0, now=1200.0)
+    # The 2P PC's clock, 200 s behind ours, wrote that 101 s ago.
+    assert not is_settled(found, settle_s=300.0, now=1301.0, ahead_s=-200.0)
+    _touch(folder / "Episode001.h5", time.time())
+    assert not is_settled(found, settle_s=300.0)
 
 
 # --- match_take_to_twophoton ---------------------------------------------------
@@ -334,38 +332,6 @@ def _make_image_folder_with_timepoints(
     return TwoPhotonFolder(folder, "image", start_time=u_time, last_mtime=u_time)
 
 
-def test_batch_verified_match_wins_beyond_match_window(tmp_path):
-    # A verified edge-count match must win even when its coarse timestamp gap
-    # exceeds match_window_s -- exact edge counts are stronger evidence than a
-    # timestamp guess.
-    take_start = 1000.0
-    take = TakeInfo(
-        folder=tmp_path / "rec",
-        start_time=take_start,
-        duration_s=10.0,
-        camera_frame_counts=[500, 500, 500],
-    )
-    far_but_correct = _make_verifiable_sync_folder(
-        tmp_path,
-        "exp",
-        "SyncData001",
-        mtime=take_start + 500,  # far outside match_window_s=60
-        capture_ranges=[(100, 4900)],
-        cameras_per_segment=[500],
-        frameout_per_segment=[0],
-    )
-    results = match_takes_to_twophoton_batch(
-        [take],
-        [far_but_correct],
-        match_window_s=60.0,
-        verify_window_s=1000.0,
-        verify_with_signals=True,
-    )
-    (match,) = results[take.folder]
-    assert match.folder is far_but_correct
-    assert match.confidence == "verified"
-
-
 def test_batch_prefers_exact_edge_match_over_approximate(tmp_path):
     # Real data found more than one SyncData folder land within tolerance
     # (+/-1) of a take's frame count when nearby takes ran similar durations --
@@ -460,6 +426,170 @@ def test_batch_same_sync_folder_verifies_two_different_segments(tmp_path):
     (match_b,) = results[take_b.folder]
     assert match_a.confidence == match_b.confidence == "verified"
     assert match_a.folder is sync and match_b.folder is sync
+
+
+def _series(tmp_path, n, *, spacing_s=300.0, without_thorsync=(), clock_s=0.0):
+    """*n* equally long takes and their 2P data, take k's episode and images
+    named k; no episode for *without_thorsync*, the 2P clock *clock_s* ahead.
+    """
+    takes, folders = [], []
+    for k in range(1, n + 1):
+        start = 1_000_000.0 + k * spacing_s
+        takes.append(TakeInfo(tmp_path / f"take{k}", start, 10.0, [500]))
+        if k not in without_thorsync:
+            folders.append(
+                _make_verifiable_sync_folder(
+                    tmp_path,
+                    "exp",
+                    f"SyncData{k}",
+                    mtime=start + clock_s - 1,
+                    capture_ranges=[(100, 4900)],
+                    cameras_per_segment=[500],
+                    frameout_per_segment=[30],
+                )
+            )
+        folders.append(
+            _make_image_folder_with_timepoints(
+                tmp_path, "exp", f"Fly{k}", u_time=start + clock_s, timepoints=30
+            )
+        )
+    return takes, folders
+
+
+def _pairs(takes, folders, **kwargs):
+    results = match_takes_to_twophoton_batch(
+        takes,
+        folders,
+        match_window_s=5.0,
+        verify_window_s=3600.0,
+        verify_with_signals=True,
+        **kwargs,
+    )
+    return {
+        take.folder.name: {m.folder.path.name: m for m in results[take.folder]}
+        for take in takes
+    }
+
+
+def test_a_take_without_thorsync_never_gets_the_next_take_s_data(tmp_path):
+    # Takes of a day are mostly equally long, so the pulse count alone fits them
+    # all: with ThorSync off for the first take, every later one shifted by one,
+    # "verified".
+    takes, folders = _series(tmp_path, 4, without_thorsync={1})
+    pairs = _pairs(takes, folders)
+    assert set(pairs["take1"]) == {"Fly1"}
+    assert pairs["take1"]["Fly1"].confidence == "timestamp"
+    for k in (2, 3, 4):
+        assert set(pairs[f"take{k}"]) == {f"SyncData{k}", f"Fly{k}"}
+        assert all(m.confidence == "verified" for m in pairs[f"take{k}"].values())
+
+
+@pytest.mark.parametrize("clock_s", [90.0, 200.0])
+def test_clocks_that_disagree_are_matched_by_the_offset_the_takes_share(
+    tmp_path, caplog, clock_s
+):
+    # Two PCs' clocks apart: no capture starts with its take. The offset is the
+    # one most takes agree on, so a missing episode still shifts nothing, even
+    # with another take's capture closer (200 s apart, takes every 300 s).
+    takes, folders = _series(tmp_path, 4, without_thorsync={1}, clock_s=clock_s)
+    pairs = _pairs(takes, folders)
+    assert set(pairs["take1"]) == {"Fly1"}
+    for k in (2, 3, 4):
+        assert set(pairs[f"take{k}"]) == {f"SyncData{k}", f"Fly{k}"}
+    match = pairs["take3"]["SyncData3"]
+    assert match.clock_offset_s == pytest.approx(clock_s - 1, abs=0.1)
+    assert match.gap_s < 1
+    assert "Compare the clocks" in caplog.text
+
+
+def test_a_known_take_s_capture_says_nothing_about_the_clocks(tmp_path):
+    # A take with no 2P data at all, processed alone: the capture 5 min later
+    # belongs to a take waiting to be processed.
+    takes, folders = _series(tmp_path, 2)
+    alone = [f for f in folders if f.path.name.endswith("2")]
+    unsure = set()
+    options = {"other_takes": takes[1:], "unsure": unsure}
+    assert _pairs(takes[:1], alone, **options) == {"take1": {}}
+    assert not unsure
+
+
+def test_one_take_alone_does_not_tell_that_the_clocks_disagree(tmp_path, caplog):
+    # Take 2 was deleted before it was processed (nothing knows it), and take 1 has
+    # no 2P data: the capture of the same length 5 min later is not its.
+    takes, folders = _series(tmp_path, 2)
+    alone = [f for f in folders if f.path.name.endswith("2")]
+    unsure = set()
+    assert _pairs(takes[:1], alone, unsure=unsure) == {"take1": {}}
+    assert {p.name for p in unsure} == {"SyncData2", "Fly2"}  # left where they are
+    assert "once a second take shows the same" in caplog.text
+    # The clocks are known to be that far apart.
+    known = _pairs(takes[:1], alone, known_offsets_s=[299.0])["take1"]
+    assert set(known) == {"SyncData2", "Fly2"}
+    assert known["SyncData2"].clock_offset_s == 299.0
+
+
+def test_a_paired_take_s_capture_is_not_given_to_the_next_take(tmp_path):
+    # Clocks a minute apart: take 1 is paired, take 2's own capture lost frames.
+    takes, folders = _series(tmp_path, 2, clock_s=60.0)
+    lost = [dataclasses.replace(takes[1], camera_frame_counts=[490])]
+    first = {f.path.resolve() for f in folders if f.path.name.endswith("1")}
+    pairs = _pairs(lost, folders, known_offsets_s=[59.0], paired=lambda: first)
+    assert set(pairs["take2"]) == {"SyncData2", "Fly2"}
+
+
+def test_two_takes_a_few_seconds_apart_keep_their_own_data(tmp_path):
+    # Take 1's camera line lost a pulse, take 2's is exact.
+    takes, folders = _series(tmp_path, 2, spacing_s=12.0)
+    takes[0] = dataclasses.replace(takes[0], camera_frame_counts=[501])
+    pairs = _pairs(takes, folders)
+    assert set(pairs["take1"]) == {"SyncData1", "Fly1"}
+    assert set(pairs["take2"]) == {"SyncData2", "Fly2"}
+
+
+def test_a_capture_right_with_the_next_take_is_not_this_one_s(tmp_path):
+    # Take 1's own capture lost pulses, or ThorSync was off: the next one, 22 s later,
+    # has its length. The next take may be processed later, or was before.
+    takes, folders = _series(tmp_path, 2, spacing_s=22.0, without_thorsync={1})
+    assert set(_pairs(takes, folders)["take1"]) == {"Fly1"}
+    alone = _pairs(takes[:1], folders, other_takes=takes[1:])
+    assert set(alone["take1"]) == {"Fly1"}
+
+
+def test_takes_around_a_clock_change_get_the_data_of_their_own_clock(tmp_path):
+    # Takes 1 and 2 are from before the clock was set right, 5 from after it. By the
+    # clock as it is now, take 2 started with the data of take 1.
+    takes, folders = _series(tmp_path, 2, spacing_s=60.0, clock_s=60.0)
+    late_takes, late_folders = _series(tmp_path / "later", 5, spacing_s=60.0)
+    takes += late_takes[4:]
+    folders += [f for f in late_folders if f.path.name.endswith("5")]
+    for offsets in ([0.0, 60.0], [60.0, 0.0]):
+        pairs = _pairs(takes, folders, known_offsets_s=offsets)
+        for k in (1, 2, 5):
+            assert set(pairs[f"take{k}"]) == {f"SyncData{k}", f"Fly{k}"}
+
+
+def test_images_that_began_with_the_capture_are_the_take_s(tmp_path):
+    # Clocks 10 s apart, and ThorImage has written 20 of 30 frames: the take waits for
+    # them (they are not settled) instead of going on without images.
+    takes, folders = _series(tmp_path, 1, clock_s=10.0)
+    (folders[1].path / "Experiment.xml").write_text(
+        (folders[1].path / "Experiment.xml")
+        .read_text()
+        .replace('timepoints="30"', 'timepoints="90"')
+    )
+    pairs = _pairs(takes, folders)
+    assert set(pairs["take1"]) == {"SyncData1", "Fly1"}
+    assert pairs["take1"]["Fly1"].confidence == "timestamp"
+
+
+def test_a_spent_episode_is_not_given_to_a_second_take(tmp_path):
+    # Its one capture is take 1's: take 2, started within the match window, must
+    # not get the same folder by time.
+    (take, _), folders = _series(tmp_path, 2)
+    second = TakeInfo(tmp_path / "second", take.start_time + 3, 5.0, [250])
+    pairs = _pairs([take, second], [f for f in folders if f.path.name == "SyncData1"])
+    assert set(pairs["take1"]) == {"SyncData1"}
+    assert pairs["second"] == {}
 
 
 def _make_fastz_image_folder(
@@ -1028,18 +1158,16 @@ def test_image_folder_without_images_is_not_settled_mid_acquisition(tmp_path):
     folder.mkdir()
     (folder / "Experiment.xml").write_text("<ThorImageExperiment/>")
     (folder / "ChanA_Preview.tif").write_bytes(b"")  # previews don't count
-    entry = TwoPhotonFolder(
-        path=folder, kind="image", start_time=0.0, last_mtime=1000.0
-    )
+    for path in folder.iterdir():
+        os.utime(path, (1000.0, 1000.0))
+    entry = TwoPhotonFolder(path=folder, kind="image", start_time=0.0)
     assert not is_settled(entry, 300, now=1000.0 + 600)  # 10 min quiet, still capturing
     assert is_settled(
         entry, 300, now=1000.0 + 3 * 3600
     )  # an aborted empty capture, later
-    (folder / "ChanA_001_001_001_001.tif").write_bytes(b"")
+    _touch(folder / "ChanA_001_001_001_001.tif", 1000.0)
     assert is_settled(entry, 300, now=1000.0 + 600)
-    sync = TwoPhotonFolder(
-        path=tmp_path, kind="sync", start_time=0.0, last_mtime=1000.0
-    )
+    sync = TwoPhotonFolder(path=folder, kind="sync", start_time=0.0)
     assert is_settled(sync, 300, now=1000.0 + 600)
 
 

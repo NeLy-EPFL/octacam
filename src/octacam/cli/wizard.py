@@ -9,31 +9,34 @@ from typing import TYPE_CHECKING, Annotated, get_args
 
 import typer
 
-from octacam.cli._common import Verbose, command, enumerate_backend, serial_plugin
+from octacam.cli._common import (
+    Verbose,
+    check_backend,
+    command,
+    enumerate_backend,
+    serial_plugin,
+)
 
 if TYPE_CHECKING:
     from octacam.config import RecordConfig
 
 log = logging.getLogger("octacam")
 
+# Where a new rig records unless told otherwise. (An existing config without the keys
+# keeps the schema's defaults.)
+DEFAULT_DIRECTORY = "~/octacam-data"
+DEFAULT_RELATIVE_DIRECTORY = "%y%m%d/Fly1/001"
+
 
 def _resolve_backend(console, cli_backend: str | None) -> str:
     """The wizard's backend, without prompting: `auto` (every installed
     backend, so mixed vendors just work) unless `--backend` pins one.
     """
-    from octacam.cameras.registry import BACKENDS, available_backends, is_auto
+    from octacam.cameras.registry import available_backends, is_auto
 
     if cli_backend is not None:
-        if is_auto(cli_backend):
-            return "auto"
-        key = cli_backend.strip().lower()
-        if key not in BACKENDS:
-            raise typer.BadParameter(
-                f"unknown backend {cli_backend!r}; expected 'auto' or one of "
-                f"{', '.join(BACKENDS)}",
-                param_hint="--backend",
-            )
-        return key
+        check_backend(cli_backend)
+        return "auto" if is_auto(cli_backend) else cli_backend.strip().lower()
     available = available_backends()
     if available:
         console.print(
@@ -149,8 +152,10 @@ def _prompt_visualization(console, cameras: list[dict]) -> list[dict]:
     return [{"name": "grid.mp4", "layout": auto_layout(names)}]
 
 
-def _prompt_record(console) -> RecordConfig:
-    """Prompt for the [record] section, defaulting every field to the schema default."""
+def _prompt_record(console, plugins: list[dict]) -> RecordConfig:
+    """Prompt for the [record] section. The defaults are the schema's, except for a
+    trigger source that fits `plugins` and for save folders with a date and a take.
+    """
     from rich.prompt import FloatPrompt, Prompt
 
     from octacam.config import (
@@ -172,10 +177,15 @@ def _prompt_record(console) -> RecordConfig:
         default=d.duration_unit,
         console=console,
     )
+    console.print(
+        "Trigger: [bold]managed[/bold] = the board octacam drives, "
+        "[bold]software[/bold] = octacam itself, without a board, "
+        "[bold]external[/bold] = a source octacam does not control."
+    )
     trigger_source = Prompt.ask(
         "Trigger source",
         choices=list(get_args(TriggerSource)),
-        default=d.trigger_source,
+        default="managed" if _drives_trigger(plugins) else d.trigger_source,
         console=console,
     )
     preview_trigger_source = Prompt.ask(
@@ -185,11 +195,11 @@ def _prompt_record(console) -> RecordConfig:
         console=console,
     )
     directory = Prompt.ask(
-        "Save directory (base)", default=d.directory, console=console
+        "Save directory (base)", default=DEFAULT_DIRECTORY, console=console
     )
     relative_directory = Prompt.ask(
-        "Relative directory template (strftime %-codes ok, blank for none)",
-        default=d.relative_directory,
+        "Folder of each recording in it (%y%m%d = the date; the last number counts up)",
+        default=DEFAULT_RELATIVE_DIRECTORY,
         console=console,
     )
     save_method = Prompt.ask(
@@ -210,6 +220,14 @@ def _prompt_record(console) -> RecordConfig:
             "relative_directory": relative_directory,
             "save_method": save_method,
         }
+    )
+
+
+def _drives_trigger(plugins: list[dict]) -> bool:
+    return any(
+        cls.generates_trigger
+        for plugin in plugins
+        if (cls := serial_plugin(plugin["name"])) is not None
     )
 
 
@@ -425,26 +443,14 @@ def config(
     console = Console()
     console.print("[bold]octacam config[/bold] \N{EM DASH} set up a new rig config\n")
 
-    chosen_backend = _resolve_backend(console, backend)
-    detected = _detect_cameras(console, chosen_backend)
-    cameras = _prompt_cameras(console, detected)
-    visualization = _prompt_visualization(console, cameras)
-    console.print()
-    record_cfg = _prompt_record(console)
-    console.print()
-    transfer = _prompt_transfer(console)
-    plugins_cfg = _prompt_serial_plugin(console)
-
     if config_dir is None:
-        console.print()
-        target = Path(
+        config_dir = Path(
             Prompt.ask(
                 "Config directory to create", default="octacam-rig", console=console
             )
-        ).expanduser()
-    else:
-        target = config_dir.expanduser()
-
+        )
+    target = config_dir.expanduser()
+    # Asked first: a "no" here must not throw away every other answer.
     cfg_file = target / "octacam_config.toml"
     if (
         cfg_file.exists()
@@ -457,6 +463,16 @@ def config(
     ):
         console.print("Aborted.")
         raise typer.Exit(1)
+
+    chosen_backend = _resolve_backend(console, backend)
+    detected = _detect_cameras(console, chosen_backend)
+    cameras = _prompt_cameras(console, detected)
+    visualization = _prompt_visualization(console, cameras)
+    plugins_cfg = _prompt_serial_plugin(console)
+    console.print()
+    record_cfg = _prompt_record(console, plugins_cfg)
+    console.print()
+    transfer = _prompt_transfer(console)
 
     doc = _build_config_doc(
         chosen_backend, record_cfg, cameras, visualization, transfer, plugins_cfg

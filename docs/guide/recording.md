@@ -19,6 +19,8 @@ options override only the day-to-day values:
 | `--fps`, `-f` | Frame rate (default: from config). |
 | `--duration`, `-d` | Duration in seconds (default: from config's `duration`/`duration_unit`). |
 | `--out`, `-o` | Save directory, overriding the templated location. |
+| `--user`, `-u` | Whose recording it is: [their](configuration.md#users) transfer destination and plugin folders. Default: the last user on this machine. |
+| `--force`, `-F` | Overwrite a take in the save directory, and record with cameras missing, without asking. |
 | `--yes`, `-y` | Before recording, reflash without asking a serial plugin's board that runs an old build of its firmware (a blank or foreign board is only warned about; use `octacam flash`). |
 | `--plugin <name>` | Enable a [plugin](plugins.md) (repeatable). |
 | `--no-plugins` | Disable all plugins for this run. |
@@ -28,6 +30,16 @@ options override only the day-to-day values:
 ```bash
 octacam record configs/my_rig --fps 100 --duration 10
 ```
+
+Each run takes the next free take number of the config's template (`001`, `002`, …),
+also past takes that `octacam process` has moved away. When the folder you name with
+`--out` already holds a take, or a camera is missing, octacam asks before it records.
+In a script there is nobody to ask, so it records nothing and exits with 1 unless you
+pass `--force`.
+
+Ctrl-C, or `kill`, ends the take early and writes its summary; give it a few seconds.
+Closing the terminal lets the take run to its end. A take that still waits for an external
+trigger ends with the terminal.
 
 ## Recording outputs
 
@@ -65,6 +77,12 @@ train the recording was counted against (`pulse_train`), whether the take
 `completed` (ran to its end rather than being stopped) and a cross-camera `sync`
 verdict with its warnings and informational `notes`.
 
+octacam writes a provisional summary (`provisional: true`, no frames counted)
+when a take starts and replaces it when the take ends. If octacam dies during
+the take (a crash, a hard kill, a power cut), that provisional summary is what
+stays: `octacam check` reports the recording as interrupted, and `octacam
+process` still transcodes the frames that reached the disk.
+
 ### Frame alignment and missed trigger pulses
 
 A camera that misses a trigger pulse delivers no frame for it, and nothing in
@@ -88,8 +106,9 @@ On a trigger train octacam drives itself (`trigger_source = "software"` or
   `pulse_index` in the timestamps is the frame-to-pulse map. Lower the fps or
   resolution, use a faster encoder, or raise `record.writer_queue_size`.
 - The recording **stops on the train's pulse count**: every camera ends on the
-  train's last pulse (a camera that missed the last pulses is padded to it), not
-  on its own frame count.
+  train's last pulse, not on its own frame count. A camera that missed at most the
+  last 10 pulses, or the last second, is padded to it. One that stopped earlier keeps
+  its shorter video, and the take is not in sync.
 - Before the train, the cameras are **primed** with a few sacrificial pulses,
   camera lines only, lights dark, whose frames are discarded. A FLIR
   Grasshopper3 ignores the first two triggers after its acquisition starts; without
@@ -168,8 +187,9 @@ from the recorder's own accounting: per frame from `timestamps.npz` when it was
 saved, otherwise from the summary's per-camera counts, which are authoritative.
 The recorder's own `sync` verdict counts: a failed one is a problem. Unequal frame
 counts are only a warning when the take was aborted or stopped before its train
-ended (`completed` false). A folder whose summary or timestamps cannot be read is
-reported as *unreadable* and fails the check.
+ended (`completed` false). An `.mp4` with another number of frames than its take is a
+problem too. An interrupted take (above) fails the check, as does a
+folder whose summary or timestamps cannot be read (reported as *unreadable*).
 
 Recordings made before octacam counted pulses (summary `schema_version` < 4)
 are checked by re-deriving the pulse of every frame from `timestamps.npz` —
@@ -220,8 +240,8 @@ octacam gui configs/wt-rerun
 (For an older recording with its files flat beside the videos, drop the
 `octacam_recording/` from the source path.)
 
-New recordings go to the templated save directory, with today's date and a fresh
-trial number. You can also run `octacam gui <recording folder>` directly: octacam
+New recordings go to the templated save directory, with today's date and the next free
+take number. You can also run `octacam gui <recording folder>` directly: octacam
 finds the config in its `octacam_recording/` subfolder (or, for an older
 recording, in the folder itself), but a GUI *Save…* would then write into that
 recording.

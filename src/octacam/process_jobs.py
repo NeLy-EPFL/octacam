@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -59,6 +60,8 @@ _STALE_STARTING_AGE_S = 30.0
 # Progress writes are throttled to this; transitions write at once.
 _STATUS_WRITE_MIN_INTERVAL_S = 1.0
 _FOLLOW_INTERVAL_S = 0.5
+# How long `jobs cancel` watches a job end: discarding the encodes takes a moment.
+CANCEL_WAIT_S = 10.0
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +321,9 @@ def spawn_detached(
 class NullReporter:
     """Where a run reports its progress. This one drops every report: no
     detached job records the run, and nothing pauses it by hand.
+
+    Items may overlap (parallel transcodes): each is named by its 1-based index,
+    and progress callbacks come from any thread.
     """
 
     def begin_phase(self, phase: str, total: int) -> None:
@@ -328,8 +334,8 @@ class NullReporter:
     ) -> None:
         pass
 
-    def item_done(self) -> None:
-        pass
+    def item_done(self, index: int | None = None) -> None:
+        """End item *index* (None: the only one running)."""
 
     def set_paused(self, flag: bool, reason: str | None) -> None:
         pass
@@ -365,13 +371,27 @@ class _WarningCapture(logging.Handler):
             pass
 
 
+@dataclass
+class _Item:
+    """An item a job is working on."""
+
+    name: str
+    started: str  # ISO
+    fraction: float | None = None  # done so far, where known
+
+
 class JobReporter(NullReporter):
-    """A detached job's progress, written (best effort) to its status.json."""
+    """A detached job's progress, written (best effort) to its status.json. Of
+    several running items it shows the one started last: about the last to end,
+    which is what a pausing job waits for.
+    """
 
     def __init__(self, jd: Path, status: JobStatus) -> None:
         self._dir = jd
         self._status = status
         self._last_write = 0.0
+        self._items: dict[int, _Item] = {}  # by index
+        self._lock = threading.RLock()
 
     def _flush(self, *, force: bool = False) -> None:
         now = time.time()
@@ -379,20 +399,28 @@ class JobReporter(NullReporter):
             self._last_write = now
             write_status(self._dir, self._status)
 
-    def _set_percent(self, done: float, total: float) -> None:
-        if total > 0:
-            self._status.percent = round(max(0.0, min(100.0, 100.0 * done / total)), 1)
+    def _show_items(self) -> None:
+        """Bring the status in line with the running items."""
+        status = self._status
+        item = self._items[max(self._items)] if self._items else None
+        status.current_file = item.name if item else None
+        status.item_started = item.started if item else None
+        fraction = item.fraction if item else None
+        status.item_percent = None if fraction is None else round(100.0 * fraction, 1)
+        done = status.files_done + sum(i.fraction or 0.0 for i in self._items.values())
+        if status.files_total > 0:
+            status.percent = round(min(100.0, 100.0 * done / status.files_total), 1)
 
     def begin_phase(self, phase: str, total: int) -> None:
-        self._status.phase = phase
-        self._status.files_total = total
-        self._status.files_done = 0
-        self._status.current_file = None
-        self._status.percent = 0.0
-        self._status.item_started = None
-        self._status.item_percent = None
-        log.info("Phase: %s (%d item(s))", phase, total)
-        self._flush(force=True)
+        with self._lock:
+            self._status.phase = phase
+            self._status.files_total = total
+            self._status.files_done = 0
+            self._status.percent = 0.0
+            self._items.clear()
+            self._show_items()
+            log.info("Phase: %s (%d item(s))", phase, total)
+            self._flush(force=True)
 
     def item_started(
         self, index: int, total: int, path: str | os.PathLike[str]
@@ -400,60 +428,67 @@ class JobReporter(NullReporter):
         # The last two parts ("Fly1/003", "003/camera_F.mkv"): a bare take
         # number doesn't say which fly.
         name = "/".join(Path(path).parts[-2:])
-        self._status.files_total = total
-        self._status.current_file = name
-        self._status.item_started = _now_iso()
-        self._status.item_percent = None
-        self._set_percent(index - 1, total)
-        log.info("[%s %d/%d] %s", self._status.phase or "?", index, total, name)
-        self._flush(force=True)
+        with self._lock:
+            self._status.files_total = total
+            self._items[index] = _Item(name, _now_iso())
+            self._show_items()
+            log.info("[%s %d/%d] %s", self._status.phase or "?", index, total, name)
+            self._flush(force=True)
 
-    def item_done(self) -> None:
-        self._status.files_done += 1
-        self._set_percent(self._status.files_done, max(self._status.files_total, 1))
-        self._flush(force=True)
+    def item_done(self, index: int | None = None) -> None:
+        with self._lock:
+            if index is None:
+                self._items.clear()
+            else:
+                self._items.pop(index, None)
+            self._status.files_done += 1
+            self._show_items()
+            self._flush(force=True)
 
     def set_paused(self, flag: bool, reason: str | None) -> None:
-        self._status.paused = flag
-        self._status.paused_reason = reason
-        self._flush(force=True)
+        with self._lock:
+            self._status.paused = flag
+            self._status.paused_reason = reason
+            self._flush(force=True)
 
     def manually_paused(self) -> bool:
         return is_manually_paused(self._dir)
 
     def add_warning(self, message: str) -> None:
-        self._status.warning_count += 1
-        if len(self._status.warnings) < _MAX_KEPT_WARNINGS:
-            self._status.warnings.append(message)
-        self._flush()
+        with self._lock:
+            self._status.warning_count += 1
+            if len(self._status.warnings) < _MAX_KEPT_WARNINGS:
+                self._status.warnings.append(message)
+            self._flush()
+
+    def _progress(self, index: int, fraction: float, name: str | None = None) -> None:
+        with self._lock:
+            item = self._items.get(index)
+            if item is None:  # ended meanwhile
+                return
+            item.fraction = min(1.0, fraction)
+            item.name = name or item.name
+            self._show_items()
+            self._flush()
 
     def transcode_progress(self, index: int, total: int) -> ProgressCallback:
         """A transcode.ProgressCallback refining the within-item percent of any
         ffmpeg encode with a known frame count (a transcode, or a grid).
         """
-        base = index - 1
 
         def _cb(prog: TranscodeProgress) -> None:
-            frac = (
-                min(1.0, prog.frame / prog.total_frames) if prog.total_frames else 0.0
-            )
-            self._status.item_percent = round(100.0 * frac, 1)
-            self._set_percent(base + frac, total)
-            self._flush()
+            frames = prog.total_frames
+            self._progress(index, prog.frame / frames if frames else 0.0)
 
         return _cb
 
     def transfer_progress(self, index: int, total: int) -> TransferCallback:
         """A transfer.TransferCallback tracking the current file + folder percent."""
-        base = index - 1
 
         def _cb(prog: TransferProgress) -> None:
-            self._status.current_file = prog.filename
             file_frac = prog.bytes_done / prog.file_size if prog.file_size else 0.0
             within = (prog.file_index - 1 + file_frac) / max(prog.file_count, 1)
-            self._status.item_percent = round(100.0 * within, 1)
-            self._set_percent(base + within, total)
-            self._flush()
+            self._progress(index, within, prog.filename)
 
         return _cb
 
@@ -501,6 +536,10 @@ class JobLockError(RuntimeError):
 
 def worker_start(jd: Path) -> Worker:
     """Attach the current process to `jd` as its worker: lock + mark running."""
+    # `cancel` sends SIGINT, which a job started from a background shell script
+    # inherits as ignored (and would hand on to its ffmpegs).
+    with contextlib.suppress(ValueError):  # not on the main thread
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     status = read_status(jd) or JobStatus(job_id=jd.name)
     status.pid = os.getpid()
     status.state = RUNNING
@@ -570,6 +609,55 @@ def worker(jd: Path | None) -> Iterator[NullReporter]:
     finish(DONE, 0)
 
 
+def pause_reasons(reporter: NullReporter, ignore_capture: bool = False) -> list[str]:
+    """Why the run should pause now: a gui/record holds the cameras, or the job
+    was paused by hand. Empty when it need not.
+    """
+    reasons = []
+    if not ignore_capture and session_cache.capture_active():
+        reasons.append("capture-active")
+    if reporter.manually_paused():
+        reasons.append("manual")
+    return reasons
+
+
+@contextlib.contextmanager
+def encodes_held(
+    reporter: NullReporter, ignore_capture: bool = False
+) -> Iterator[None]:
+    """Within it, the running ffmpegs stop where they are whenever the run should
+    pause (`hold_encodes`): their low priority does not keep them off the cores that a
+    recording needs, and an hour-long video takes hours. A transfer, or an encode on
+    the GPU, goes on to the next `pause_gate`.
+    """
+    from octacam.transcode import hold_encodes
+
+    ended = threading.Event()
+
+    def watch() -> None:
+        held = False
+        while not ended.wait(1.0):
+            reasons = pause_reasons(reporter, ignore_capture)
+            if reasons and hold_encodes(True):
+                if not held:
+                    log.info("Paused (%s). Resumes automatically.", "+".join(reasons))
+                held = True
+                reporter.set_paused(True, "+".join(reasons))
+            elif held and not reasons:
+                hold_encodes(False)
+                held = False
+                reporter.set_paused(False, None)
+                log.info("Resumed processing.")
+
+    watcher = threading.Thread(target=watch, name="pause-watch", daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        ended.set()
+        watcher.join()
+
+
 def pause_gate(
     reporter: NullReporter, *, unit: str, ignore_capture: bool = False
 ) -> None:
@@ -580,14 +668,7 @@ def pause_gate(
     so `ignore_capture` is the operator's only way past it.
     """
     announced = False
-    while True:
-        reasons = []
-        if not ignore_capture and session_cache.capture_active():
-            reasons.append("capture-active")
-        if reporter.manually_paused():
-            reasons.append("manual")
-        if not reasons:
-            break
+    while reasons := pause_reasons(reporter, ignore_capture):
         reason = "+".join(reasons)
         if not announced:
             log.info(
@@ -661,6 +742,17 @@ def cancel(status: JobStatus) -> bool:
         return True
     except OSError:
         return False
+
+
+def wait_ended(status: JobStatus, timeout_s: float = CANCEL_WAIT_S) -> bool:
+    """Whether the job's worker is gone, waiting up to *timeout_s* for it."""
+    jd = job_dir(status.job_id)
+    deadline = time.monotonic() + timeout_s
+    while is_live(jd):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
 
 
 def pause(status: JobStatus) -> bool:

@@ -13,7 +13,9 @@ import fcntl
 import glob
 import os
 import uuid
+from collections.abc import Generator
 from pathlib import Path
+from typing import IO
 
 # Tags a temp that is renamed onto its final name once complete; folder scans
 # skip such files and each writer sweeps its own orphans.
@@ -27,18 +29,22 @@ def _unique() -> str:
     return f"{os.getpid()}.{uuid.uuid4().hex}"
 
 
-def atomic_write_text(path: str | Path, text: str) -> None:
-    """Write *text* to *path* through an fsynced sibling temp and a rename.
+@contextlib.contextmanager
+def atomic_write(path: str | Path, mode: str = "x") -> Generator[IO]:
+    """A handle on an fsynced sibling temp that is renamed onto *path* once the
+    block ends without an error (and removed if it raises): a crash or a full
+    disk leaves the previous file whole, never a truncated one.
 
-    The temp is created like any other file, so the result gets the umask's
-    permissions: a file another user or a share must read is never 0600.
+    *mode* is an exclusive-create `open` mode (`"x"`, `"xb"`). The temp is
+    created like any other file, so the result gets the umask's permissions: a
+    file another user or a share must read is never 0600.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{_unique()}.tmp")
     try:
-        with open(tmp, "x") as handle:
-            handle.write(text)
+        with open(tmp, mode) as handle:
+            yield handle
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
@@ -46,6 +52,12 @@ def atomic_write_text(path: str | Path, text: str) -> None:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
+
+
+def atomic_write_text(path: str | Path, text: str) -> None:
+    """Write *text* to *path* through `atomic_write`."""
+    with atomic_write(path) as handle:
+        handle.write(text)
 
 
 def partial_path(final: Path, *, extension_last: bool = False) -> Path:
@@ -70,6 +82,17 @@ def partial_glob(final: Path, *, extension_last: bool = False) -> str:
 def is_partial(path: Path) -> bool:
     """Whether *path* is a partial temp (a hard kill can leave one behind)."""
     return PARTIAL_INFIX in path.name
+
+
+def file_stamp(path: Path) -> tuple[int, int] | None:
+    """*path*'s size and mtime, None when it is gone: the same twice means that
+    nobody wrote it in between.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
 
 
 def flock_held(path: Path, mode: str = "r") -> bool | None:

@@ -13,7 +13,7 @@ Works on an already-transferred take folder (`grid.mp4`,
 `2P/SyncData*/Episode001.h5`, `twophoton_match.json`; either recording
 layout, see `layout`), so the same code
 serves the automatic post-transfer hook in `octacam process` and the
-standalone `octacam render` backfill.
+standalone `octacam twophoton render` backfill.
 
 **FastZ** (`ChanX_Z01..ZNN.tif`, one stack per plane): each timepoint is
 projected across its Z planes (`mean` by default, which averages the
@@ -45,7 +45,9 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
+from octacam.ffmpeg import find_ffmpeg, quiet_argv
 from octacam.plugins.twophoton.layout import SYNCED_VIDEO_FILENAME
+from octacam.transcode import atomic_output
 
 log = logging.getLogger("octacam")
 
@@ -312,9 +314,75 @@ def _box_blur(img, radius: int):
     return (c[:, k:] - c[:, :-k]) / k
 
 
+def _start_decoder(
+    ffmpeg: str, video: Path, width: int, height: int
+) -> subprocess.Popen[bytes]:
+    """*video* as raw RGB frames of that size on the process's stdout."""
+    return subprocess.Popen(
+        quiet_argv(
+            ffmpeg,
+            "-v",
+            "error",
+            "-i",
+            str(video),
+            "-vf",
+            f"scale={width}:{height}",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+    )
+
+
+def _start_encoder(
+    ffmpeg: str, size: tuple[int, int], opts: SyncedRenderOptions, out: Path
+) -> subprocess.Popen[bytes]:
+    """The render's H.264 encoder: raw RGB frames of *size* on stdin, to *out*."""
+    return subprocess.Popen(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{size[0]}x{size[1]}",
+            "-r",
+            f"{opts.fps}",
+            "-i",
+            "-",
+            "-vf",
+            f"scale=-2:{opts.height}:flags=lanczos",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            str(opts.crf),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(out),
+        ],
+        stdin=subprocess.PIPE,
+    )
+
+
 def _probe_size(ffmpeg: str, video: Path) -> tuple[int, int] | None:
     proc = subprocess.run(
-        [ffmpeg, "-i", str(video)], capture_output=True, text=True, check=False
+        quiet_argv(ffmpeg, "-i", str(video)),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", proc.stderr)
     return (int(m[1]), int(m[2])) if m else None
@@ -378,7 +446,6 @@ def render_synced_video(
 def _render(take_dir: Path, opts: SyncedRenderOptions, force: bool) -> Path | None:
     import numpy as np
 
-    from octacam.ffmpeg import find_ffmpeg
     from octacam.plugins.twophoton.layout import renders_dir
     from octacam.plugins.twophoton.matching import (
         EXPERIMENT_XML_FILENAME,
@@ -400,7 +467,7 @@ def _render(take_dir: Path, opts: SyncedRenderOptions, force: bool) -> Path | No
     try:
         import tifffile  # noqa: F401
     except ImportError:
-        log.warning("synced render: needs the 'twophoton' extra (tifffile) -- skipping")
+        log.warning("synced render: tifffile did not load -- skipping")
         return None
 
     try:
@@ -589,115 +656,76 @@ def _render(take_dir: Path, opts: SyncedRenderOptions, force: bool) -> Path | No
         img_idx = np.searchsorted(vol_times, t_out, side="right") - 1
 
         out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(out.stem + ".partial.mp4")
-        decode = subprocess.Popen(
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-i",
-                str(inputs.behavior_video),
-                "-vf",
-                f"scale={beh_w}:{panel_h}",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-",
-            ],
-            stdout=subprocess.PIPE,
-        )
-        encode = subprocess.Popen(
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-s",
-                f"{total_w}x{panel_h}",
-                "-r",
-                f"{opts.fps}",
-                "-i",
-                "-",
-                "-vf",
-                f"scale=-2:{opts.height}:flags=lanczos",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                str(opts.crf),
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                str(tmp),
-            ],
-            stdin=subprocess.PIPE,
-        )
-        assert decode.stdout is not None and encode.stdin is not None
-        log.info(
-            "synced render: %s -- %d output frames, %d 2P timepoints (%d plane(s), %s)",
-            take_dir,
-            n_out,
-            n_vol,
-            reader.n_planes,
-            opts.fastz_projection if reader.n_planes > 1 else "single plane",
-        )
-        canvas = np.zeros((panel_h, total_w, 3), dtype=np.uint8)
-        decoded = -1
-        beh = np.zeros((panel_h, beh_w, 3), dtype=np.uint8)
-        cur_img = -2
-        ok = True
-        try:
-            for k in range(n_out):
-                want = int(beh_idx[k])
-                while decoded < want:
-                    buf = decode.stdout.read(beh_frame_bytes)
-                    if len(buf) < beh_frame_bytes:
-                        break  # video shorter than its edge count: hold the last frame
-                    beh = np.frombuffer(buf, np.uint8).reshape(panel_h, beh_w, 3)
-                    decoded += 1
-                canvas[:, :beh_w] = beh
-                j = int(img_idx[k])
-                if j != cur_img:
-                    canvas[:, beh_w:] = 0
-                    if 0 <= j < n_vol:
-                        canvas[:img_h, beh_w : beh_w + img_w] = colorize(
-                            reader.frame(j, opts.smooth_px)
+
+        def write_video(tmp: Path) -> None:
+            decode = _start_decoder(ffmpeg, inputs.behavior_video, beh_w, panel_h)
+            encode = _start_encoder(ffmpeg, (total_w, panel_h), opts, tmp)
+            assert decode.stdout is not None and encode.stdin is not None
+            log.info(
+                "synced render: %s -- %d output frames, %d 2P timepoints (%d plane(s), "
+                "%s)",
+                take_dir,
+                n_out,
+                n_vol,
+                reader.n_planes,
+                opts.fastz_projection if reader.n_planes > 1 else "single plane",
+            )
+            canvas = np.zeros((panel_h, total_w, 3), dtype=np.uint8)
+            decoded = -1
+            beh = np.zeros((panel_h, beh_w, 3), dtype=np.uint8)
+            cur_img = -2
+            ok = True
+            try:
+                for k in range(n_out):
+                    want = int(beh_idx[k])
+                    while decoded < want:
+                        buf = decode.stdout.read(beh_frame_bytes)
+                        if len(buf) < beh_frame_bytes:
+                            break  # shorter than its edge count: hold its last frame
+                        beh = np.frombuffer(buf, np.uint8).reshape(panel_h, beh_w, 3)
+                        decoded += 1
+                    canvas[:, :beh_w] = beh
+                    j = int(img_idx[k])
+                    if j != cur_img:
+                        canvas[:, beh_w:] = 0
+                        if 0 <= j < n_vol:
+                            canvas[:img_h, beh_w : beh_w + img_w] = colorize(
+                                reader.frame(j, opts.smooth_px)
+                            )
+                        cur_img = j
+                    encode.stdin.write(canvas.tobytes())
+                    if n_out >= 10 and k % (n_out // 10) == 0 and k:
+                        log.info(
+                            "synced render: %s %d%%",
+                            out.name,
+                            round(100 * k / n_out),
                         )
-                    cur_img = j
-                encode.stdin.write(canvas.tobytes())
-                if n_out >= 10 and k % (n_out // 10) == 0 and k:
-                    log.info("synced render: %s %d%%", out.name, round(100 * k / n_out))
-        except BrokenPipeError:
-            ok = False
-        except BaseException:
-            # Any other failure mid-render (an unreadable page, a cancel):
-            # stop the encoder before it finalizes a truncated but valid file.
-            encode.kill()
-            ok = False
-            raise
-        finally:
-            with contextlib.suppress(OSError):
-                encode.stdin.close()
-            # Killed before its pipe closes: a decoder still writing the frames
-            # past the render's end would print "Broken pipe" errors.
-            decode.kill()
-            decode.stdout.close()
-            decode.wait()
-            ok = encode.wait() == 0 and ok
+            except BrokenPipeError:
+                ok = False
+            except BaseException:
+                # Any other failure mid-render (an unreadable page, a cancel):
+                # stop the encoder before it finalizes a truncated but valid file.
+                encode.kill()
+                ok = False
+                raise
+            finally:
+                with contextlib.suppress(OSError):
+                    encode.stdin.close()
+                # Killed before its pipe closes: a decoder still writing the frames
+                # past the render's end would print "Broken pipe" errors.
+                decode.kill()
+                decode.stdout.close()
+                decode.wait()
+                ok = encode.wait() == 0 and ok
             if not ok:
-                tmp.unlink(missing_ok=True)
-        if not ok:
+                raise subprocess.CalledProcessError(encode.returncode, "ffmpeg")
+
+        try:
+            with atomic_output(out) as tmp:
+                write_video(tmp)
+        except subprocess.CalledProcessError:
             log.error("synced render: ffmpeg failed for %s", take_dir)
-            tmp.unlink(missing_ok=True)
             return None
-        tmp.replace(out)
         log.info("synced render: wrote %s", out)
         return out
     finally:
