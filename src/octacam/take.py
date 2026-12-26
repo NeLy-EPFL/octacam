@@ -763,12 +763,14 @@ class Take:
 
     def _unprimed(self) -> list[str]:
         """Recording cameras that have answered no priming pulse yet (a camera
-        whose record grab failed to start can never answer one).
+        whose record grab failed to start, or whose loop ended, never answers one).
         """
         return [
             take.name
             for take in self.camera_takes
-            if take.name in self.recording and take.primed_frames == 0
+            if take.name in self.recording
+            and take.primed_frames == 0
+            and not take.error
         ]
 
     # -------------------------------------------------------------- monitor
@@ -796,7 +798,8 @@ class Take:
         armed_at: float | None = None
         warned = False
         while not self._stop.is_set():
-            if self._count_started() >= expected:
+            # A camera whose record loop failed will not start any more.
+            if sum(bool(t.started or t.error) for t in self.camera_takes) >= expected:
                 break
             now = time.monotonic()
             if armed_at is None and (
@@ -922,6 +925,14 @@ class Take:
                 told.add((kind, name))
                 self._event(level, message)
 
+        for take in self.camera_takes:
+            if take.error:
+                tell(
+                    "loop",
+                    take.name,
+                    "error",
+                    f"Camera {take.name} stopped recording: {take.error}",
+                )
         takes = [take for take in self.camera_takes if take.started]
         for take in takes:
             if take.writer.failed:
@@ -939,13 +950,6 @@ class Take:
                     "error",
                     f"Camera {take.name}: its frames come faster than they can be "
                     "encoded or written, and some are lost",
-                )
-            if take.error:
-                tell(
-                    "loop",
-                    take.name,
-                    "error",
-                    f"Camera {take.name} stopped recording: {take.error}",
                 )
         now = time.monotonic()
         if ("disk", "") not in told and (message := self._disk_trouble(now)):

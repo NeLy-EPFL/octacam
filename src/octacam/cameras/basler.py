@@ -4,6 +4,7 @@ A pylon `InstantCamera` per camera, enumerated through `tl_factory`;
 parameters persist as `.pfs` feature-stream files.
 """
 
+import itertools
 import logging
 import math
 import os
@@ -189,6 +190,19 @@ def _normalize_pfs_triggers(content: str, original_source: str | None) -> str:
     return "\n".join(out) + "\n"
 
 
+# The capture settings a streaming camera locks, with their types, binning before the
+# size it limits.
+_STREAM_LOCKED = (
+    ("BinningHorizontal", "int"),
+    ("BinningVertical", "int"),
+    ("Width", "int"),
+    ("Height", "int"),
+    ("PixelFormat", "enum"),
+    ("SensorReadoutMode", "enum"),
+    ("AcquisitionBurstFrameCount", "int"),
+)
+
+
 def _drop_empty_pfs_values(content: str) -> str:
     r"""Drop .pfs entries with an empty value ("ImageFilename\\t"): current
     parsers reject the whole stream over them.
@@ -226,6 +240,7 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
         except genicam.GenericException as e:
             raise BackendError(str(e)) from e
         self._nodemap = self.raw.GetNodeMap()
+        self._set_mono8()
 
     def close(self) -> None:
         # Destroy the device while the pylon runtime lives: pypylon runs
@@ -280,10 +295,32 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
                 )
             except genicam.GenericException as e:
                 raise BackendError(str(e)) from e
+            asked = self.config_values(config_str).get("PixelFormat", "Mono8")
+            if asked != "Mono8":
+                log.warning(
+                    "Camera %s: its parameter file asks for %s, but octacam records "
+                    "Mono8",
+                    self._serial,
+                    asked,
+                )
+                self._set_mono8()
         self._original_trigger_source = self.get_node("TriggerSource", "enum")
 
     def save_params(self) -> str:
+        """The `.pfs` text. pylon leaves a locked node out, so one saved during the
+        preview (a GUI save, a recording's snapshot) gets the image size and the
+        other `_STREAM_LOCKED` nodes added at its top.
+        """
         content = pylon.FeaturePersistence.SaveToString(self.raw.GetNodeMap())
+        saved = self.config_values(content)
+        added = [
+            f"{name}\t{value}\n"
+            for name, kind in _STREAM_LOCKED
+            if name not in saved and (value := self.get_node(name, kind)) is not None
+        ]
+        lines = content.splitlines(keepends=True)
+        header = sum(1 for _ in itertools.takewhile(lambda x: x[0] == "#", lines))
+        content = "".join([*lines[:header], *added, *lines[header:]])
         return _normalize_pfs_triggers(content, self._original_trigger_source)
 
     def _count_incomplete(self, result) -> None:

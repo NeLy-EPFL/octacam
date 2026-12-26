@@ -422,7 +422,9 @@ class Camera:
 
     @property
     def pixel_format(self) -> str:
-        """Mono8 on every backend; in the summary so a raw dump can be decoded."""
+        """Mono8: every backend sets it, and a recording refuses any other frame. In
+        the summary so a raw dump can be decoded.
+        """
         return "Mono8"
 
     def load_params(self, config_str: str) -> None:

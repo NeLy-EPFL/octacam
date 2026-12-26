@@ -93,6 +93,41 @@ def test_save_params_round_trips_and_normalizes_trigger(previewing_system):
     assert abs(cam.read_param("exposure")["value"] - 2222.0) < 1.0
 
 
+def test_a_file_saved_during_the_preview_keeps_the_image_size(previewing_system):
+    cam = previewing_system.camera_at(0)
+    cam.set_geometry(width=640, height=480)
+    assert cam.backend.is_grabbing()
+    values = cam.backend.config_values(cam.save_params())
+    assert (values["Width"], values["Height"]) == ("640", "480")
+    assert values["PixelFormat"] == "Mono8"
+
+    saved = cam.save_params()
+    cam.set_geometry(width=1024, height=1024)
+    cam.stop()
+    cam.join()
+    cam.load_params(saved)
+    assert (cam.width, cam.height) == (640, 480)
+
+
+def test_basler_records_mono8_whatever_the_camera_or_its_file_says(
+    previewing_system, caplog
+):
+    cam = previewing_system.camera_at(0)
+    pfs = cam.save_params()
+    cam.stop()
+    cam.join()
+
+    # As pylon Viewer may have left the camera.
+    cam.backend.set_node("PixelFormat", "enum", "Mono16")
+    cam.open()
+    assert cam.read_feature("PixelFormat")["value"] == "Mono8"
+
+    assert "PixelFormat\tMono8\n" in pfs
+    cam.load_params(pfs.replace("PixelFormat\tMono8", "PixelFormat\tMono16"))
+    assert cam.read_feature("PixelFormat")["value"] == "Mono8"
+    assert "asks for Mono16" in caplog.text
+
+
 def test_save_all_params_covers_every_camera(previewing_system):
     out = previewing_system.save_all_params()
     assert set(out) == set(EMULATED_SERIALS)

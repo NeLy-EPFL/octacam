@@ -156,6 +156,25 @@ def test_a_failing_record_loop_still_closes_its_video(fake_system, tmp_path):
     assert not check.ok
 
 
+def test_frames_that_are_not_mono8_are_refused(fake_system, tmp_path):
+    # Two bytes per pixel would be written as two false frames.
+    backend = next(c for c in fake_system if c.serial_number == "FAKE-1").backend
+    fetch = backend.retrieve_external
+
+    def mono16(*args):
+        frame = fetch(*args)
+        return frame and (frame[0].astype("uint16"), frame[1])
+
+    backend.retrieve_external = mono16
+    board = FailingBoard(fake_system, {})
+    _dir, summary, check, errors = _record(fake_system, tmp_path, board)
+    before_end, message = errors[0]
+    assert message.startswith("Camera FAKE-1 stopped recording: its frames are uint16")
+    assert before_end > 1
+    assert _frames(summary) == {"FAKE-0": PULSES, "FAKE-1": 0}
+    assert not check.ok
+
+
 def test_an_overwritten_take_keeps_no_old_timestamps(fake_system, tmp_path):
     old = tmp_path / "rec" / "001" / INFO_DIR / "timestamps.npz"
     old.parent.mkdir(parents=True)

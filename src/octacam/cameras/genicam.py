@@ -237,6 +237,15 @@ class GenICamBackend(CameraBackend):
                 "Could not set %s = %s on camera %s: %s", name, value, self._serial, e
             )
 
+    def _set_mono8(self) -> None:
+        """Mono8, so a frame is the 2-D uint8 array the GRAY8 writer takes. A camera
+        keeps the format another program or a parameter file set.
+        """
+        try:
+            self.set_node("PixelFormat", "enum", "Mono8")
+        except BackendError as e:
+            log.warning("Could not set Mono8 on camera %s: %s", self._serial, e)
+
     def _size(self, name: str) -> int:
         value = self.get_node(name, "int")
         if value is None:
