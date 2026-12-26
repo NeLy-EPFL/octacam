@@ -157,10 +157,16 @@ export class Modal {
 // The settings changes on their way to the server (see settingsSaved).
 const pendingChanges = new Set();
 
-// Once every settings change sent so far is answered: whether all were taken.
+// Once no settings change is on its way: whether all were taken. An answer can send
+// the next one (a second rotation waits for the first), before the timer runs.
 export async function settingsSaved() {
-  const answers = await Promise.allSettled([...pendingChanges]);
-  return answers.every((a) => a.status === "fulfilled" && a.value.ok);
+  let saved = true;
+  while (pendingChanges.size) {
+    const answers = await Promise.allSettled([...pendingChanges]);
+    saved &&= answers.every((a) => a.status === "fulfilled" && a.value.ok);
+    await new Promise((resolve) => setTimeout(resolve));
+  }
+  return saved;
 }
 
 // fetch wrapper: returns {ok, status, data} where data is the parsed JSON

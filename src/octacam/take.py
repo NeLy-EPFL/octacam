@@ -54,8 +54,8 @@ STOP_GRACE_S = 0.5  # past the duration, for frames still in flight
 # its priming (start_sequence_timeout_s).
 START_HOOKS_TIMEOUT_S = 5.0
 # Sacrificial triggers per priming round (octacam-driven trigger sources only):
-# a GS3 ignores its first triggers after an acquisition start (CLAUDE.md,
-# hardware quirks). Their frames are discarded.
+# a GS3 ignores its first triggers after an acquisition start
+# (design/pipeline.md). Their frames are discarded.
 PRIME_PULSES = 4
 # Priming repeats rounds until every camera has answered one, but starts none
 # after this long; a camera still silent then is warned about.
@@ -284,9 +284,9 @@ def check_sync(
     comparable only between cameras of one delivery profile (a 2048^2 GS3 lands
     ~4.5 ms after an acA1920): those deliver a pulse within ~0.5 ms of each
     other, so a pulse late is a whole period. Across profiles a note says the
-    start was not checked. Delivery only ever lags (a stall, a burst after a
-    backlog), so a camera's latency is a low quantile of its first second of
-    frames (`ARRIVAL_FLOOR_QUANTILE`).
+    start was not checked, and `start_checked` is False. Delivery only ever lags (a
+    stall, a burst after a backlog), so a camera's latency is a low quantile of its
+    first second of frames (`ARRIVAL_FLOOR_QUANTILE`).
 
     `train_pulses`: how many pulses an unfilled (external) train emitted, as
     its source reported when a plugin ended the take
@@ -430,6 +430,7 @@ def check_sync(
             "warnings": warnings,
             "notes": notes,
             "start_offsets": offsets,
+            "start_checked": True,
         }
     delays: dict[str, float] = {}
     window = max(ARRIVAL_MIN_FRAMES, int(ARRIVAL_WINDOW_NS // period)) if period else 0
@@ -493,7 +494,15 @@ def check_sync(
         )
     elif len(groups) > 1:
         notes.append(_unlike_profiles_note(groups))
-    return {"ok": ok, "warnings": warnings, "notes": notes, "start_offsets": offsets}
+    # All cameras were compared with one another, by pulse count or by arrival.
+    checked = aligned or (len(groups) == 1 and len(delays) == len(cams))
+    return {
+        "ok": ok,
+        "warnings": warnings,
+        "notes": notes,
+        "start_offsets": offsets,
+        "start_checked": checked,
+    }
 
 
 # -------------------------------------------------------- config snapshot

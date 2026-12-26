@@ -36,7 +36,9 @@ shorter than the take) and the worst message so far, with a **Stop** button. The
 time left is also in the browser tab's title. A camera that stops delivering
 frames is marked **NO FRAMES** on its image. Afterwards the bar says where the
 take was saved, how many frames each camera has, and whether they are aligned,
-until the next start.
+until the next start. "Alignment at the start not checked" is not an error: when
+the first frame of each camera arrived cannot be compared between cameras that
+differ in model, image size or exposure.
 
 Press `?` for the keyboard shortcuts. `Ctrl+Enter` starts and stops a recording
 from any tab; a value you were typing is applied first.
@@ -76,7 +78,9 @@ rather than fighting over the cameras. Two genuinely different configs can run
 side by side.
 
 Several browsers can show one octacam at once: they share its settings, rotations
-and light program. A page left open from an earlier octacam reloads by itself.
+and light program. When two change the triggers or lights at the same moment, the
+second is told to make the change again. A page left open from an earlier octacam
+reloads by itself.
 
 ## Automatic browser open
 
@@ -107,6 +111,10 @@ octacam then stops. To keep it running, start it inside `tmux` on the rig.
 This runs octacam on the rig and tunnels the GUI to your browser — no need to
 expose the server on the network. octacam raises the websocket keepalive window
 so the preview stream survives a congested tunnel.
+
+If the page only says that octacam answers its own page, you reached it under
+another name than `localhost` (a tunnel shared with other computers, a proxy).
+Start octacam with `--host 0.0.0.0` for that, and read the warning below first.
 
 !!! warning "`--host 0.0.0.0` has no login"
     Anyone who can reach the rig over the network can then watch the cameras and

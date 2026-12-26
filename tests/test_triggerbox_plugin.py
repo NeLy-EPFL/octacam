@@ -589,6 +589,49 @@ def test_an_edit_rearms_a_running_managed_preview():
     assert plugin.status()["spec_rev"] == rev
 
 
+def test_a_preview_arm_that_comes_late_is_not_sent(monkeypatch):
+    """Reading the exposures for an auto strobe takes a while; a take that started
+    meanwhile has canceled the preview, and an endless arm would replace its train.
+    """
+    plugin, link = _strobe_plugin(20.0)
+    plugin.on_preview_start(_preview_params(plugin))
+    before = len(_arms(link))
+
+    def read_slowly():
+        plugin.on_preview_stop()
+        return 5000.0
+
+    monkeypatch.setattr(plugin, "_auto_led_on_us", read_slowly)
+    spec = _strobe_spec(50.0)
+    spec["lights"][0]["duty_mode"] = "auto"
+    plugin.set_spec(spec)
+    assert len(_arms(link)) == before
+    assert plugin.default_start_params(80, 1)["lights"][0]["duty_mode"] == "auto"
+
+
+def test_an_edit_of_an_older_program_is_refused():
+    plugin, _link = _strobe_plugin(20.0)
+    client = _test_client(plugin)
+    seen = plugin.status()["spec_rev"]
+    theirs = {**_strobe_spec(50.0), "spec_rev": seen}
+    assert client.put("/api/triggerbox/spec", json=theirs).json()["spec_rev"] == 1
+    mine = {**_strobe_spec(35.0), "spec_rev": seen}
+    refused = client.put("/api/triggerbox/spec", json=mine)
+    assert refused.status_code == 409
+    assert "Another browser" in refused.json()["detail"]
+    assert plugin.status()["lights"][0]["duty_percent"] == 50.0
+    # The same edit in both: nothing is lost.
+    assert client.put("/api/triggerbox/spec", json=theirs).status_code == 200
+
+
+def test_a_program_without_a_camera_line_keeps_the_default_one():
+    plugin, link = _strobe_plugin(20.0)
+    plugin.set_spec({**_strobe_spec(20.0), "cameras": []})
+    assert [c["pin"] for c in plugin.status()["cameras"]] == ["D13"]
+    plugin.on_preview_start(_preview_params(plugin))
+    assert len(_last_arm(link)["cams"]) == 1
+
+
 # ===========================================================================
 # Factory: from_options (config parsing)
 # ===========================================================================

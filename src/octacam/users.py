@@ -160,7 +160,7 @@ def path_status(path: str) -> str:
 # ------------------------------------------------- per-machine memory
 
 
-def _today() -> str:
+def today() -> str:
     return time.strftime("%Y-%m-%d")
 
 
@@ -168,20 +168,20 @@ def _today() -> str:
 class UserMemory:
     """What this machine remembers for a rig: the last user, and each user's
     recording folder name (`folders`, "" for no user) with the day they last
-    changed it. It comes back that day only: another day's takes start from the
-    config's template.
+    changed it (`AppState.remember_folder` tells which). It comes back that day only:
+    another day's takes start from the config's template.
     """
 
     last_user: str = ""
     folders: dict[str, dict[str, str]] = field(default_factory=dict)
 
-    def set_folder(self, initials: str, name: str) -> None:
-        self.folders[initials] = {"name": name, "date": _today()}
+    def set_folder(self, initials: str, name: str, day: str = "") -> None:
+        self.folders[initials] = {"name": name, "date": day or today()}
 
     def folder(self, initials: str) -> str:
         """*initials*' folder name of today, else ""."""
         entry = self.folders.get(initials, {})
-        return entry.get("name", "") if entry.get("date") == _today() else ""
+        return entry.get("name", "") if entry.get("date") == today() else ""
 
 
 def _memory_file() -> Path:

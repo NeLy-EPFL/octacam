@@ -49,6 +49,8 @@ from octacam.writer import resolve_capture_formats
 
 log = logging.getLogger("octacam")
 
+CRASHED = "Recording monitor crashed (see log); forced idle"
+
 
 def _today() -> datetime.date:
     return datetime.datetime.now().astimezone().date()
@@ -60,9 +62,10 @@ class StartResult:
     NEEDS_CONFIRM = "needs_confirm"
     ERROR = "error"
 
-    def __init__(self, status: str, message: str = ""):
+    def __init__(self, status: str, message: str = "", save_dir: str = ""):
         self.status = status
         self.message = message
+        self.save_dir = save_dir  # the folder NEEDS_CONFIRM asks about
 
     @property
     def ok(self) -> bool:
@@ -576,9 +579,12 @@ class RecordingController:
 
     def start_recording(
         self,
-        confirm_overwrite: bool = False,
+        confirm_overwrite: bool | str = False,
         plugin_params: dict | None = None,
     ) -> StartResult:
+        """Start a take. `confirm_overwrite`: the folder that may be overwritten, as
+        another browser can change it while one asks, or True for whichever is set.
+        """
         pre = self._settings
         if not answers(pre.save_dir):
             return StartResult(StartResult.ERROR, self._no_answer(pre.save_dir))
@@ -610,11 +616,13 @@ class RecordingController:
             ):
                 return StartResult(StartResult.ERROR, refusal)
             save_dir = Path(self._settings.save_dir)
-            if save_dir.exists() and not confirm_overwrite:
+            confirmed = confirm_overwrite in (True, str(save_dir))
+            if save_dir.exists() and not confirmed:
                 return StartResult(
                     StartResult.NEEDS_CONFIRM,
                     f"Directory already exists: {save_dir}\n\n"
                     "Existing data will be overwritten.",
+                    str(save_dir),
                 )
             try:
                 save_dir.mkdir(parents=True, exist_ok=True)
@@ -627,8 +635,8 @@ class RecordingController:
             # trigger arm is canceled before the record grab starts, never
             # superseded by the recording's arm once the cameras grab: a re-arm
             # restarts the board's frame clock at an arbitrary phase, and a camera
-            # in overlapped readout then opens the take with a dark ramp (CLAUDE.md,
-            # recording pipeline). The preview grab stops here, while pulses still
+            # in overlapped readout then opens the take with a dark ramp
+            # (design/pipeline.md). The preview grab stops here, while pulses still
             # flow, so every grab loop exits within a frame. `_starting` holds off
             # anything that could re-arm the cameras until the record grab runs.
             disarm_preview = (
@@ -719,10 +727,11 @@ class RecordingController:
             take.release_folder()
             with contextlib.suppress(Exception):
                 self.plugins.on_recording_stop(take.aborted)
+            self._last_take = _take_outcome(take, {"ok": False, "warnings": [CRASHED]})
             with self._lock:
                 self._tearing_down = False
                 self._set_state("idle")
-            self._event("error", "Recording monitor crashed (see log); forced idle")
+            self._event("error", CRASHED)
 
     def _finish_take(self, take: Take) -> None:
         """Advance the save dir, resume the preview and disarm the plugins. The
@@ -778,6 +787,8 @@ class RecordingController:
             log.warning("%s", self._no_answer(self._settings.save_dir))
             return
         with self._lock:
+            if self._busy_reason():  # another browser's take started meanwhile
+                return
             first = self._settings
             self._settings = first.first_free_take(session_cache.is_taken)
             if self._settings.save_dir != first.save_dir:
@@ -997,13 +1008,17 @@ class RecordingController:
         }
 
 
-def _take_outcome(take: Take) -> dict:
-    """What the GUI says of a finished take until the next one."""
-    sync = take.sync or {"ok": False, "warnings": []}
+def _take_outcome(take: Take, sync: dict | None = None) -> dict:
+    """What the GUI says of a finished take until the next one; `sync` replaces the
+    result of its check (`check_sync`).
+    """
+    sync = sync or take.sync or {"ok": False, "warnings": []}
     return {
         "save_dir": take.settings.save_dir,
         "aborted": take.aborted,
         "in_sync": sync["ok"],
+        # Whether the first frames were found to show the same moment.
+        "start_checked": sync.get("start_checked", False),
         "warnings": sync["warnings"],
         "frames": {t.name: t.frames for t in take.camera_takes},
     }

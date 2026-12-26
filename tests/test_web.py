@@ -1109,7 +1109,7 @@ def test_another_web_page_can_neither_drive_octacam_nor_watch_it(client):
         pass
 
 
-def test_a_loopback_server_answers_only_to_this_machines_names(tmp_path):
+def test_a_loopback_server_answers_only_to_this_machines_names(tmp_path, caplog):
     controller = RecordingController(
         CameraSystem.pending("fake"), RecordingSettings(save_dir=str(tmp_path / "001"))
     )
@@ -1117,10 +1117,17 @@ def test_a_loopback_server_answers_only_to_this_machines_names(tmp_path):
         for host, status in (
             ("localhost:8765", 200),
             ("127.0.0.1:9000", 200),  # through `ssh -L 9000:127.0.0.1:8765`
+            ("127.0.0.2:8765", 200),
             ("evil.example", 403),
+            ("evil.example", 403),
+            ("[::1", 403),
         ):
             answer = client.get("/api/state", headers={"Host": host})
             assert answer.status_code == status, host
+    # Told once each, with the way out: a tunnel or a proxy looks the same.
+    refused = [m for m in caplog.messages if "Refused" in m]
+    assert len(refused) == 2
+    assert "evil.example" in refused[0] and "--host" in refused[0]
 
 
 # --------------------------------------------- camera parameters / config save

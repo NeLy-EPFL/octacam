@@ -209,6 +209,7 @@ async function main() {
     const connected = conn.connected;
     const camReady = connected && systemReady;
     record.setConnected(camReady);
+    takeBar.setConnected(connected);
     grid?.setConnected(camReady);
     cameraTab?.setConnected(camReady);
     benchmark.setConnected(camReady);
@@ -221,11 +222,12 @@ async function main() {
     byId("view-fields").disabled = !camReady;
   }
 
-  // A camera that stopped after its first frame of the take. All at once is no
+  // A camera that stopped during the take (it has no rate before its second frame).
+  // All at once is no
   // fault where something else paces the take: an external trigger may pause.
   function stalledCameras({ state, remaining_ms, ended_by_plugin, settings, cameras }) {
     if (state !== "recording" || remaining_ms === 0) return [];
-    const stalled = cameras.filter((c) => c.frames > 0 && c.fps === 0);
+    const stalled = cameras.filter((c) => c.frames > 1 && c.fps === 0);
     const mayPause = settings?.trigger_source === "external" || ended_by_plugin;
     return mayPause && stalled.length === cameras.length ? [] : stalled;
   }

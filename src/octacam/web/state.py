@@ -1,6 +1,7 @@
 """What the GUI's routers share: the session state and the strict request base."""
 
 import dataclasses
+import datetime
 import logging
 import threading
 import uuid
@@ -11,12 +12,14 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 
 import octacam
-from octacam import process_jobs, updates
+from octacam import process_jobs, updates, users
 from octacam.config import (
     ConfigError,
     OctacamConfig,
     apply_overrides,
     find_config_file,
+    next_take_name,
+    outdated_date,
     override_keys,
     parse_config,
 )
@@ -103,6 +106,7 @@ class AppState:
     # Around each read and write of the remembered users (octacam.users).
     memory_lock: threading.RLock = dataclasses.field(default_factory=threading.RLock)
     _folder_seen: tuple[str, str] | None = None
+    _folder_day: str = ""  # the day that folder counts for
 
     @property
     def pinned(self) -> frozenset[str]:
@@ -133,7 +137,9 @@ class AppState:
 
     def remember_folder(self) -> None:
         """Store the user's recording folder name whenever it changed (an edit, the
-        next take's number), for their return or a relaunch today.
+        next take's number), for their return or a relaunch today. A session that
+        runs past midnight stays the day's it began on: its folder must not come back
+        the next morning.
         """
         with self.memory_lock:
             settings = self.controller.get_settings()
@@ -141,10 +147,24 @@ class AppState:
             if not (self.config_dir and self.config.users and current[1]):
                 return
             if current != self._folder_seen:
+                today = users.today()
+                if self._folder_seen is None or not self._goes_on(*current, today):
+                    self._folder_day = today
                 self._folder_seen = current
                 memory = load_memory(self.config_dir)
-                memory.set_folder(*current)
+                memory.set_folder(*current, self._folder_day)
                 save_memory(self.config_dir, memory)
+
+    def _goes_on(self, user: str, name: str, today: str) -> bool:
+        """Whether *name* is the remembered folder's next take, or still holds the
+        date of the day that one is from.
+        """
+        if self._folder_seen is None or user != self._folder_seen[0]:
+            return False
+        days = [datetime.date.fromisoformat(d) for d in (self._folder_day, today)]
+        return name == next_take_name(self._folder_seen[1]) or bool(
+            outdated_date(name, *days)
+        )
 
     def camera_configs(self) -> dict[str, CameraConfig]:
         """The active config's cameras by serial."""

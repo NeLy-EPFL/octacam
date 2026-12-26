@@ -30,4 +30,6 @@ def test_a_finite_run_fires_its_count_at_its_rate():
         timer.start(duration=(count - 0.5) / hz)
         wait_until(lambda timer=timer: not timer.running, timeout=5.0)
         assert len(ticks) == count
-        assert ticks[-1] - ticks[0] >= (count - 1) / hz - 0.005
+        lasted = ticks[-1] - ticks[0]
+        # Late ticks do not add up, however busy the machine is.
+        assert (count - 1) / hz - 0.005 <= lasted <= 1.5 * (count - 1) / hz + 0.1

@@ -126,6 +126,9 @@ def test_check_sync_does_not_compare_unlike_cameras():
     assert sync["warnings"] == []
     (note,) = sync["notes"]
     assert "[b0, b1]" in note and "[f0, f1]" in note, note
+    assert not sync["start_checked"]
+    alike = _check(cams[:2], {"b0": BASLER, "b1": BASLER})
+    assert alike["start_checked"] and not alike["notes"]
 
 
 def test_check_sync_note_names_what_differs():

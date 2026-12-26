@@ -7,6 +7,7 @@ blocking SDK, serial and filesystem calls never stall the WebSocket's loop.
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import signal
@@ -46,7 +47,19 @@ class _NoCacheStaticFiles(StaticFiles):
         return response
 
 
-LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+NOT_OWN_PAGE = (
+    "octacam answers only its own page, opened at the address it printed. To reach it "
+    "under another name (a shared tunnel, a proxy), start `octacam gui` with --host."
+)
+
+
+def is_loopback(host: str) -> bool:
+    """Whether a `Host` header names this machine to itself."""
+    try:
+        name = urlsplit(f"//{host}").hostname or ""
+        return name == "localhost" or ipaddress.ip_address(name).is_loopback
+    except ValueError:  # another name, or no host at all
+        return False
 
 
 class _OwnPagesOnly:
@@ -54,23 +67,34 @@ class _OwnPagesOnly:
     page POST here and open the WebSocket (so stop a take, or watch the cameras),
     but names that page in `Origin`; without one it is no page (curl, a script).
     `loopback`: the server is bound to this machine alone, so another `Host` is a
-    foreign domain name pointed at it.
+    foreign domain name pointed at it (or a tunnel or proxy, which needs `--host`).
     """
 
     def __init__(self, app, loopback: bool):
         self.app = app
         self.loopback = loopback
+        self._told: set[tuple[str, str | None]] = set()  # the refusals logged
+
+    def _is_own(self, host: str, origin: str | None) -> bool:
+        if origin is not None and origin.lower().split("://")[-1] != host:
+            return False
+        return not self.loopback or is_loopback(host)
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] in ("http", "websocket"):
             headers = Headers(scope=scope)
             host, origin = headers.get("host", "").lower(), headers.get("origin")
-            own = origin is None or origin.lower().split("://")[-1] == host
-            if self.loopback and urlsplit(f"//{host}").hostname not in LOOPBACK_HOSTS:
-                own = False
-            if not own:
+            if not self._is_own(host, origin):
+                if (host, origin) not in self._told and len(self._told) < 20:
+                    self._told.add((host, origin))
+                    log.warning(
+                        "Refused a request for %r from the page %r: %s",
+                        host,
+                        origin or "(none)",
+                        NOT_OWN_PAGE,
+                    )
                 refuse = (
-                    PlainTextResponse("Not from octacam's own page", 403)
+                    PlainTextResponse(NOT_OWN_PAGE, 403)
                     if scope["type"] == "http"
                     else WebSocketClose(1008)
                 )

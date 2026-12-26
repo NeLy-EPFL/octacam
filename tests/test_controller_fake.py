@@ -10,6 +10,7 @@ import json
 import pytest
 from helpers import wait_until
 
+from octacam import controller as controller_module
 from octacam import session_cache
 from octacam.cameras import CameraSystem
 from octacam.config import RecordingSettings
@@ -116,11 +117,61 @@ def test_a_launch_starts_at_the_first_take_not_recorded_yet(fake_system, tmp_pat
     assert controller.snapshot()["settings"]["relative_directory"] == "Fly1/003"
 
 
+def test_a_running_take_keeps_its_number(fake_system, tmp_path):
+    """Choosing a user in another browser looks for a free take; the running one's
+    folder is taken, and its end counts up.
+    """
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "Fly1/001"), auto_preview=False
+    )
+    assert controller.start_recording().ok
+    controller.start_at_free_take()
+    assert controller.get_settings().relative_directory == "Fly1/001"
+    controller.join(timeout=20)
+    assert controller.get_settings().relative_directory == "Fly1/002"
+
+
+def test_a_take_that_crashed_is_not_reported_as_the_one_before(
+    fake_system, tmp_path, monkeypatch
+):
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "Fly1/001"), auto_preview=False
+    )
+    assert controller.start_recording().ok
+    controller.join(timeout=20)
+    assert controller.snapshot()["last_take"]["in_sync"]
+
+    def crash(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(controller_module.Take, "teardown", crash)
+    assert controller.start_recording().ok
+    controller.join(timeout=20)
+    last = controller.snapshot()["last_take"]
+    assert last["save_dir"].endswith("Fly1/002") and not last["in_sync"]
+    assert "crashed" in last["warnings"][0]
+
+
+def test_an_overwrite_is_confirmed_for_one_folder(fake_system, tmp_path):
+    (tmp_path / "Fly1" / "001").mkdir(parents=True)
+    (tmp_path / "Fly1" / "007").mkdir()
+    controller = RecordingController(
+        fake_system, _settings(tmp_path, "Fly1/001"), auto_preview=False
+    )
+    asked = controller.start_recording()
+    assert asked.save_dir == str(tmp_path / "Fly1" / "001")
+    # Another browser changes the folder while the question is open.
+    controller.update_settings(relative_directory="Fly1/007")
+    again = controller.start_recording(confirm_overwrite=asked.save_dir)
+    assert again.status == again.NEEDS_CONFIRM
+    assert again.save_dir == str(tmp_path / "Fly1" / "007")
+    assert controller.start_recording(confirm_overwrite=again.save_dir).ok
+    controller.join(timeout=20)
+
+
 def test_a_take_after_midnight_warns_about_yesterdays_folder(
     fake_system, tmp_path, monkeypatch
 ):
-    from octacam import controller as controller_module
-
     launched, today = datetime.date(2026, 12, 10), datetime.date(2026, 12, 11)
     monkeypatch.setattr(controller_module, "_today", lambda: launched)
     controller = RecordingController(

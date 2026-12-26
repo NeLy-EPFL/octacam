@@ -499,14 +499,14 @@ def test_the_strip_judges_a_folder_as_the_start_does(client, tmp_path):
     assert _check_of(client, "Recording disk")["status"] == "error"
 
 
-def _launch(config_dir):
+def _launch(config_dir, user=None):
     config = parse_config(find_config_file(config_dir))
     controller = RecordingController(
         CameraSystem.pending(),
         RecordingSettings.from_config(config),
         config_dir=config_dir,
     )
-    return controller, create_app(controller, config)
+    return controller, create_app(controller, config, user=user)
 
 
 def test_a_folder_name_is_kept_for_its_day_only(rig, monkeypatch):
@@ -518,7 +518,7 @@ def test_a_folder_name_is_kept_for_its_day_only(rig, monkeypatch):
         )
         + '\n[users.GE]\nname = "G"\n'
     )
-    monkeypatch.setattr(users, "_today", lambda: "2026-12-25")
+    monkeypatch.setattr(users, "today", lambda: "2026-12-25")
 
     def folder(controller) -> str:
         return controller.get_settings().relative_directory
@@ -547,11 +547,45 @@ def test_a_folder_name_is_kept_for_its_day_only(rig, monkeypatch):
     controller, _ = _launch(config_dir)  # the same day: where MD was
     assert folder(controller) == "md/Fly3/003"
     controller.close()
-    monkeypatch.setattr(users, "_today", lambda: "2026-12-26")
+    monkeypatch.setattr(users, "today", lambda: "2026-12-26")
     controller, _ = _launch(config_dir)
     assert controller.get_settings().user == "MD"
     assert folder(controller) == "template/Fly1/001"
     controller.close()
+
+
+def test_a_session_past_midnight_does_not_come_back_the_next_morning(rig, monkeypatch):
+    config_dir = rig[0]
+    path = find_config_file(config_dir)
+    path.write_text(
+        path.read_text().replace(
+            "fps = 100", 'fps = 100\nrelative_directory = "261227_exp/Fly1/001"'
+        )
+    )
+
+    def record_until(name, *later):
+        """The names the takes and edits before and after midnight remember."""
+        monkeypatch.setattr(users, "today", lambda: "2026-12-26")
+        controller, application = _launch(config_dir, user="MD")
+        state = application.state.app_state
+        for step in (name, None, *later):
+            if step is None:
+                monkeypatch.setattr(users, "today", lambda: "2026-12-27")
+                continue
+            controller.update_settings(relative_directory=step)
+            state.remember_folder()
+        controller.close()
+        controller, _ = _launch(config_dir)
+        controller.close()
+        return controller.get_settings().relative_directory
+
+    fresh = "261227_exp/Fly1/001"
+    # Its takes go on after midnight, and so does the next fly in the dated folder.
+    assert record_until("261226_exp/Fly1/001", "261226_exp/Fly1/002") == fresh
+    assert record_until("exp/Fly1/001", "exp/Fly1/002", "exp/Fly1/003") == fresh
+    assert record_until("261226_exp/Fly1/001", "261226_exp/Fly2/001") == fresh
+    # A new folder is today's.
+    assert record_until("exp/Fly1/001", "exp/Fly2/001") == "exp/Fly2/001"
 
 
 def test_choosing_a_user_keeps_an_explicit_folder(rig, tmp_path):

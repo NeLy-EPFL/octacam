@@ -24,10 +24,14 @@ export function describeTake(take) {
   if (take.warnings.length) {
     parts.push(take.warnings[0] + (more > 0 ? ` (and ${more} more, see the event log)` : ""));
   } else if (take.in_sync && counts.length > 1) {
-    parts.push("all aligned");
+    parts.push(take.start_checked ? "all aligned" : "alignment at the start not checked");
   }
   const where = `${shortPath(take.save_dir, 3)}: `;
-  if (take.aborted) return ["Aborted", where + parts[0], true];
+  if (take.aborted) {
+    // Given up before the first frame: that no camera has one is no news.
+    if (!most) return ["Aborted", where + parts[0], true];
+    return ["Aborted", where + parts.join(", "), take.in_sync];
+  }
   return [take.in_sync ? "Saved" : "Check this take", where + parts.join(", "), take.in_sync];
 }
 
@@ -35,6 +39,7 @@ export class TakeBar {
   constructor({ record }) {
     this.record = record; // the RecordTab: the time left, the take's worst message
     this.snap = null;
+    this.connected = true;
     this.diskStart = null; // {id, at, free}: when this page first saw the take record
     const byId = (id) => document.getElementById(id);
     this.bar = byId("take-bar");
@@ -56,13 +61,18 @@ export class TakeBar {
   applyState(snap) {
     this.snap = snap;
     if (snap.state !== "recording") this.diskStart = null;
-    else if (this.diskStart?.id !== snap.recording_id && snap.disk_free_bytes) {
+    else if (this.diskStart?.id !== snap.recording_id && snap.disk_free_bytes != null) {
       this.diskStart = {
         id: snap.recording_id,
         at: performance.now(),
         free: snap.disk_free_bytes,
       };
     }
+    this.render();
+  }
+
+  setConnected(connected) {
+    this.connected = connected;
     this.render();
   }
 
@@ -73,9 +83,22 @@ export class TakeBar {
     this.bar.hidden = !busy && !snap.last_take;
     this.bar.classList.toggle("live", busy);
     this.stop.hidden = !busy;
-    if (busy) this._renderRunning(snap);
+    if (busy && !this.connected) this._renderUnknown();
+    else if (busy) this._renderRunning(snap);
     else if (snap.last_take) this._renderEnded(snap.last_take);
     if (!busy) document.title = "octacam";
+  }
+
+  // The server is gone, and what became of the take is not known.
+  _renderUnknown() {
+    this._show(this.stateEl, "Not connected");
+    this._show(this.noteEl, "a take was running: see the octacam terminal");
+    this.noteEl.className = "error";
+    for (const node of [this.timeEl, this.lossEl, this.diskEl]) this._show(node, "");
+    this.bar.classList.add("bad");
+    this.stop.disabled = true;
+    this._announce("Not connected");
+    document.title = "⚠ not connected – octacam";
   }
 
   _renderRunning(snap) {
@@ -105,9 +128,10 @@ export class TakeBar {
     const free = snap.disk_free_bytes;
     const start = this.diskStart;
     const span = start ? performance.now() - start.at : 0;
-    const used = start && free ? start.free - free : 0; // null: not known
-    let text = free ? `disk: ${formatBytes(free, 0)} free` : "";
-    let short = false;
+    const known = free != null;
+    const used = start && known ? start.free - free : 0;
+    let text = known ? `disk: ${formatBytes(free, 0)} free` : "";
+    let short = known && free < DISK_RESERVE;
     if (snap.state === "recording" && span >= DISK_RATE_AFTER_MS && used > 0) {
       const lasts = (Math.max(0, free - DISK_RESERVE) * span) / used;
       short = lasts < (left ?? DISK_SHORT_MS);

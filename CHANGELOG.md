@@ -21,7 +21,8 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - A bar above the cameras, on every tab, shows the running take: time left, lost frames,
   how long the disk will last, the worst message so far, and **Stop**. The time left is
   also in the browser tab's title. Afterwards the bar says where the take was saved, how
-  many frames each camera has, and whether they are aligned.
+  many frames each camera has, and whether they are aligned. For cameras that differ in
+  model, image size or exposure it may say that their start was not checked.
 - A camera that stops delivering frames during a take is marked **NO FRAMES** on its
   image, and missed trigger pulses are counted beside dropped frames.
 - A note names the cameras whose rotation or flips are not saved in the config: octacam
@@ -228,13 +229,17 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - Rotation and flips are the same in every browser and are locked during a take, since
   they are part of its video.
 - The triggerbox tab shows one light program, the server's, in every browser. A take
-  uses it whichever browser starts the take.
+  uses it whichever browser starts the take. If two browsers change it at the same time,
+  the second change is refused with a message instead of undoing the first.
 - A user's folder name comes back on the same day only, also after a restart. On another
-  day, or for a first-time user, the config's dated folder is used.
+  day, or for a first-time user, the config's dated folder is used, also after a session
+  that ran past midnight.
 - `Ctrl+Enter` and `Ctrl+S` also work while you type in a field: the value is applied
-  first. If the last change was refused, the recording does not start.
-- octacam refuses requests that come from other web pages. Scripts and `curl` work as
-  before.
+  first. If the last change was refused, the recording does not start. Holding
+  `Ctrl+Enter` down no longer starts one take after another.
+- octacam refuses requests that come from other web pages, or for a name that is not this
+  computer's (a tunnel shared with other computers, a proxy): start it with `--host` for
+  those. Scripts and `curl` work as before.
 - A hidden or minimized browser tab no longer asks the rig for preview images.
 - The check after a transfer reads the copy back from the server instead of this
   computer's memory, so a verified copy is one the server really returned. The check
@@ -367,6 +372,15 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- "Overwrite?" now holds for the folder it names. Before, a folder that another browser
+  chose in the meantime was overwritten instead.
+- A light edit just as a take starts can no longer replace the take's trigger with an
+  endless one.
+- A number field that still has the cursor shows what another browser sets. Before, it
+  kept the old number, and the take used the other one.
+- A take can be aborted from the page that started it while the trigger board is still
+  being armed.
+- After a take that crashed, the GUI no longer shows the take before it as the last one.
 - A trigger board that is unplugged is reported in the GUI and the log, with what to do.
   After a reconnect the preview's trigger runs again.
 - A take whose frame rate the trigger board cannot run (12.5 or 29.97 fps, for example)

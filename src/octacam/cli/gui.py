@@ -205,7 +205,7 @@ def gui(
     from octacam.config import RecordingSettings, load_config_dir
     from octacam.controller import RecordingController
     from octacam.plugins import build_plugins
-    from octacam.web.app import LOOPBACK_HOSTS, create_app
+    from octacam.web.app import create_app, is_loopback
 
     # A wildcard bind address is not connectable; the browser uses loopback.
     browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
@@ -306,7 +306,7 @@ def gui(
             config,
             user=user,
             sets=sets or (),
-            loopback=host in LOOPBACK_HOSTS,
+            loopback=is_loopback(host),
         )
         app.state.app_state.start_at_free_take()
         init_thread = threading.Thread(

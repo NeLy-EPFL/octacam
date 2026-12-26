@@ -124,6 +124,7 @@ export default class TriggerboxTab extends SerialTab {
     this._dimWanted = {}; // pin -> the newest level the operator asked for
     this._dimBusy = new Set(); // pins with a dim request in flight
     this._serverSpec = null; // the newest camera lines and lights from the server
+    this._shownRev = status.spec_rev; // the spec_rev the shown ones come from
     this._pushTimer = null; // an edit not sent yet
     this._pushes = 0; // edits sent and not answered yet
     this._lastPush = Promise.resolve(true);
@@ -630,24 +631,31 @@ export default class TriggerboxTab extends SerialTab {
           fps: Math.max(1, Math.round(s?.fps || 80)),
           cameras: this.cameras,
           lights: [1, 2, 3].map((ch) => this.lights[ch]),
+          spec_rev: this._shownRev, // refused if another page changed it since
         },
         { action: "Setting the triggers and lights", notify: this.notify }
       );
       this._pushes -= 1;
-      if (reply) this._adoptSpec(reply);
-      else this._showServerSpec();
+      if (reply) {
+        this._shownRev = reply.spec_rev; // this page's own edit
+        this._adoptSpec(reply);
+      } else this._showServerSpec({ force: true });
       return Boolean(reply);
     });
     return this._lastPush;
   }
 
   // A take arms what is shown: an edit still on its way arrives first, and one
-  // that fails cancels the start.
+  // that fails cancels the start. Another page's edit held back while a number is
+  // typed here is shown, so armed, too.
   async confirmStart() {
-    if (!this._pushTimer && !this._pushes) return true;
-    if (await (this._pushTimer ? this._sendSpec() : this._lastPush)) return true;
-    this.notify("error", "Start cancelled: the last trigger or light change was not taken");
-    return false;
+    while (this._pushTimer || this._pushes) {
+      if (await (this._pushTimer ? this._sendSpec() : this._lastPush)) continue;
+      this.notify("error", "Start cancelled: the last trigger or light change was not taken");
+      return false;
+    }
+    this._showServerSpec({ force: true });
+    return true;
   }
 
   // `msg`: a status, state push or reply.
@@ -657,16 +665,18 @@ export default class TriggerboxTab extends SerialTab {
   }
 
   // Show the server's program, unless an edit here is about to replace it or a
-  // number is being typed (its focusout calls this again).
-  _showServerSpec() {
+  // number is being typed (its focusout calls this again; `force`: even then).
+  _showServerSpec({ force = false } = {}) {
     const spec = this._serverSpec;
     if (!spec || this._pushTimer || this._pushes) return;
     const field = document.activeElement;
     if (
+      !force &&
       field?.type === "number" &&
       (this.camerasEl.contains(field) || this.lightsEl.contains(field))
     )
       return;
+    this._shownRev = spec.spec_rev;
     const { cameras, lights } = this;
     this._seedCameras(spec.cameras);
     this._seedLights(spec.lights);

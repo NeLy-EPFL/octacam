@@ -195,9 +195,14 @@ def _dim_from(raw: list) -> dict[str, float]:
     return levels
 
 
-def _cameras_from(raw: list, default_pulse: int) -> list[CameraLine]:
+def _camera_lines(raw: list, default_pulse: int) -> list[CameraLine]:
+    """The camera lines of an array of tables; without any, the classic single D13
+    line, since a board without one triggers no camera.
+    """
     lines = (_camera_from_dict(entry, default_pulse) for entry in raw[:MAX_CAM])
-    return [line for line in lines if line is not None]
+    return [line for line in lines if line is not None] or [
+        CameraLine(pin="D13", pulse_us=default_pulse)
+    ]
 
 
 def _lights_from(
@@ -302,6 +307,8 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         # (re)open arm it again. Not during a recording: they must not touch its train.
         self._preview_fps: int | None = None
         self._preview_armed = False
+        # Held while a preview arm is sent, so none can follow on_preview_stop's cancel.
+        self._preview_lock = threading.Lock()
         # Counts the adopted edits of the camera lines and lights (set_spec), so a
         # tab can tell a newer program from an older one.
         self._spec_rev = 0
@@ -368,20 +375,15 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             else _opt_int("default_cam_pulse_us", DEFAULT_CAM_PULSE_US)
         )
 
-        # Camera lines: explicit array, else the classic single D13 line.
         raw_cams = options.get("cameras")
         if raw_cams is not None and not isinstance(raw_cams, list):
             log.warning(
                 "triggerbox plugin: 'cameras' must be an array of tables; ignoring %r",
                 raw_cams,
             )
-        cameras = (
-            _cameras_from(raw_cams, default_cam_pulse_us)
-            if isinstance(raw_cams, list)
-            else []
+        cameras = _camera_lines(
+            raw_cams if isinstance(raw_cams, list) else [], default_cam_pulse_us
         )
-        if not cameras:
-            cameras = [CameraLine(pin="D13", pulse_us=default_cam_pulse_us)]
 
         # Light channels: explicit array, else the classic ch1+ch2 strobe.
         raw_lights = options.get("lights")
@@ -616,7 +618,7 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
     def _cameras_from_spec(self, spec: dict) -> list[CameraLine]:
         raw = spec.get("cameras")
         if isinstance(raw, list):
-            return _cameras_from(raw, self._default_cam_pulse_us)
+            return _camera_lines(raw, self._default_cam_pulse_us)
         return [replace(c) for c in self._cameras]
 
     def _lights_from_spec(self, spec: dict) -> list[LightChannel]:
@@ -706,7 +708,7 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
 
     def prime_trigger(self, params: dict | None, pulses: int) -> bool:
         """Emit *pulses* sacrificial pulses on the camera lines, lights dark (see
-        "Priming" in CLAUDE.md). Returns once the board reports the burst done,
+        "Priming" in design/pipeline.md). Returns once the board reports the burst done,
         or once it is cancelled, so the train starts on a fresh clock.
         """
         if params is None or not self._link.is_open or not self.firmware_ok:
@@ -763,7 +765,8 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         """Arm the board when the start request holds a triggerbox slice; a managed
         take it does not start for is stopped, since no frame would come.
         """
-        self._preview_armed = False
+        with self._preview_lock:
+            self._preview_armed = False
         if params is None or self._arm(params, recording=True):
             return
         controller = self.controller
@@ -785,28 +788,37 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
 
     def on_preview_stop(self) -> None:
         # Waits for the 'C': a recording's record grab starts next and must not
-        # see a stray preview pulse.
-        self._preview_armed = False
+        # see a stray preview pulse. A preview arm still being prepared is not sent.
+        with self._preview_lock:
+            self._preview_armed = False
         self._cancel()
         self._set_state("idle")
 
-    def set_spec(self, spec: dict) -> None:
+    def set_spec(self, spec: dict) -> dict:
         """Adopt an edit of the camera lines and lights (a tab's) as the one
         program: every tab shows it, and a preview or a take arms it. A running
         preview is re-armed with it: a same-fps re-arm keeps the board's frame
         clock and takes effect at the next edge, so the exposing cameras never see
-        a stray trigger.
+        a stray trigger. An edit carries the whole program and the `spec_rev` it was
+        made on: on an older one it would undo another tab's edit, a `ValueError`.
+        Returns `_spec_status()`.
         """
         with self._spec_lock:
             cameras = self._cameras_from_spec(spec)
             lights = self._lights_from_spec(spec)
             if cameras == self._cameras and lights == self._lights:
-                return
+                return self._spec_status()
+            if spec.get("spec_rev", self._spec_rev) != self._spec_rev:
+                raise ValueError(
+                    "Another browser changed the triggers and lights at the same time; "
+                    "its settings are shown now. Make your change again."
+                )
             self._cameras, self._lights = cameras, lights
             self._spec_rev += 1
             if self._preview_armed and self._link.is_open:
                 self._arm(spec, recording=False)
             self._push_state()
+            return self._spec_status()
 
     # -------------------------------------------------- arming
 
@@ -872,7 +884,7 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             len(arm.lights),
         )
         self._tell_misfits(arm, lights)
-        return self._send_arm(arm, subject)
+        return self._send_arm(arm, subject, recording=recording)
 
     def _tell_misfits(self, arm: ArmSpec, lights: Sequence[LightChannel]) -> None:
         """Warn, once per change, of an exposure that does not fit between the pulses
@@ -920,11 +932,20 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
                 log.warning("triggerbox: %s", misfit)
         self._misfits = misfits
 
-    def _send_arm(self, arm: ArmSpec, subject: str) -> bool:
+    def _arm_board(self, arm: ArmSpec, *, recording: bool) -> str:
+        """`TriggerboxLink.arm`, or "stopped" for a preview that ended meanwhile
+        (reading the exposures for it can take a while): a take may have started.
+        """
+        if recording:
+            return self._link.arm(arm)
+        with self._preview_lock:
+            return self._link.arm(arm) if self._preview_armed else "stopped"
+
+    def _send_arm(self, arm: ArmSpec, subject: str, *, recording: bool) -> bool:
         """Arm and report any failure; whether the board runs. A failed write or a
         missing ack, never a reject, is a wedged USB link: one bus reset and re-arm.
         """
-        result = self._link.arm(arm)
+        result = self._arm_board(arm, recording=recording)
         if result in ("write_failed", "timeout"):
             what = (
                 "the serial write failed"
@@ -937,7 +958,9 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             )
             if self._recover_usb("the board stopped responding during arm"):
                 log.info("triggerbox: re-arming %s after USB reset", self.device)
-                result = self._link.arm(arm)
+                result = self._arm_board(arm, recording=recording)
+        if result == "stopped":
+            return False
         if result == "reject":
             code = self._link.reject
             reason = REJECT_REASONS.get((code or "")[:1], "unknown")
@@ -978,9 +1001,13 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
 
         @router.put("/api/triggerbox/spec")
         def put_spec(spec: dict = Body()):
-            """Set the camera lines and lights: `{"fps", "cameras", "lights"}`."""
-            self.set_spec(spec)
-            return self._spec_status()
+            """Set the camera lines and lights: `{"fps", "cameras", "lights"}`, and
+            the `spec_rev` they were changed from.
+            """
+            try:
+                return self.set_spec(spec)
+            except ValueError as e:
+                raise HTTPException(409, str(e)) from None
 
         @router.get("/api/triggerbox/exposures")
         def get_exposures():

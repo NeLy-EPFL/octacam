@@ -171,7 +171,8 @@ export function initShortcuts({ grid, tabs }) {
     const binding = bindingFor(e);
     if (!binding) return;
     e.preventDefault();
-    binding.run();
+    // A held Ctrl+Enter would start a take, stop it and start the next.
+    if (!e.repeat || binding.section === "Preview") binding.run();
   }
 
   // ---- help overlay ----

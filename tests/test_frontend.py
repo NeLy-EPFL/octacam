@@ -2543,9 +2543,10 @@ def test_a_camera_that_stops_during_a_take_is_marked_on_its_tile(stubbed):
     )
     _push(page, "telemetry", **_take({}, {}))
     assert _stalled(page) == [False, False]
-    # Not before its first frame, nor in the preview.
-    _push(page, "telemetry", **_take({}, {**silent, "frames": 0}))
-    assert _stalled(page) == [False, False]
+    # Not before its second frame, which gives the first rate, nor in the preview.
+    for frames in (0, 1):
+        _push(page, "telemetry", **_take({}, {**silent, "frames": frames}))
+        assert _stalled(page) == [False, False]
     _push(page, "telemetry", **_take({}, silent, state="preview"))
     assert _stalled(page) == [False, False]
     # An external trigger, or a plugin's source, may pause: all cameras at once.
@@ -2575,6 +2576,81 @@ def test_the_take_bar_says_how_long_the_disk_lasts(stubbed):
     assert page.locator("#take-disk.bad").count()
 
 
+def test_a_full_disk_stays_on_the_take_bar(stubbed):
+    page = stubbed()
+    _push(page, "telemetry", **_take({}, {}, disk_free_bytes=0))
+    assert page.text_content("#take-disk") == "disk: 0 B free"
+    assert page.locator("#take-disk.bad").is_visible()
+    # A folder that does not answer is not a full disk.
+    _push(page, "telemetry", **_take({}, {}, disk_free_bytes=None))
+    assert page.text_content("#take-disk") == ""
+
+
+def test_the_take_bar_does_not_count_on_without_the_server(stubbed):
+    page = stubbed()
+    _push(page, "telemetry", **_take({}, {}))
+    assert page.text_content("#take-state") == "REC"
+    page.evaluate("() => window.__wsSockets.at(-1).onclose()")
+    assert page.text_content("#take-state") == "Not connected"
+    assert page.text_content("#take-time") == ""
+    assert "not connected" in page.title()
+
+
+def test_the_pages_own_remarks_are_not_the_takes_trouble(stubbed):
+    page = stubbed()
+    _push(page, "telemetry", **_take({}, {}))
+    _click(page, "[data-tab=view]")
+    page.keyboard.press("r")  # refused during a take, and the page says so
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent.includes('locked')"
+    )
+    page.clock.run_for(300)  # the bar draws itself four times a second
+    assert page.text_content("#take-note") == ""
+    assert not page.title().startswith("\N{WARNING SIGN}")
+    missed = "Camera cam0 missed 2"
+    _push(page, "event", id=1, time=1001.0, level="warning", message=missed)
+    assert page.text_content("#take-note") == missed
+
+
+@pytest.mark.parametrize(
+    ("change", "state", "says"),
+    [
+        ({}, "Saved", "500 frames each, all aligned"),
+        ({"start_checked": False}, "Saved", "alignment at the start not checked"),
+        (
+            {"aborted": True, "in_sync": False, "warnings": ["cam0's writer failed"]},
+            "Aborted",
+            "cam0's writer failed",
+        ),
+        (
+            {
+                "aborted": True,
+                "in_sync": False,
+                "warnings": ["cam0 recorded no frame"],
+                "frames": {"cam0": 0, "cam1": 0},
+            },
+            "Aborted",
+            "0 frames each",
+        ),
+    ],
+)
+def test_the_take_bar_says_how_a_take_ended(stubbed, change, state, says):
+    page = stubbed()
+    ended = {
+        "save_dir": "/data/261226_test/Fly1/001",
+        "aborted": False,
+        "in_sync": True,
+        "start_checked": True,
+        "warnings": [],
+        "frames": {"cam0": 500, "cam1": 500},
+    }
+    _push(page, "state", **_take({}, {}, state="preview", last_take=ended | change))
+    assert page.text_content("#take-state") == state
+    assert page.text_content("#take-note").endswith(says)
+    failed = change.get("warnings") and "frames" not in change
+    assert page.locator("#take-bar.bad").count() == bool(failed)
+
+
 def test_the_worst_message_of_a_take_stays_until_the_next(stubbed):
     page = stubbed()
 
@@ -2588,6 +2664,7 @@ def test_the_worst_message_of_a_take_stays_until_the_next(stubbed):
         "save_dir": "/data/261226_test/Fly1/001",
         "aborted": False,
         "in_sync": False,
+        "start_checked": True,
         "warnings": ["Camera cam1 recorded no frame", "Camera cam0 missed 2"],
         "frames": {"cam0": 500, "cam1": 0},
     }
@@ -2935,6 +3012,140 @@ def test_typing_a_light_value_is_not_interrupted_by_another_browsers_edit(
     assert page.evaluate("() => document.activeElement.className") == "tb-l-duty"
     page.evaluate("() => document.activeElement.blur()")
     _wait_for_light_mode(page, "continuous")
+    page.close()
+
+
+def test_a_take_started_from_a_light_field_arms_what_the_server_holds(live, browser):
+    from test_triggerbox_plugin import _arms, _last_arm, _plugin_with_fake
+
+    plugin, link = _plugin_with_fake(
+        lights=[
+            {"channel": 1, "mode": "strobe", "duty_percent": 30},
+            {"channel": 2, "mode": "strobe", "duty_percent": 30},
+        ]
+    )
+    rig = live(plugins=[plugin])
+    page = _open(browser, rig)
+    _click(page, "[data-tab=triggerbox]")
+    page.focus(".tb-l-duty")
+    status = plugin.status()
+    off = [status["lights"][0], {**status["lights"][1], "mode": "off"}]
+    plugin.set_spec({**status, "fps": 50, "lights": off})  # another browser's edit
+    page.wait_for_timeout(300)
+    assert _light_mode(page, 2) == "strobe"  # held back while the field is in use
+    page.keyboard.press("Control+Enter")
+    wait_until(lambda: _arms(link), timeout=10)
+    assert len(_last_arm(link)["lights"]) == 1
+    assert _light_mode(page, 2) == "off"
+    page.close()
+
+
+def test_a_light_edit_does_not_undo_another_browsers(live, browser):
+    from test_triggerbox_plugin import _plugin_with_fake
+
+    plugin, _link = _plugin_with_fake(
+        lights=[
+            {"channel": 1, "mode": "strobe", "duty_percent": 30},
+            {"channel": 2, "mode": "strobe", "duty_percent": 30},
+        ]
+    )
+    rig = live(plugins=[plugin])
+    page = _open(browser, rig)
+    _click(page, "[data-tab=triggerbox]")
+    page.focus(".tb-l-duty")
+    status = plugin.status()
+    off = [status["lights"][0], {**status["lights"][1], "mode": "off"}]
+    plugin.set_spec({**status, "lights": off})
+    page.wait_for_timeout(300)
+    page.locator(".tb-l-duty").first.fill("35")
+    page.keyboard.press("Enter")
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent"
+        ".includes('Another browser')"
+    )
+    _wait_for_light_mode(page, "off", channel=2)
+    # Made again, on what the other browser set, it is taken; and so is the next one.
+    for duty in (35.0, 40.0):
+        page.locator(".tb-l-duty").first.fill(str(duty))
+        page.keyboard.press("Enter")
+        wait_until(
+            lambda duty=duty: plugin.status()["lights"][0]["duty_percent"] == duty
+        )
+    assert plugin.status()["lights"][1]["mode"] == "off"
+    page.close()
+
+
+def test_holding_the_record_shortcut_starts_one_take(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    page.keyboard.down("Control")
+    page.keyboard.down("Enter")
+    wait_until(lambda: rig.controller.state == "recording", timeout=10)
+    for _ in range(10):
+        page.keyboard.down("Enter")  # the system repeats a held key
+        page.wait_for_timeout(30)
+    assert rig.controller.state == "recording"
+    page.keyboard.up("Enter")
+    page.keyboard.up("Control")
+    page.close()
+
+
+def test_a_field_with_the_focus_shows_what_another_browser_set(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    page.locator("#fps").fill("60")
+    page.keyboard.press("Enter")  # commits, and keeps the focus
+    wait_until(lambda: rig.controller.get_settings().fps == 60)
+    settings = f"{rig.url}/api/settings"
+    page.request.put(settings, data={"fps": 20.0})  # another browser
+    page.wait_for_function("() => document.getElementById('fps').value === '20'")
+    assert page.evaluate("() => document.activeElement.id") == "fps"
+    # But not over an edit that is being typed.
+    page.keyboard.type("5")
+    page.request.put(settings, data={"fps": 30.0})
+    page.wait_for_timeout(300)
+    assert "5" in page.input_value("#fps")
+    page.close()
+
+
+def test_a_take_can_be_aborted_before_its_start_is_answered(live, browser):
+    rig = live()
+    page = _open(browser, rig)
+    held = []
+    page.route("**/api/recording/start", lambda route: held.append(route))
+    page.click("#record-button")
+    wait_until(lambda: page.wait_for_timeout(50) or held)
+    assert page.is_disabled("#record-button")  # one start at a time
+    rig.controller.start_recording()  # what the held request does, without its answer
+    page.wait_for_function(
+        "() => ['Abort recording', 'Stop recording'].includes("
+        "document.getElementById('record-button').textContent)"
+    )
+    assert page.is_enabled("#record-button")
+    page.click("#record-button")
+    wait_until(lambda: rig.controller.state == "preview", timeout=15)
+    page.close()
+
+
+def test_a_start_waits_for_a_second_rotation(live, browser):
+    """It is sent once the first one is answered."""
+    rig = live()
+    page = _open(browser, rig)
+
+    def slowly(route):
+        page.wait_for_timeout(200)
+        route.continue_()
+
+    page.route("**/api/cameras/*/transform", slowly)
+    _click(page, "[data-tab=view]")
+    _click(page, "#rotate-cw")
+    _click(page, "#rotate-cw")
+    _click(page, "#record-button")
+    camera = rig.controller.camera_system.cameras[0]
+    wait_until(
+        lambda: page.wait_for_timeout(50) or rig.controller.recording_active, timeout=15
+    )
+    assert camera.display_transform.rotation_deg == 180
     page.close()
 
 

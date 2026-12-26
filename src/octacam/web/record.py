@@ -30,7 +30,9 @@ class BrowseRequest(StrictModel):
 
 
 class RecordingStartRequest(BaseModel):
-    confirm_overwrite: bool = False
+    # The folder that may be overwritten (save_dir of a needs_confirm answer), or true
+    # for whichever is set.
+    confirm_overwrite: bool | str = False
     plugin_params: dict | None = None
 
 
@@ -103,6 +105,8 @@ def router(state: AppState) -> APIRouter:
             plugin_params=payload.plugin_params,
         )
         body = {"status": result.status, "message": result.message}
+        if result.save_dir:
+            body["save_dir"] = result.save_dir
         if result.ok:
             return JSONResponse(body, status_code=202)
         if result.status in (StartResult.NEEDS_CONFIRM, StartResult.BUSY):

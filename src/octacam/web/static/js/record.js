@@ -157,11 +157,17 @@ export class RecordTab {
     // backward to its start.
     this.barJump = false;
     this.lastEvent = null; // see handleEvent
+    this.worstEvent = null;
+    this.typing = null; // the field holding an edit not committed yet
     this.takeBegan = null; // the running or last take's start, in the events' time
     this.connected = false;
-    this.requestPending = false;
+    this.pending = new Set(); // the button's requests not answered yet, by _action
 
     this.fields = document.getElementById("record-fields");
+    document.addEventListener("input", (e) => (this.typing = e.target), true);
+    for (const type of ["change", "focusout"]) {
+      document.addEventListener(type, () => (this.typing = null), true);
+    }
     this.durationValue = document.getElementById("duration-value");
     this.durationRow = document.getElementById("duration-row");
     this.durationSyncRow = document.getElementById("duration-sync-row");
@@ -300,11 +306,12 @@ export class RecordTab {
     this.trigger.querySelector('option[value="managed"]').disabled = false;
   }
 
-  // Never overwrite an input the user is editing, unless it is listed in
-  // `force` (the input that originated the change).
+  // Never overwrite an input that holds an edit not committed yet, unless it is
+  // listed in `force` (the input that originated the change). One that only has the
+  // focus shows what another browser set: a start from it would use that.
   applySettings(s, force = []) {
     this.settings = s;
-    const canSet = (input) => force.includes(input) || document.activeElement !== input;
+    const canSet = (input) => force.includes(input) || this.typing !== input;
     // The server may promote external to "managed"; the option must be enabled.
     if (s.trigger_source === "managed") this._enableManagedOption();
     for (const { key, input, kind } of this._fields) {
@@ -397,22 +404,21 @@ export class RecordTab {
   }
 
   // The newest message, except that the worst one since the take began stays until
-  // the next take: "Recording finished" must not hide what went wrong in it.
+  // the next take: "Recording finished" must not hide what went wrong in it. The
+  // page's own remarks (no `id`, and this machine's clock) say nothing of the take.
   handleEvent(evt) {
-    const last = this.lastEvent;
-    if (last && this._ofTake(last) && RANK[evt.level] > RANK[last.level]) return;
-    this.lastEvent = evt;
+    const worst = this.trouble();
+    if (evt.id != null && evt.level !== "info" && !(RANK[evt.level] > RANK[worst?.level])) {
+      this.worstEvent = evt;
+    }
+    if (!worst || RANK[evt.level] <= RANK[worst.level]) this.lastEvent = evt;
     this.renderStatus();
   }
 
-  _ofTake(evt) {
-    return this.takeBegan != null && evt.time >= this.takeBegan;
-  }
-
-  // The running take's worst message, or null (takebar.js).
+  // The latest take's worst message, or null (takebar.js).
   trouble() {
-    const evt = this.lastEvent;
-    return evt && this._ofTake(evt) && evt.level !== "info" ? evt : null;
+    const evt = this.worstEvent;
+    return evt && this.takeBegan != null && evt.time >= this.takeBegan ? evt : null;
   }
 
   // The running take's time in ms: `left`, or `elapsed` when a plugin ends it.
@@ -457,7 +463,13 @@ export class RecordTab {
       btn.classList.add("start");
     }
     btn.disabled =
-      !this.connected || this.state === "finishing" || this.requestPending;
+      !this.connected || this.state === "finishing" || this.pending.has(this._action());
+  }
+
+  // What the button does now. A take that is still being armed can be aborted, though
+  // its start request has no answer yet.
+  _action() {
+    return { waiting: "abort", recording: "stop" }[this.state] || "start";
   }
 
   // A plugin that can end the take itself offers a checkbox in place of the
@@ -700,21 +712,17 @@ export class RecordTab {
   }
 
   async _onButton() {
-    if (this.requestPending) return;
-    this.requestPending = true;
+    const action = this._action();
+    if (this.pending.has(action)) return;
+    this.pending.add(action);
     this.updateControls();
     try {
-      if (this.state === "waiting") {
-        await api("POST", "/api/recording/abort");
-      } else if (this.state === "recording") {
-        await api("POST", "/api/recording/stop");
-      } else {
-        await this._start();
-      }
+      if (action === "start") await this._start();
+      else await api("POST", `/api/recording/${action}`);
     } catch {
       this.notify("error", "Request failed: server unreachable");
     } finally {
-      this.requestPending = false;
+      this.pending.delete(action);
       this.updateControls();
     }
   }
@@ -742,11 +750,12 @@ export class RecordTab {
     const pluginParams = this.getPluginParams?.() ?? {};
     if (Object.keys(pluginParams).length) body.plugin_params = pluginParams;
     let r = await api("POST", "/api/recording/start", body);
-    if (r.status === 409 && r.data?.status === "needs_confirm") {
+    // Asked again when another browser changed the folder meanwhile.
+    while (r.status === 409 && r.data?.status === "needs_confirm") {
       if (!window.confirm(r.data.message)) return;
       r = await api("POST", "/api/recording/start", {
         ...body,
-        confirm_overwrite: true,
+        confirm_overwrite: r.data.save_dir,
       });
     }
     if (!r.ok) {

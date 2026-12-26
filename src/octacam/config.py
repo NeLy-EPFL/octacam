@@ -320,6 +320,20 @@ def increment_take_number(path: str) -> str:
     return path
 
 
+def next_take_name(relative: str) -> str:
+    """The folder name of the take after `relative`: its take number counted up, or
+    `_002` appended to a take name without one.
+    """
+    following = increment_take_number(relative)
+    if following != relative:
+        return following
+    # Fly1/001/behavior: the folder above is the take.
+    above, _, name = relative.rstrip("/ ").rpartition("/")
+    if re.search(r"/\d{3}$", above):
+        return f"{increment_take_number(above)}/{name}"
+    return f"{relative.rstrip('/ ')}_002"
+
+
 def outdated_date(path: str, launched: datetime.date, today: datetime.date) -> str:
     """The date code (260131 or 20260131) in `path` that was right when octacam was
     launched but is over by `today`; "" for none, or for an older date, which was
@@ -505,24 +519,16 @@ class RecordingSettings:
         )
 
     def next_take(self) -> RecordingSettings:
-        """The next recording's folder: the take number of the relative part
-        counted up, or `_002` appended to a take name without one. Without a
-        relative part, save_dir's own take number, if it has one.
+        """The next recording's folder: the relative part's next take
+        (`next_take_name`). Without a relative part, save_dir's own take number
+        counted up, if it has one.
         """
         relative = self.relative_directory
         if not relative.strip():
             return dataclasses.replace(
                 self, save_dir=increment_take_number(self.save_dir)
             )
-        following = increment_take_number(relative)
-        if following == relative:
-            # Fly1/001/behavior: the folder above is the take.
-            above, _, name = relative.rstrip("/ ").rpartition("/")
-            if re.search(r"/\d{3}$", above):
-                following = f"{increment_take_number(above)}/{name}"
-            else:
-                following = f"{relative.rstrip('/ ')}_002"
-        new = dataclasses.replace(self, relative_directory=following)
+        new = dataclasses.replace(self, relative_directory=next_take_name(relative))
         new.save_dir = new._composed_save_dir()
         return new
 
