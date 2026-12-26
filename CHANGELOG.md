@@ -11,6 +11,12 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Added
 
+- **`octacam doctor` checks a new machine**: whether you may open the USB cameras and
+  the trigger board, and whether there is enough USB memory for the cameras attached.
+  The installation page has the commands ("Prepare the machine").
+- `--set` on `doctor` and `benchmark`.
+- **A warning when the recording folder still has yesterday's date**, for a GUI left
+  open overnight.
 - **A warning during the take when the disk will be full before its end**, from what
   the take has used so far.
 - **A plugin tab can hold a recording start**: an optional async
@@ -183,6 +189,21 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- **`octacam record` without a terminal (a script) no longer overwrites a take or
+  records with a camera missing**: it exits with 1 unless `--force` is given.
+- **A launch starts at the first take number that is not recorded yet**, also past
+  takes `octacam process` has moved away, instead of at the template's `001` again.
+- **`octacam benchmark` judges a rig with a trigger board by its free run**, not by the
+  slower software trigger, and says when cameras are missing. It now exits with 1 when
+  such a rig cannot reach its frame rate.
+- **The 2-photon readers (h5py, tifffile) are installed by default**, so an update
+  cannot drop them. `octacam[twophoton]` still works and adds nothing.
+- `octacam config` asks for the folder and the trigger board first, suggests the
+  `managed` trigger when there is a board, and by default records to
+  `~/octacam-data/<date>/Fly1/001`.
+- `octacam doctor` no longer counts the GPU's encoding sessions (5 s) for a rig that
+  does not use them, and refuses an unknown `--backend`. `octacam users` refuses a rig
+  folder that does not exist.
 - **`process` re-encodes with `-preset slow`** (was `veryslow`), in the default and
   the example configs: the same quality in less than half the time, for files 1 to
   2.5% larger. A rig whose config names `veryslow` keeps it until edited.
@@ -287,6 +308,12 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- **`kill` and a closed terminal ended octacam in the middle of a take**, without a
+  summary and with the trigger board still running. `kill` now ends it like Ctrl-C; a
+  closed terminal, or a lost SSH connection, lets the take finish first.
+- **Ctrl-C during `octacam benchmark` left it running** with the cameras in use.
+- The update check took the placeholder on PyPI for a release.
+- Log lines are no longer cut at 80 columns when they go to a file.
 - **A camera or trigger board that dies during a take is reported at once, and its
   video is no longer padded to full length.** The operator gets an error after 1 s
   without frames. At the end of a train at most 1 s (or 10 pulses) is still filled;
