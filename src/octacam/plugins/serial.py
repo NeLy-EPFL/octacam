@@ -424,6 +424,9 @@ class SerialPlugin[L: SerialLink](Plugin):
         """Why the board cannot be flashed now (it is in use), or None."""
         return None
 
+    def _before_flash(self) -> None:
+        """Stop what the board runs: the upload starts next, then an `_open`."""
+
     def firmware_provisioning(self) -> dict:
         """The firmware picture for `octacam flash` and the GUI."""
         spec = self.firmware_spec
@@ -464,9 +467,7 @@ class SerialPlugin[L: SerialLink](Plugin):
     ) -> fw.FlashResult:
         """Upload the current firmware, then reopen and re-identify; never raises."""
         result = self._flash(on_line)
-        if result.ok:
-            self.board_state = "idle"  # the board rebooted after the upload
-        else:
+        if not result.ok:
             self.last_error = result.message
         self._push_state()
         return result
@@ -488,6 +489,7 @@ class SerialPlugin[L: SerialLink](Plugin):
             device, reason = serial_ports.resolve_device(self.configured_device)
             if device is None:
                 return fw.FlashResult(False, reason)
+            self._before_flash()
             self._link.close()
             log.info(
                 "firmware: flashing %s (build %s) to %s \N{HORIZONTAL ELLIPSIS}",
@@ -507,7 +509,9 @@ class SerialPlugin[L: SerialLink](Plugin):
                 "firmware: %s",
                 result.message,
             )
-            try:  # the board reboots after an upload
+            if result.ok:
+                self.board_state = "idle"  # the board reboots after an upload
+            try:
                 serial_ports.wait_for_device(device, 8.0)
             except Exception:
                 log.debug("firmware: wait_for_device raised", exc_info=True)

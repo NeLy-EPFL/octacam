@@ -1230,6 +1230,16 @@ def test_triggerbox_dim_slider_sets_follows_and_snaps_back(page):
     assert prop(page, f"{row} .tb-dim-range", "e => e.disabled") is True
 
 
+def test_triggerbox_offers_a_flash_during_the_preview_but_not_during_a_take(page):
+    _make_triggerbox_tab(page, _TRIGGERBOX_STATUS)
+    running = {"ready": True, "needs_flash": True, "state": "running"}
+    push = "(state) => window.__tb.applyState(state)"
+    page.evaluate(push, {**running, "busy": False})
+    assert not _hidden(page, "#triggerbox-fw-flash")
+    page.evaluate(push, {**running, "busy": True})
+    assert _hidden(page, "#triggerbox-fw-flash")
+
+
 def test_triggerbox_dim_section_hidden_without_dim_outputs(page):
     _make_triggerbox_tab(page, _TRIGGERBOX_STATUS)
     assert _hidden(page, "#triggerbox-dim-section")

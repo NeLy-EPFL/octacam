@@ -116,6 +116,7 @@ export default class TriggerboxTab extends SerialTab {
     this.send = ctx.send; // pushes a JSON message over the WS (live spec edits)
     this._getRecordSettings = ctx.getRecordSettings;
     this.firmwareOk = true;
+    this.busy = false; // a recording runs on the board
     this.error = status.error || null;
     this.arduinoState = "idle";
     this.guardUs = Number.isFinite(status.guard_us) ? status.guard_us : DEFAULT_GUARD_US;
@@ -161,9 +162,9 @@ export default class TriggerboxTab extends SerialTab {
     this._loadExposures();
   }
 
-  // A flash would cut a running train.
+  // A flash would cut a recording's train (a preview's is armed again after it).
   boardBusy() {
-    return this.arduinoState === "running";
+    return this.busy;
   }
 
   // --------------------------------------------------------- seeding
@@ -224,6 +225,7 @@ export default class TriggerboxTab extends SerialTab {
   applyLink(msg) {
     if (msg.arduino_state) this.arduinoState = msg.arduino_state;
     if (typeof msg.firmware_ok === "boolean") this.firmwareOk = msg.firmware_ok;
+    if (typeof msg.busy === "boolean") this.busy = msg.busy;
     if (Array.isArray(msg.dim)) this._setDims(msg.dim);
     super.applyLink(msg);
   }

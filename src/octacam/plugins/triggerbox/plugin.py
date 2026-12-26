@@ -278,8 +278,11 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
                 "the board refuses an arm that uses a dimmed pin",
                 ", ".join(shared),
             )
-        # A tab edit re-arms the board only during an (indefinite) preview arm.
+        # A preview wants the board running, at this fps: a tab edit and every
+        # (re)open arm it again. False during a recording, whose train they must not
+        # touch.
         self._preview_armed = False
+        self._preview_fps: int | None = None
 
     @classmethod
     def from_options(cls, options: dict) -> TriggerboxPlugin:
@@ -416,12 +419,16 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
                 "refusing to flash while a recording is active \N{EM DASH} stop it "
                 "first"
             )
-        if self.board_state == "running":
+        if self.board_state == "running" and not self._preview_armed:
             return (
                 "refusing to flash while the board is armed/running \N{EM DASH} stop "
                 "the recording first"
             )
         return None
+
+    def _before_flash(self) -> None:
+        if self._preview_armed:
+            self._cancel()  # the reopen arms it again
 
     def _on_state(self, token: str) -> None:
         state = {"R": "running", "D": "done", "C": "idle"}[token]
@@ -443,10 +450,15 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         }
 
     def link_status(self) -> dict:
-        """The base fields plus the dim levels: every status, state push and
-        reconnect reply carries them, so each tab shows what the board outputs.
+        """The base fields plus the dim levels and whether a flash is refused: every
+        status, state push and reconnect reply carries them, so each tab shows what
+        the board outputs.
         """
-        return {**super().link_status(), "dim": self._dim_list()}
+        return {
+            **super().link_status(),
+            "dim": self._dim_list(),
+            "busy": self.busy_reason() is not None,
+        }
 
     # -------------------------------------------------- dim outputs
 
@@ -533,6 +545,8 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         error = super()._open(recover=recover)
         if error is None:
             self._apply_dim()
+            if self._preview_armed:
+                self._arm({"fps": self._preview_fps}, recording=False)
         return error
 
     def _recover_usb(self, why: str) -> bool:
@@ -704,6 +718,7 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         if params is None:
             return
         self._preview_armed = True
+        self._preview_fps = params.get("fps")
         self._arm(params, recording=False)
 
     def on_preview_stop(self) -> None:

@@ -128,3 +128,38 @@ def test_a_board_without_a_state_topic_reports_to_the_event_list(board):
     assert level == "error"
     assert message.startswith("flywheel: the board on")
     plugin.teardown()
+
+
+def test_a_reconnected_board_runs_the_preview_again(board, plugin):
+    plugin.on_preview_start({"fps": 50})
+    wait_until(lambda: board.log == ["identify", "arm 50 0"])
+
+    board.unplug()
+    wait_until(lambda: not plugin.is_ready())
+    replugged = PtyBoard()
+    plugin.configured_device = replugged.device
+    assert plugin._open() is None
+    assert replugged.log == ["identify", "arm 50 0"]
+
+    # A recording's train is never touched.
+    plugin.on_recording_start({"fps": 50, "duration_ms": 60_000})
+    sent = list(replugged.log)
+    assert plugin._open() is None
+    assert replugged.log == [*sent, "identify"]
+    plugin.teardown()
+    replugged.unplug()
+
+
+def test_a_board_is_flashed_during_its_preview_but_not_during_a_take(board, plugin):
+    plugin.controller = SimpleNamespace(recording_active=False, camera_system=[])
+    plugin.on_preview_start({"fps": 50})
+    assert plugin.link_status()["busy"] is False
+
+    assert plugin.flash_firmware().ok
+    assert board.log == ["identify", "arm 50 0", "cancel", "identify", "arm 50 0"]
+    assert plugin.board_state == "running"
+
+    plugin.controller.recording_active = True
+    assert plugin.link_status()["busy"] is True
+    assert not plugin.flash_firmware().ok
+    assert board.running
