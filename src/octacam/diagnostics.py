@@ -519,10 +519,12 @@ def _measure_rate(
     ]
     for t in threads:
         t.start()
-    _wait(warmup_s + duration_s, cancel)
-    stop.set()
-    for t in threads:
-        t.join()
+    try:
+        _wait(warmup_s + duration_s, cancel)
+    finally:  # Ctrl-C too: the threads would hold the cameras, and the exit, for good
+        stop.set()
+        for t in threads:
+            t.join()
     return results
 
 
@@ -642,6 +644,11 @@ def measure_encode_ceiling(
     drain rate however hard the producer pushes.
     """
     results: dict[str, float] = {}
+    stop = threading.Event()
+
+    def ended(deadline: float) -> bool:
+        return time.perf_counter() >= deadline or stop.is_set() or _cancelled(cancel)
+
     with tempfile.TemporaryDirectory(prefix="octacam-bench-") as tmp:
         tmpdir = Path(tmp)
 
@@ -657,13 +664,13 @@ def measure_encode_ceiling(
                 return
             try:
                 warm_deadline = time.perf_counter() + warmup_s
-                while time.perf_counter() < warm_deadline and not _cancelled(cancel):
+                while not ended(warm_deadline):
                     if writer.write(frame) is not WriteResult.WRITTEN:
                         time.sleep(0.0005)
                 base = writer.frames_written
                 t0 = time.perf_counter()
                 deadline = t0 + duration_s
-                while time.perf_counter() < deadline and not _cancelled(cancel):
+                while not ended(deadline):
                     if writer.write(frame) is not WriteResult.WRITTEN:
                         time.sleep(0.0005)
                 # Read before close(), which drains the queue past the window.
@@ -679,8 +686,13 @@ def measure_encode_ceiling(
         ]
         for t in threads:
             t.start()
-        for t in threads:
-            t.join()
+        try:
+            for t in threads:
+                t.join()
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
     return results
 
 

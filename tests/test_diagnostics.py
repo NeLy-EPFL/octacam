@@ -9,7 +9,9 @@ acquisition-bound.
 
 import json
 import math
+import threading
 import time
+from functools import partial
 from itertools import pairwise
 
 import pytest
@@ -900,3 +902,33 @@ def test_cli_benchmark_report_shows_queue_peaks_of_the_rigs_queue(
     out = capsys.readouterr().out
     assert " of 7" in out
     assert " of 64" not in out
+
+
+@pytest.mark.parametrize("step", ["measure_grab_ceiling", "measure_encode_ceiling"])
+def test_ctrl_c_ends_the_measuring_threads(fake_system, monkeypatch, step):
+    # Left running, they kept `octacam benchmark` from ever exiting.
+    def interrupt(*_a, **_k):
+        raise KeyboardInterrupt
+
+    if step == "measure_grab_ceiling":
+        monkeypatch.setattr(dg, "_wait", interrupt)
+        call = partial(dg.measure_grab_ceiling, list(fake_system), 60.0)
+    else:
+        join = threading.Thread.join
+        joins = []
+
+        def interrupt_first(thread, timeout=None):
+            joins.append(thread)
+            if len(joins) == 1:
+                raise KeyboardInterrupt
+            return join(thread, timeout)
+
+        monkeypatch.setattr(threading.Thread, "join", interrupt_first)
+        raw = RecordingSettings(save_method="raw").video_format()
+        call = partial(
+            dg.measure_encode_ceiling, {"s": raw}, {"s": (64, 48)}, 30.0, 60.0
+        )
+    with pytest.raises(KeyboardInterrupt):
+        call()
+    left = [t.name for t in threading.enumerate() if t.name[:5] in ("rate-", "encce")]
+    assert left == []
