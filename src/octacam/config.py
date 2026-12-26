@@ -146,9 +146,14 @@ class RecordConfig(BaseModel):
 
 
 class TranscodeConfig(BaseModel):
-    """The `[transcode]` section: encoder args for `octacam process`."""
+    """The `[transcode]` section: encoder args for `octacam process`, and how many
+    videos it encodes at once. One x264 encode at a slow preset leaves most of a
+    many-core machine idle: on 32 threads two together finished 1.3 to 1.7 times
+    as much.
+    """
 
     ffmpeg_params: _ScalarFfmpegArgs = DEFAULT_TRANSCODE_FFMPEG_PARAMS
+    jobs: Annotated[int, _at_least(1)] = 2
 
 
 class VisualizationConfig(BaseModel):
@@ -312,9 +317,19 @@ def increment_take_number(path: str) -> str:
     return path
 
 
-def resolve_dir_template(template: str) -> str:
-    """Resolve a directory template (strftime `%`-codes) to an absolute path."""
-    return normalize_dir(_apply_template(template, time.localtime()))
+def resolve_dir_template(template: str, when: time.struct_time | None = None) -> str:
+    """Resolve a directory template (strftime `%`-codes, as of *when*, by default
+    now) to an absolute path.
+    """
+    return normalize_dir(_apply_template(template, when or time.localtime()))
+
+
+def is_beneath(relative: str) -> bool:
+    """Whether the path *relative* stays inside the folder it is joined to: it is
+    not absolute and has no `..`.
+    """
+    path = Path(relative)
+    return not path.is_absolute() and ".." not in path.parts
 
 
 class SavePath(NamedTuple):
@@ -494,10 +509,11 @@ class RecordingSettings:
 
     def relative_save_dir(self) -> str:
         """The recording folder relative to the base directory: the explicit
-        `relative_directory`, else save_dir relative to the base, else (no
-        base, or a folder outside it such as an --output override) its name.
+        `relative_directory` (unless it leads out of the base), else save_dir
+        relative to the base, else (no base, or a folder outside it such as an
+        --output override) its name.
         """
-        if self.relative_directory.strip():
+        if self.relative_directory.strip() and is_beneath(self.relative_directory):
             return self.relative_directory
         if self.record_directory:
             try:
@@ -999,7 +1015,7 @@ def parse_config(file_path: str | Path) -> OctacamConfig:
 
     try:
         data = tomllib.loads(file_path.read_text())
-    except tomllib.TOMLDecodeError as e:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ConfigError(f"{file_path}: {e}") from e
 
     _warn_unknown_keys(

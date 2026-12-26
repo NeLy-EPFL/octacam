@@ -27,7 +27,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from octacam.config import resolve_dir_template
 from octacam.plugins.twophoton.settings import TwoPhotonSettings, settings_for
 from octacam.plugins.twophoton.takes import (
     current_take_dest,
@@ -40,7 +39,12 @@ from octacam.plugins.twophoton.takes import (
     stopped_early,
     summary_of,
 )
-from octacam.process import ProcessContext, ProcessSteps, deletes_local
+from octacam.process import (
+    ProcessContext,
+    ProcessSteps,
+    deletes_local,
+    transfer_root,
+)
 from octacam.recording_format import CONFIG_SNAPSHOT_FILENAME, recording_info_dir
 
 if TYPE_CHECKING:
@@ -108,7 +112,7 @@ class TwoPhotonSteps(ProcessSteps):
             settings = settings_for(ctx.configs[folder], snapshot)
             if settings is None or settings.source_root is None:
                 continue
-            dest_root = Path(resolve_dir_template(transfer.directory))
+            dest_root = transfer_root(folder, transfer)
             key = (settings.source_root, dest_root, settings.model_dump_json())
             target = targets.setdefault(
                 key, _Target(settings.source_root, dest_root, settings)

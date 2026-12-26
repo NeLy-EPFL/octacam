@@ -3,34 +3,46 @@ recording's videos, build its grids, transfer it.
 
 Every step reads the recording's own config snapshot and skips work already
 done, so a re-run resumes where the last one stopped. An output older than its
-source is not done work (`is_stale`).
+source, or than its take, is not done work (`is_stale`, `_left_over`).
+
+A folder is not this run's alone: a take being recorded into it is left out
+(`recording_format.being_recorded`), and one recorded into again meanwhile
+(`Batch.recorded_again`) is neither transferred nor deleted.
 """
 
 from __future__ import annotations
 
 import contextlib
-import functools
 import logging
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from octacam import process_jobs, session_cache
 from octacam.config import (
+    ConfigError,
     OctacamConfig,
+    TransferConfig,
     find_config_file,
+    is_beneath,
     load_config_dir,
     resolve_dir_template,
 )
 from octacam.ffmpeg import find_ffmpeg, quiet_argv
-from octacam.files import is_partial
+from octacam.files import file_stamp, is_partial
 from octacam.grid import build_grid_video
 from octacam.recording_format import (
+    CAPTURE_SUFFIXES,
     RECORDING_SUMMARY_FILENAME,
+    being_recorded,
     find_recordings,
     is_provisional,
     is_recording_dir,
@@ -38,9 +50,10 @@ from octacam.recording_format import (
     recording_folder,
     recording_info_dir,
     recording_summary_path,
+    start_time_ns,
     walk_folders,
 )
-from octacam.transcode import transcode_file
+from octacam.transcode import kill_encodes, transcode_file
 from octacam.transfer import file_digest, transfer_folder
 
 if TYPE_CHECKING:
@@ -135,7 +148,8 @@ class ProcessSteps:
 @dataclass
 class TranscodeJob:
     """One source file to transcode. A `.raw` stream carries no geometry, so
-    the summary supplies it; encoded inputs leave these None.
+    the summary supplies it; encoded inputs leave these None. *cut_short*: octacam
+    or the capture's writer died, so it ends early and its frames are uncounted.
     """
 
     input_path: Path
@@ -144,20 +158,79 @@ class TranscodeJob:
     height: int | None = None
     fps: float | None = None
     pixel_format: str = "Mono8"
+    cut_short: bool = False
 
 
 @dataclass
-class Transcoded:
-    """What the transcode step hands the grid and transfer steps."""
+class Batch:
+    """One run's recordings, and what its steps did with them."""
 
+    # The recordings whose config loads; each one's start when the run began.
+    configs: dict[Path, OctacamConfig] = field(default_factory=dict)
+    starts: dict[Path, int | None] = field(default_factory=dict)
     # Each folder's outputs; on a dry run also the planned ones.
     outputs: dict[Path, list[Path]] = field(default_factory=dict)
-    # Outputs this run (re)writes: their bytes are still the old ones, so a dry
-    # run's grid preview plans around them.
+    # Outputs left from an earlier take or to be redone: their bytes are still the
+    # old ones, so a dry run's grid preview plans around them.
     rewritten: set[Path] = field(default_factory=set)
+    # Each folder's files that are at its destination (content-verified when the
+    # folder is to be deleted), with their stamp from before the copy.
+    verified: dict[Path, dict[Path, tuple[int, int] | None]] = field(
+        default_factory=dict
+    )
     completed: int = 0
-    failures: int = 0
-    failed_folders: set[Path] = field(default_factory=set)
+    # What failed, in the exit message's words, and how often.
+    failures: Counter[str] = field(default_factory=Counter)
+    # Why a folder's local copy stays, whatever the options say.
+    keep: dict[Path, str] = field(default_factory=dict)
+    replaced: set[Path] = field(default_factory=set)
+
+    def open(self, folders: Iterable[Path], fallback: Path | None) -> None:
+        """Take in *folders*, each with its config (`config_for_recording`). One
+        whose config does not load is left out, as a failure: on defaults it
+        would be encoded and sent to the wrong place.
+        """
+        for folder in dict.fromkeys(folders):
+            try:
+                self.configs[folder] = config_for_recording(folder, fallback)
+            except (ConfigError, OSError) as e:
+                log.error("Skipping %s: its config cannot be read (%s)", folder, e)
+                self.fail(folder, "recording(s) with an unreadable config", str(e))
+                continue
+            summary = _summary_or_empty(folder)
+            self.starts[folder] = start_time_ns(summary)
+            if any(_cut_short(summary, e) for e in summary.get("cameras") or []):
+                self.keep[folder] = (
+                    "a capture was cut short (check the transcoded videos, then "
+                    "delete it by hand)"
+                )
+
+    def fail(self, folder: Path, what: str, reason: str, count: int = 1) -> None:
+        """Count *count* failures as *what* and keep *folder*'s local copy."""
+        self.failures[what] += count
+        self.keep.setdefault(folder, reason)
+
+    def recorded_again(self, folder: Path) -> bool:
+        """Whether another take went into *folder* since the run began (a failure,
+        reported once): its files are no longer the ones this run read.
+        """
+        if folder in self.replaced:
+            return True
+        if (
+            not being_recorded(folder)
+            and start_time_ns(_summary_or_empty(folder)) == self.starts[folder]
+        ):
+            return False
+        self.replaced.add(folder)
+        self.fail(
+            folder, "recording(s) replaced by a new take", "a new take was recorded"
+        )
+        log.error(
+            "A new take was recorded into %s during this run: its files are left "
+            "alone. Process it again",
+            folder,
+        )
+        return True
 
 
 def run(
@@ -169,41 +242,52 @@ def run(
     """Process *folders*: recordings, their parents with `recursive`, or
     video files. *bar* makes a phase's progress bar over n files (None: none).
 
-    Exits (SystemExit) naming the files that failed to transcode or transfer.
-    A Ctrl-C during the transcodes ends the batch once the encode in progress
-    is discarded, and re-raises KeyboardInterrupt without grids or transfers.
+    Exits (SystemExit) counting what failed, or when there is no recording to
+    process. A Ctrl-C during the transcodes ends the batch once the running encodes
+    are discarded, and re-raises KeyboardInterrupt without grids or transfers.
     """
-    config = functools.cache(
-        lambda folder: config_for_recording(folder, options.config_dir)
-    )
-    done = Transcoded()
+    batch = Batch()
     if options.transcode:
         jobs = transcode_jobs(folders, options.recursive)
+        named = [recording_folder(f) for f in folders]
+        if not options.recursive:
+            sources = {job.input_path.parent.resolve() for job in jobs}
+            _hint_recursive(
+                [f for f in named if f.is_dir() and f.resolve() not in sources],
+                exit_=not jobs,
+            )
         if not jobs:
-            log.warning("No videos to transcode in: %s", ", ".join(map(str, folders)))
-        else:
+            nothing = "No videos to transcode in: " + ", ".join(map(str, folders))
+            named = [f if f.is_dir() else f.parent for f in named]
+            recordings = find_recordings(named, options.recursive)
+            if all(being_recorded(folder) for folder in recordings):
+                sys.exit(nothing)
+            log.warning("%s", nothing)
+        batch.open((job.input_path.parent for job in jobs), options.config_dir)
+        jobs = [job for job in jobs if job.input_path.parent in batch.configs]
+        if jobs:
             try:
-                transcode_videos(jobs, options, config, reporter, bar, done)
+                transcode_videos(jobs, options, batch, reporter, bar)
             except KeyboardInterrupt:
                 log.warning(
-                    "Interrupted \N{EM DASH} stopped after %d file(s); the in-progress "
-                    "transcode was discarded.",
-                    done.completed,
+                    "Interrupted \N{EM DASH} stopped after %d file(s); the "
+                    "transcodes in progress were discarded.",
+                    batch.completed,
                 )
                 raise
     else:
-        # The mp4s already present, minus orphaned partials from a hard kill.
-        for folder in find_recording_dirs(folders, options.recursive):
-            done.outputs.setdefault(
-                folder, sorted(p for p in folder.glob("*.mp4") if not is_partial(p))
-            )
+        found = find_recording_dirs(folders, options.recursive)
+        if not found:
+            sys.exit("No recordings in: " + ", ".join(map(str, folders)))
+        batch.open(found, options.config_dir)
+        for folder in batch.configs:
+            batch.outputs[folder] = _finished_videos(folder, options, batch)
 
     # The data first, the presentation outputs last: transfer the videos and
     # metadata, run the plugins' data steps, then build and transfer the grids
     # (hours for a full day) and run the plugins' renders.
-    transfer_failed = 0
-    if (options.grid or options.transfer) and done.outputs:
-        configs = {folder: config(folder) for folder in done.outputs}
+    if (options.grid or options.transfer) and batch.outputs:
+        configs = {folder: batch.configs[folder] for folder in batch.outputs}
         steps = _plugin_steps(configs)
 
         def resolve_dest(folder: Path, dest: Path) -> Path:
@@ -213,157 +297,223 @@ def run(
             return dest
 
         dests: dict[Path, Path | None] = {}
-        # Each folder's failed copies: a folder with any keeps its local copy.
-        failed_by_folder: dict[Path, int] = {}
-        # Each folder's files this run verified at its destination.
-        verified_by_folder: dict[Path, set[Path]] = {}
         if options.transfer:
-            failed, dests = transfer_outputs(
-                done.outputs,
+            dests = transfer_outputs(
+                batch.outputs,
                 {},
                 options,
-                configs,
+                batch,
                 reporter,
                 bar,
                 resolve_dest=resolve_dest,
-                failed_by_folder=failed_by_folder,
-                verified_by_folder=verified_by_folder,
             )
-            transfer_failed += failed
         for plugin_steps, plugin_folders in steps:
             failed = plugin_steps.after_transfer(
                 ProcessContext(plugin_folders, dests, configs, options, reporter)
             )
-            transfer_failed += failed
+            batch.failures[_NOT_TRANSFERRED] += failed
             for folder in plugin_folders if failed else ():
-                failed_by_folder[folder] = failed_by_folder.get(folder, 0) + failed
-        grids = (
-            build_grids(done.outputs, done.rewritten, options, configs, reporter, bar)
-            if options.grid
-            else {}
-        )
+                batch.keep.setdefault(folder, f"{failed} {_NOT_TRANSFERRED}")
+        grids: dict[Path, list[Path]] = {}
+        if options.grid:
+            grids, unbuilt = build_grids(
+                {f: v for f, v in batch.outputs.items() if not batch.recorded_again(f)},
+                batch.rewritten,
+                options,
+                configs,
+                reporter,
+                bar,
+            )
+            for folder, count in unbuilt.items():
+                batch.fail(folder, "grid(s) failed", "a grid was not built", count)
         if options.transfer and any(grids.values()):
-            failed, _ = transfer_outputs(
+            transfer_outputs(
                 {folder: [] for folder in grids},
                 grids,
                 options,
-                configs,
+                batch,
                 reporter,
                 bar,
                 metadata=False,
                 label="Transfer (grids)",
                 dests=dests,  # as the plugins' steps left them
-                failed_by_folder=failed_by_folder,
-                verified_by_folder=verified_by_folder,
             )
-            transfer_failed += failed
         if options.transfer:
             # After the grids, which are built from the local videos.
-            delete_transferred(
-                dests,
-                failed_by_folder,
-                verified_by_folder,
-                done.failed_folders,
-                options,
-                configs,
-            )
+            delete_transferred(dests, options, batch)
         for plugin_steps, plugin_folders in steps:
-            transfer_failed += plugin_steps.render(
+            batch.failures[_NOT_TRANSFERRED] += plugin_steps.render(
                 ProcessContext(plugin_folders, dests, configs, options, reporter)
             )
 
-    problems = []
-    if done.failures:
-        problems.append(f"{done.failures} file(s) failed to transcode")
-    if transfer_failed:
-        problems.append(f"{transfer_failed} file(s) failed to transfer")
+    problems = [f"{count} {what}" for what, count in batch.failures.items() if count]
     if problems:
         sys.exit("; ".join(problems))
+
+
+# As the exit message counts them.
+_NOT_TRANSCODED = "file(s) failed to transcode"
+_NOT_TRANSFERRED = "file(s) failed to transfer"
+
+
+def _finished_videos(folder: Path, options: ProcessOptions, batch: Batch) -> list[Path]:
+    """The `.mp4`s in *folder*, minus orphaned partials from a hard kill. One left
+    from an earlier take (`_left_over`) is refused as a failure, but a grid the
+    grid step redoes.
+    """
+    grids = {v.name for v in batch.configs[folder].visualization}
+    videos = []
+    for path in sorted(folder.glob("*.mp4")):
+        if is_partial(path):
+            continue
+        if not _left_over(path, batch.starts[folder]):
+            videos.append(path)
+        elif options.grid and path.name in grids:
+            batch.rewritten.add(path)
+        else:
+            log.error(
+                "Not using %s: it is from an earlier take in this folder. Run "
+                "without --no-transcode to redo it, or delete it",
+                path,
+            )
+            batch.fail(
+                folder,
+                "video(s) of an earlier take refused",
+                f"{path.name} is from an earlier take",
+            )
+    return videos
 
 
 def transcode_videos(
     jobs: list[TranscodeJob],
     options: ProcessOptions,
-    config: Callable[[Path], OctacamConfig],
+    batch: Batch,
     reporter: NullReporter,
     bar: Callable[[int], FileProgressBar] | None,
-    done: Transcoded,
 ) -> None:
     """Transcode each job to an `.mp4` beside it (on stdout, one per line),
-    recording the outputs in *done*. A file that fails is counted, not fatal.
+    recording the outputs in *batch*. A file that fails is counted, not fatal.
+
+    Up to `[transcode].jobs` encodes run at once, each on its own thread. All
+    else (the pause gate, the counts, every deletion) stays on this one, and a
+    pause begins once the last running encode has ended.
     """
     skipped = planned = 0
+    outputs: dict[int, Path] = {}  # by job: encodes end in any order
+    running: dict[Future[Path], int] = {}
     progress = bar(len(jobs)) if bar else None
     reporter.begin_phase("transcode", len(jobs))
+
+    def collect(timeout: float | None = None) -> None:
+        """Wait for an encode to end, and book every one that has."""
+        for future in wait(running, timeout, FIRST_COMPLETED).done:
+            index = running.pop(future)
+            job = jobs[index - 1]
+            source = job.input_path
+            if progress is not None:
+                progress.done(index)
+            reporter.item_done(index)
+            try:
+                outputs[index] = future.result()
+            except Exception as e:  # one bad file must not abort the batch
+                batch.fail(source.parent, _NOT_TRANSCODED, "a file did not transcode")
+                log.error("Failed to transcode %s: %s", source, e)
+                continue
+            print(outputs[index], flush=True)
+            batch.completed += 1
+            if options.delete_source and not batch.recorded_again(source.parent):
+                _delete_source(job)
+
     with (
         # A dry run encodes nothing: no transcode-active marker.
         contextlib.nullcontext()
         if options.dry_run
         else session_cache.mark_transcode_active(f"{len(jobs)} file(s)"),
         progress or contextlib.nullcontext(),
+        ThreadPoolExecutor(len(jobs), thread_name_prefix="transcode") as pool,
     ):
-        for index, job in enumerate(jobs, 1):
-            if not options.dry_run:  # a dry run (often wanted mid-session) never waits
-                process_jobs.pause_gate(
-                    reporter, unit="file", ignore_capture=options.ignore_capture
-                )
-            source = job.input_path
-            output = source.with_suffix(".mp4")
-            reporter.item_started(index, len(jobs), source)
-            stale = output.exists() and is_stale(output, source)
-            if stale:
-                log.warning(
-                    "%s is older than %s \N{EM DASH} it is left over from an earlier "
-                    "recording in this folder; re-transcoding",
-                    output.name,
-                    source.name,
-                )
-                done.rewritten.add(output)
-            if output.resolve() == source.resolve():
-                log.warning("Skipping %s: already in target format (mp4)", source)
-            elif output.exists() and not options.force and not stale:
-                skipped += 1  # transcoded atomically, so a present .mp4 is complete
-            elif options.dry_run:
-                log.info(
-                    "[dry-run] transcode: %s \N{RIGHTWARDS ARROW} %s",
-                    source,
-                    output.name,
-                )
-                if options.delete_source:
-                    log.info("[dry-run] would delete source: %s", source)
-                planned += 1
-                done.rewritten.add(output)
-            else:
-                ffmpeg_params = config(source.parent).transcode.ffmpeg_params
-                on_progress = (
-                    progress.file(index, source)
-                    if progress
-                    else reporter.transcode_progress(index, len(jobs))
-                )
-                try:
-                    result = transcode_file(
+        try:
+            for index, job in enumerate(jobs, 1):
+                source = job.input_path
+                folder = source.parent
+                transcode = batch.configs[folder].transcode
+                if not options.dry_run:  # a dry run (often mid-session) never waits
+                    # ffmpeg's own output would mix with another's.
+                    limit = 1 if options.raw_output else transcode.jobs
+                    while running and (
+                        len(running) >= limit
+                        or process_jobs.pause_reasons(reporter, options.ignore_capture)
+                    ):
+                        collect(timeout=1.0)
+                    process_jobs.pause_gate(
+                        reporter, unit="file", ignore_capture=options.ignore_capture
+                    )
+                output = source.with_suffix(".mp4")
+                reporter.item_started(index, len(jobs), source)
+                stale = output.exists() and is_stale(output, source)
+                if stale:
+                    log.warning(
+                        "%s is older than %s \N{EM DASH} it is left over from an "
+                        "earlier recording in this folder; re-transcoding",
+                        output.name,
+                        source.name,
+                    )
+                    batch.rewritten.add(output)
+                redo = options.force and source.exists()
+                if output.resolve() == source.resolve():
+                    log.warning("Skipping %s: already in target format (mp4)", source)
+                elif output.exists() and not redo and not stale:
+                    # `transcode_file` leaves only a whole output behind.
+                    skipped += 1
+                elif options.dry_run:
+                    log.info(
+                        "[dry-run] transcode: %s \N{RIGHTWARDS ARROW} %s",
+                        source,
+                        output.name,
+                    )
+                    if options.delete_source and not job.cut_short:
+                        log.info("[dry-run] would delete source: %s", source)
+                    planned += 1
+                    batch.rewritten.add(output)
+                elif batch.recorded_again(folder):
+                    reporter.item_done(index)
+                    continue
+                else:
+                    encode = pool.submit(
+                        transcode_file,
                         source,
                         output,
-                        ffmpeg_params=ffmpeg_params,
+                        ffmpeg_params=transcode.ffmpeg_params,
                         width=job.width,
                         height=job.height,
                         fps=job.fps,
                         pixel_format=job.pixel_format,
                         frames=job.frames,
-                        on_progress=on_progress,
+                        cut_short=job.cut_short,
+                        on_progress=progress.file(index, source)
+                        if progress
+                        else reporter.transcode_progress(index, len(jobs)),
                         raw_output=options.raw_output,
                     )
-                    print(result, flush=True)
-                except Exception as e:  # one bad file must not abort the batch
-                    done.failures += 1
-                    done.failed_folders.add(source.parent)
-                    log.error("Failed to transcode %s: %s", source, e)
+                    running[encode] = index
                     continue
-                done.completed += 1
-                if options.delete_source:
-                    _delete_source(source)
-            done.outputs.setdefault(source.parent, []).append(output)
-            reporter.item_done()
+                outputs[index] = output
+                reporter.item_done(index)
+            while running:
+                collect()
+        except BaseException:
+            # Kill until the pool is empty: *running* may lack the newest encode, and
+            # one may be about to start its ffmpeg. Each drops its partial output.
+            ending = threading.Thread(
+                target=pool.shutdown, kwargs={"cancel_futures": True}
+            )
+            ending.start()
+            while ending.is_alive():
+                kill_encodes()
+                ending.join(0.2)
+            raise
+    for _, output in sorted(outputs.items()):
+        batch.outputs.setdefault(output.parent, []).append(output)
     if options.dry_run:
         log.info(
             "[dry-run] Transcode: %d to transcode, %d already done", planned, skipped
@@ -371,9 +521,9 @@ def transcode_videos(
     else:
         log.info(
             "Transcode: %d done, %d skipped, %d failed%s",
-            done.completed,
+            batch.completed,
             skipped,
-            done.failures,
+            batch.failures[_NOT_TRANSCODED],
             " (use --force to re-transcode existing)"
             if skipped and not options.force
             else "",
@@ -387,9 +537,11 @@ def build_grids(
     configs: dict[Path, OctacamConfig],
     reporter: NullReporter,
     bar: Callable[[int], FileProgressBar] | None = None,
-) -> dict[Path, list[Path]]:
+) -> tuple[dict[Path, list[Path]], dict[Path, int]]:
     """Build each folder's `[[visualization]]` grids from its *outputs*;
-    return the grid files (built, present or planned) to transfer.
+    return the grid files (built, present or planned) to transfer, and how many
+    of each folder's failed. One that shows none of the folder's cameras is not a
+    failure.
 
     On a dry run *outputs* may name videos the transcode step only planned, and
     *rewritten* those it will rewrite: a grid of either is listed as work to do
@@ -401,8 +553,9 @@ def build_grids(
             "Grid: no [[visualization]] entry in the config \N{EM DASH} skipping grid "
             "generation (add one to the rig config to build a composite)"
         )
-        return {}
+        return {}, {}
     grids: dict[Path, list[Path]] = {}
+    failed: dict[Path, int] = {}
     skipped = todo = 0
     progress = bar(len(targets)) if bar else None
     reporter.begin_phase("grid", len(targets))
@@ -467,7 +620,11 @@ def build_grids(
                 if out is not None:
                     todo += 1
                     built.append(out)
+                elif any(p.stem in cells for p in inputs):
+                    failed[folder] = failed.get(folder, 0) + 1
             grids[folder] = built
+            if progress is not None:
+                progress.done(i)
             reporter.item_done()
     if options.dry_run:
         log.info("[dry-run] Grid: %d to build, %d already exist", todo, skipped)
@@ -476,7 +633,7 @@ def build_grids(
             "Grid: %d already exist \N{EM DASH} skipping (use --force to rebuild)",
             skipped,
         )
-    return grids
+    return grids, failed
 
 
 def _plugin_steps(
@@ -507,11 +664,20 @@ def _plugin_steps(
     return steps
 
 
+def transfer_root(folder: Path, transfer: TransferConfig) -> Path:
+    """The `[transfer].directory` *folder* goes under, its date codes expanded at
+    the take's start: a take processed the next day still goes to its own day.
+    """
+    start = start_time_ns(_summary_or_empty(folder))
+    when = time.localtime(start / 1e9) if start is not None else None
+    return Path(resolve_dir_template(transfer.directory, when))
+
+
 def transfer_outputs(
     outputs: dict[Path, list[Path]],
     grids: dict[Path, list[Path]],
     options: ProcessOptions,
-    configs: dict[Path, OctacamConfig],
+    batch: Batch,
     reporter: NullReporter,
     bar: Callable[[int], FileProgressBar] | None = None,
     *,
@@ -519,17 +685,13 @@ def transfer_outputs(
     label: str = "Transfer",
     dests: dict[Path, Path | None] | None = None,
     resolve_dest: Callable[[Path, Path], Path] | None = None,
-    failed_by_folder: dict[Path, int] | None = None,
-    verified_by_folder: dict[Path, set[Path]] | None = None,
-) -> tuple[int, dict[Path, Path | None]]:
+) -> dict[Path, Path | None]:
     """Copy each folder's outputs, grids and (with *metadata*) metadata to its
     `[transfer]` destination, under its summary's `relative_directory`; return
-    how many files failed and each folder's destination (None: not
-    transferred). *dests* gives the destinations instead (an earlier pass's);
-    *resolve_dest* may move a computed one (`ProcessSteps.transfer_dest`).
-    *label* names the pass in its log line; *failed_by_folder* adds up each
-    folder's failures and *verified_by_folder* collects the local files that
-    are now at the destination. A folder to be deleted afterwards
+    each folder's destination (None: not transferred), and note in *batch* what
+    failed and what is there. *dests* gives the destinations instead (an earlier
+    pass's); *resolve_dest* may move a computed one (`ProcessSteps.transfer_dest`).
+    *label* names the pass in its log line. A folder to be deleted afterwards
     (`deletes_local`) is content-verified, already-present files included.
 
     A destination that holds a different recording (its summary has another
@@ -549,7 +711,7 @@ def transfer_outputs(
                     reporter, unit="folder", ignore_capture=options.ignore_capture
                 )
             reporter.item_started(i, len(outputs), folder)
-            transfer = configs[folder].transfer
+            transfer = batch.configs[folder].transfer
             dest = given.get(folder) if given is not None else None
             result_dests[folder] = None
             if transfer is None or not transfer.directory:
@@ -557,12 +719,14 @@ def transfer_outputs(
                     "No [transfer].directory resolvable for %s; skipping transfer",
                     folder,
                 )
-            elif given is None or dest is not None:
+            elif (given is None or dest is not None) and not (
+                batch.recorded_again(folder)
+            ):
                 if dest is None:
-                    relative = (_read_summary(folder) or {}).get("relative_directory")
-                    dest = Path(resolve_dir_template(transfer.directory)) / (
-                        relative or folder.name
-                    )
+                    relative = _summary_or_empty(folder).get("relative_directory")
+                    if not relative or not is_beneath(relative):
+                        relative = folder.name
+                    dest = transfer_root(folder, transfer) / relative
                     if resolve_dest is not None:
                         dest = resolve_dest(folder, dest)
                 other = _other_recording(folder, dest)
@@ -575,12 +739,14 @@ def transfer_outputs(
                         other,
                     )
                     failed += 1
-                    if failed_by_folder is not None:
-                        failed_by_folder[folder] = failed_by_folder.get(folder, 0) + 1
+                    batch.fail(
+                        folder, _NOT_TRANSFERRED, f"{dest} holds another recording"
+                    )
                     reporter.item_done()
                     continue
                 result_dests[folder] = dest
-                deleting = deletes_local(folder, options, configs)
+                deleting = deletes_local(folder, options, batch.configs)
+                stamps = {p: file_stamp(p) for p in folder.rglob("*")}
                 result = transfer_folder(
                     folder,
                     dest,
@@ -594,16 +760,17 @@ def transfer_outputs(
                 copied += len(result.copied)
                 skipped += len(result.skipped)
                 failed += len(result.failed)
-                if failed_by_folder is not None and result.failed:
-                    failed_by_folder[folder] = failed_by_folder.get(folder, 0) + len(
-                        result.failed
+                if result.failed:
+                    count = len(result.failed)
+                    batch.fail(
+                        folder, _NOT_TRANSFERRED, f"{count} {_NOT_TRANSFERRED}", count
                     )
-                if verified_by_folder is not None:
-                    # A result names each file by its path relative to the
-                    # folder (`transfer._target`).
-                    verified_by_folder.setdefault(folder, set()).update(
-                        folder / name for name in result.copied + result.skipped
-                    )
+                # A result names each file by its path relative to the folder
+                # (`transfer._target`).
+                there = [folder / name for name in result.copied + result.skipped]
+                batch.verified.setdefault(folder, {}).update(
+                    (path, stamps.get(path)) for path in there
+                )
             reporter.item_done()
     if options.dry_run:
         log.info(
@@ -612,8 +779,8 @@ def transfer_outputs(
     else:
         log.info("%s: %d copied, %d skipped, %d failed", label, copied, skipped, failed)
         if failed:
-            log.error("%d file(s) failed to transfer", failed)
-    return failed, result_dests
+            log.error("%d %s", failed, _NOT_TRANSFERRED)
+    return result_dests
 
 
 def deletes_local(
@@ -629,34 +796,29 @@ def deletes_local(
 
 
 def delete_transferred(
-    dests: dict[Path, Path | None],
-    failed_by_folder: dict[Path, int],
-    verified_by_folder: dict[Path, set[Path]],
-    transcode_failed: set[Path],
-    options: ProcessOptions,
-    configs: dict[Path, OctacamConfig],
+    dests: dict[Path, Path | None], options: ProcessOptions, batch: Batch
 ) -> None:
     """Remove each local recording `deletes_local` names once every file in
     it is accounted for at its destination (`unaccounted_files`), and nothing
-    failed to transcode, transfer or in a plugin's data step. A destination
-    that is the folder itself (or inside it, or around it) is never trusted.
-    A dry run lists what it would remove.
+    speaks against it (`Batch.keep`: a failure, a capture cut short, a new take).
+    A destination that is the folder itself (or inside it, or around it) is never
+    trusted. A dry run lists what it would remove.
     """
     for folder, dest in dests.items():
-        if dest is None or not deletes_local(folder, options, configs):
+        if dest is None or not deletes_local(folder, options, batch.configs):
             continue
         if _overlapping(folder, dest):
             reason = f"the destination {dest} is the recording itself"
-        elif folder in transcode_failed:
-            reason = "a file failed to transcode"
-        elif failed_by_folder.get(folder):
-            reason = f"{failed_by_folder[folder]} file(s) failed to transfer"
+        elif batch.recorded_again(folder) or folder in batch.keep:
+            reason = batch.keep[folder]
         elif missing := unaccounted_files(
-            folder, dest, verified_by_folder.get(folder, set())
+            folder, dest, batch.verified.get(folder, {}), options.dry_run
         ):
             shown = ", ".join(p.as_posix() for p in missing[:5])
             more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
             reason = f"{len(missing)} file(s) are not at {dest}: {shown}{more}"
+        elif batch.recorded_again(folder):  # comparing the rest can take a while
+            reason = batch.keep[folder]
         else:
             reason = None
         if reason is not None:
@@ -672,26 +834,37 @@ def delete_transferred(
                 log.info("Removed local %s (verified at %s)", folder, dest)
 
 
-# A recording's own captures: once its transcoded .mp4 is verified at the
-# destination, a capture is accounted for (the transfer never copies one).
-CAPTURE_SUFFIXES = (".mkv", ".raw")
-
-
-def unaccounted_files(folder: Path, dest: Path, verified: set[Path]) -> list[Path]:
-    """The files of *folder* (relative to it) a delete would lose: neither
-    verified at *dest* by this run's transfer (*verified*), nor a capture whose
-    transcoded `.mp4` is, nor already at the same place under *dest* with the
-    same content (a plugin's own copy). octacam's partial temps and a Mac's
-    `._` forks are not data.
+def unaccounted_files(
+    folder: Path,
+    dest: Path,
+    verified: dict[Path, tuple[int, int] | None],
+    dry_run: bool = False,
+) -> list[Path]:
+    """The files of *folder* (relative to it) a delete would lose. Accounted for
+    are those verified at *dest* by this run's transfer (*verified*, each with its
+    stamp from before the copy) and unchanged since; a capture whose transcoded
+    `.mp4` is (the transfer never copies captures); and any file with the same
+    content at the same place under *dest* (a plugin's own copy). octacam's partial
+    temps and a Mac's `._` forks are not data. A dry run compares no stamps: the
+    `.mp4`s and copies are not made yet.
     """
+
+    def there(path: Path) -> bool:
+        return path in verified and (dry_run or verified[path] == file_stamp(path))
+
     missing: list[Path] = []
     for path in sorted(p for p in folder.rglob("*") if p.is_file()):
         name = path.name
-        if path in verified or is_partial(path) or name.startswith("._"):
+        if there(path) or is_partial(path) or name.startswith("._"):
             continue
         if name == ".DS_Store":
             continue
-        if path.suffix in CAPTURE_SUFFIXES and path.with_suffix(".mp4") in verified:
+        video = path.with_suffix(".mp4")
+        if (
+            path.suffix in CAPTURE_SUFFIXES
+            and there(video)
+            and (dry_run or not is_stale(video, path))
+        ):
             continue
         rel = path.relative_to(folder)
         if not _same_content(path, dest / rel):
@@ -700,10 +873,13 @@ def unaccounted_files(folder: Path, dest: Path, verified: set[Path]) -> list[Pat
 
 
 def _same_content(path: Path, other: Path) -> bool:
+    """Whether the copy *other* holds the same bytes as *path* on its own disk or
+    server.
+    """
     try:
         if not other.is_file() or other.stat().st_size != path.stat().st_size:
             return False
-        return file_digest(other) == file_digest(path)
+        return file_digest(other, uncached=True) == file_digest(path)
     except OSError:
         return False
 
@@ -721,10 +897,6 @@ def _overlapping(folder: Path, dest: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
-def _start_of(summary: dict) -> object:
-    return summary.get("start_time_ns") or summary.get("start_time")
-
-
 def _other_recording(folder: Path, dest: Path) -> str | None:
     """Why *dest* holds a different recording than *folder* (its summary
     starts at another time), else None: the same recording, no recording
@@ -732,12 +904,11 @@ def _other_recording(folder: Path, dest: Path) -> str | None:
     """
     if _overlapping(folder, dest) or not recording_summary_path(dest).is_file():
         return None
-    mine, theirs = _read_summary(folder), _read_summary(dest)
-    start, other = _start_of(mine or {}), _start_of(theirs or {})
+    theirs = _summary_or_empty(dest)
+    start, other = start_time_ns(_summary_or_empty(folder)), start_time_ns(theirs)
     if start is None or other is None or start == other:
         return None
-    started = (theirs or {}).get("start_time") or other
-    return f"started {started}"
+    return f"started {theirs.get('start_time') or other}"
 
 
 def is_stale(output: Path, source: Path) -> bool:
@@ -751,6 +922,18 @@ def is_stale(output: Path, source: Path) -> bool:
         return output.stat().st_mtime_ns < source.stat().st_mtime_ns
     except OSError:
         return False
+
+
+def _left_over(video: Path, start_ns: int | None) -> bool:
+    """Whether *video* is from an earlier take in its folder: older than this
+    take's start (*start_ns*, if known), or than its own capture beside it.
+    """
+    try:
+        if start_ns is not None and video.stat().st_mtime_ns < start_ns:
+            return True
+    except OSError:
+        return False
+    return any(is_stale(video, video.with_suffix(s)) for s in CAPTURE_SUFFIXES)
 
 
 def config_for_recording(folder: Path, fallback: Path | None) -> OctacamConfig:
@@ -778,34 +961,39 @@ def transcode_jobs(paths: list[Path], recursive: bool) -> list[TranscodeJob]:
     A recording's summary (in either layout) supplies each camera's geometry;
     loose .mkv/.raw without one are transcoded with defaults and a warning. An
     `octacam_recording` folder named directly means its recording, and a
-    recursive walk never enters one.
+    recursive walk never enters one. A folder being recorded into has no jobs.
     """
     jobs: dict[Path, TranscodeJob] = {}
 
-    def add(job: TranscodeJob) -> None:
-        jobs.setdefault(job.input_path.resolve(), job)
+    def add(job: TranscodeJob | None) -> None:
+        if job is not None:
+            jobs.setdefault(job.input_path.resolve(), job)
 
     def handle_dir(directory: Path) -> None:
-        summary_path = recording_summary_path(directory)
-        if summary_path.exists():
-            data = _read_summary(directory)
-            if data is not None:
-                fps_target = data.get("fps_target")
-                interrupted = is_provisional(data)
-                for entry in data.get("cameras", []):
-                    name = entry.get("file")
-                    if not name:
-                        continue
-                    video = directory / name
-                    if not video.exists():
-                        log.warning("%s lists %s but it is missing", summary_path, name)
-                    elif job := _job_for(video, entry, fps_target, interrupted):
-                        add(job)
-                return
+        if _skip_running(directory):
+            return
+        summary = _summary_or_empty(directory)
+        if summary:
+            for entry in summary.get("cameras", []):
+                name = entry.get("file")
+                if not name:
+                    continue
+                video = directory / name
+                if video.exists():
+                    add(_job_for(video, entry, summary))
+                elif _finished_output(video, summary):  # its source was deleted
+                    add(_job_from_entry(video, entry, summary))
+                else:
+                    log.warning(
+                        "%s lists %s but it is missing",
+                        recording_summary_path(directory),
+                        name,
+                    )
+            return
         loose = sorted(
             p
             for p in directory.iterdir()
-            if p.suffix in (".mkv", ".raw") and not is_partial(p)
+            if p.suffix in CAPTURE_SUFFIXES and not is_partial(p)
         )
         if loose:
             log.warning(
@@ -826,26 +1014,12 @@ def transcode_jobs(paths: list[Path], recursive: bool) -> list[TranscodeJob]:
                 handle_dir(directory)
         elif is_partial(path):  # an orphan from a hard kill
             log.warning("Skipping orphaned partial transcode: %s", path)
-        else:
-            entry = None
-            fps_target = None
-            interrupted = False
-            if recording_summary_path(path.parent).exists():
-                data = _read_summary(path.parent)
-                if data is not None:
-                    fps_target = data.get("fps_target")
-                    interrupted = is_provisional(data)
-                    entry = next(
-                        (
-                            e
-                            for e in data.get("cameras", [])
-                            if e.get("file") == path.name
-                        ),
-                        None,
-                    )
+        elif not _skip_running(path.parent):
+            summary = _summary_or_empty(path.parent)
+            entries = summary.get("cameras", [])
+            entry = next((e for e in entries if e.get("file") == path.name), None)
             if entry is not None:
-                if job := _job_for(path, entry, fps_target, interrupted):
-                    add(job)
+                add(_job_for(path, entry, summary))
             else:
                 log.warning(
                     "No %s entry for %s; transcoding with defaults",
@@ -857,21 +1031,49 @@ def transcode_jobs(paths: list[Path], recursive: bool) -> list[TranscodeJob]:
     return list(jobs.values())
 
 
+def _skip_running(folder: Path) -> bool:
+    """Whether a take is being recorded into *folder*, said in a warning."""
+    running = being_recorded(folder)
+    if running:
+        log.warning(
+            "Skipping %s: it is being recorded right now. Process it once the "
+            "recording has ended",
+            folder,
+        )
+    return running
+
+
+def _finished_output(video: Path, summary: dict) -> bool:
+    """Whether the missing capture *video* was transcoded before it went."""
+    output = video.with_suffix(".mp4")
+    return output.exists() and not _left_over(output, start_time_ns(summary))
+
+
 def find_recording_dirs(roots: list[Path], recursive: bool) -> list[Path]:
     """The recordings (either layout) at *roots*, or under them when
-    *recursive*, deduped (see `find_recordings`).
+    *recursive*, deduped (see `find_recordings`), but those being recorded.
 
     A root that is not a recording is warned about and skipped, so a stray
     folder never aborts the batch; if nothing is left and recordings lie
     beneath, it exits suggesting `-r`.
     """
-    result = find_recordings(roots, recursive)
-    saw_nested = False
+    found = find_recordings(roots, recursive)
     for root in roots:
         folder = recording_folder(root)
         if folder != root:
             log.info("%s is part of the recording in %s", root, folder)
-        if recursive or is_recording_dir(folder):
+    if not recursive:
+        _hint_recursive([recording_folder(root) for root in roots], exit_=not found)
+    return [folder for folder in found if not _skip_running(folder)]
+
+
+def _hint_recursive(folders: list[Path], *, exit_: bool) -> None:
+    """Warn about each of *folders* that is not a recording, and how many lie
+    beneath it. With *exit_* (there is nothing else to do) exits when some do.
+    """
+    saw_nested = False
+    for folder in folders:
+        if is_recording_dir(folder):
             continue
         nested = find_recordings([folder], recursive=True)
         if nested:
@@ -888,29 +1090,24 @@ def find_recording_dirs(roots: list[Path], recursive: bool) -> list[Path]:
                 folder,
                 RECORDING_SUMMARY_FILENAME,
             )
-
-    if not recursive and not result and saw_nested:
+    if exit_ and saw_nested:
         sys.exit(
             "No recording directory given directly \N{EM DASH} re-run with "
-            "-r/--recursive "
-            "to copy the recordings found beneath the path(s) above."
+            "-r/--recursive to process the recordings found beneath the path(s) above."
         )
-    return result
 
 
-def _job_for(
-    video: Path, entry: dict, fps_target: float | None, interrupted: bool
-) -> TranscodeJob | None:
-    """The transcode of one camera's video from its summary entry, or None for
+def _job_for(video: Path, entry: dict, summary: dict) -> TranscodeJob | None:
+    """The transcode of one camera's video from its *summary* entry, or None for
     a video that holds no frame.
 
-    A take octacam died during (`interrupted`: its provisional summary counts
-    no frame) keeps what reached the disk: a raw file is sized by its bytes,
-    and an encoded one is kept when it decodes a frame.
+    A take octacam died during (its provisional summary counts no frame) keeps
+    what reached the disk: a raw file is sized by its bytes, and an encoded one is
+    kept when it decodes a frame.
     """
     if entry.get("frames") != 0:
-        return _job_from_entry(video, entry, fps_target)
-    if interrupted and (
+        return _job_from_entry(video, entry, summary)
+    if is_provisional(summary) and (
         video.stat().st_size > 0 if video.suffix == ".raw" else _decodes_a_frame(video)
     ):
         log.warning(
@@ -918,7 +1115,7 @@ def _job_for(
             "one), so its frames are uncounted; transcoding what is on disk",
             video,
         )
-        return _job_from_entry(video, {**entry, "frames": None}, fps_target)
+        return _job_from_entry(video, {**entry, "frames": None}, summary)
     _warn_zero_frames(video)
     return None
 
@@ -939,15 +1136,16 @@ def _decodes_a_frame(video: Path) -> bool:
     return result.returncode == 0
 
 
-def _job_from_entry(video: Path, entry: dict, fps_target: float | None) -> TranscodeJob:
+def _job_from_entry(video: Path, entry: dict, summary: dict) -> TranscodeJob:
     frames = entry.get("frames")
     return TranscodeJob(
         input_path=video,
         frames=frames if isinstance(frames, int) else None,
         width=entry.get("width"),
         height=entry.get("height"),
-        fps=entry.get("fps") or fps_target,
+        fps=entry.get("fps") or summary.get("fps_target"),
         pixel_format=entry.get("pixel_format") or "Mono8",
+        cut_short=_cut_short(summary, entry),
     )
 
 
@@ -956,6 +1154,22 @@ def _warn_zero_frames(video: Path) -> None:
     log.warning(
         "Skipping %s: recording captured 0 frames (empty header-only file)", video
     )
+
+
+def _cut_short(summary: dict, entry: dict) -> bool:
+    """Whether the capture of *summary*'s camera *entry* ends before its take did:
+    octacam died, or its writer.
+    """
+    return bool(is_provisional(summary) or entry.get("writer_failed"))
+
+
+def _summary_or_empty(folder: Path) -> dict:
+    """*folder*'s summary, or {} when it has none (a loose video) or is
+    unreadable.
+    """
+    if not recording_summary_path(folder).is_file():
+        return {}
+    return _read_summary(folder) or {}
 
 
 def _read_summary(folder: Path) -> dict | None:
@@ -967,10 +1181,18 @@ def _read_summary(folder: Path) -> dict | None:
         return None
 
 
-def _delete_source(source: Path) -> None:
+def _delete_source(job: TranscodeJob) -> None:
     """Delete a source video that has transcoded: only that file goes (never the
-    recording's metadata), and a failure is only logged.
+    recording's metadata), and a failure is only logged. A capture cut short
+    stays: ffmpeg may not have read all of it.
     """
+    source = job.input_path
+    if job.cut_short:
+        log.warning(
+            "Keeping %s: it was cut short. Check its .mp4, then delete it by hand",
+            source,
+        )
+        return
     try:
         source.unlink(missing_ok=True)
     except OSError as e:

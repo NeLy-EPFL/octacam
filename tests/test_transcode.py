@@ -2,10 +2,12 @@
 
 import json
 import os
+import signal
 import subprocess
 
 import numpy as np
 import pytest
+from helpers import wait_until
 from typer.testing import CliRunner
 
 from octacam.cli import app
@@ -531,7 +533,9 @@ def test_progress_bar_indeterminate_after_determinate(tmp_path):
     indeterminate = bar.file(2, tmp_path / "b.mkv")
     indeterminate(TranscodeProgress(30, 10.0, 3.0, 1.0, total_frames=None, done=False))
     assert bar._progress.tasks[-1].total is None  # not the stale 100
-    assert len(bar._progress.tasks) == 1  # only one bar is kept visible
+    # Both files are encoding: each keeps its bar until it is done.
+    bar.done(1)
+    assert [t.description for t in bar._progress.tasks] == ["[2/2] b.mkv"]
 
 
 def test_progress_bar_snaps_to_full_when_total_overshoots(tmp_path):
@@ -924,35 +928,47 @@ def test_process_cli_octacam_progress_style_is_default(tmp_path):
     assert str(tmp_path / "cam0.mp4") in result.output  # result path on stdout
 
 
-def test_process_cli_keyboardinterrupt_stops_gracefully(tmp_path, monkeypatch):
-    # Ctrl-C mid-batch through the REAL transcode_file/atomic_output path: stop
-    # cleanly with the SIGINT exit code, keep the finished file's renamed output,
-    # and leave the interrupted file with neither a final nor a temp artifact.
-    from octacam import transcode
-
-    frame = _frame(16, 12)
-    _write_raw(tmp_path / "a.raw", frame)
-    _write_raw(tmp_path / "b.raw", frame)
-    _summary(
-        tmp_path,
-        [_camera_entry("a.raw", frame), _camera_entry("b.raw", frame)],
+def _fake_ffmpeg(tmp_path, monkeypatch):
+    """An `ffmpeg` that finishes `a.*` at once and hangs on any other input."""
+    exe = tmp_path / "ffmpeg.sh"
+    exe.write_text(
+        "#!/bin/sh\n"
+        'for out; do :; done; : > "$out"\n'
+        'case "$*" in *a.raw*) echo frame=1; echo progress=end; exit 0;; esac\n'
+        "exec sleep 60\n"
     )
-    calls: list = []
+    exe.chmod(0o755)
+    monkeypatch.setattr("octacam.transcode.find_ffmpeg", lambda **_: str(exe))
 
-    def fake_run_ffmpeg(args, src, **kwargs):
-        calls.append(src)
-        open(args[-1], "wb").close()  # ffmpeg writes the temp output...
-        if len(calls) == 2:
-            raise KeyboardInterrupt  # ...then Ctrl-C lands during the 2nd file
 
-    monkeypatch.setattr(transcode, "run_ffmpeg", fake_run_ffmpeg)
-    result = _run(str(tmp_path), "--no-grid", "--no-transfer")
+def test_process_cli_keyboardinterrupt_stops_gracefully(tmp_path, monkeypatch):
+    # Ctrl-C with two encodes running: both end at once, with neither a final nor a
+    # temp file, no further one starts, and the finished one stays.
+    from octacam import process, transcode
+
+    folder, frame = tmp_path / "rec", _frame(16, 12)
+    folder.mkdir()
+    names = ["a", "b", "c", "d"]
+    for name in names:
+        _write_raw(folder / f"{name}.raw", frame)
+    _summary(folder, [_camera_entry(f"{n}.raw", frame) for n in names])
+    _fake_ffmpeg(tmp_path, monkeypatch)
+
+    class Pool(process.ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            future = super().submit(*args, **kwargs)
+            if args[1].name == "c.raw":  # as it starts, before the run knows of it
+                wait_until(lambda: len(transcode._running) == 2)
+                signal.raise_signal(signal.SIGINT)
+            return future
+
+    monkeypatch.setattr(process, "ThreadPoolExecutor", Pool)
+    result = _run(str(folder), "--no-grid", "--no-transfer")
     assert result.exit_code == 130, result.output  # 128 + SIGINT
-    assert len(calls) == 2  # stopped at the interrupted file, no further jobs
-    assert (tmp_path / "a.mp4").exists()  # finished output renamed into place
-    assert not (tmp_path / "b.mp4").exists()  # interrupted output absent
-    # the interrupted encode's temp is discarded, not orphaned
-    assert not any(is_partial(p) for p in tmp_path.iterdir())
+    assert not transcode._running
+    assert sorted(p.name for p in folder.glob("*")) == sorted(
+        ["a.mp4", "recording_summary.json", *(f"{n}.raw" for n in names)]
+    )
 
 
 def test_raw_output_interrupt_cleans_temp(tmp_path, monkeypatch):

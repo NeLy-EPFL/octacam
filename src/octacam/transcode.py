@@ -29,7 +29,7 @@ from octacam.ffmpeg import (
     rawvideo_input_args,
     split_opts,
 )
-from octacam.files import flock_held, partial_glob, partial_path
+from octacam.files import file_stamp, flock_held, partial_glob, partial_path
 
 log = logging.getLogger("octacam")
 
@@ -124,7 +124,7 @@ def transcode_file(
     # Built before the temp exists: no ffmpeg or bad quoting leaves the folder alone.
     exe = find_ffmpeg(require_encoder=nvenc_encoder(ffmpeg_params))
     cmd = [exe, *input_args, *output_args(ffmpeg_params, frame_size)]
-    before, start = _stamp(src), time.monotonic()
+    before, start = file_stamp(src), time.monotonic()
     with atomic_output(output) as tmp:
         encoded = run_ffmpeg(
             [*cmd, "-y", str(tmp)],
@@ -135,7 +135,7 @@ def transcode_file(
             lenient=cut_short,
             raw_output=raw_output,
         )
-        if _stamp(src) != before:
+        if file_stamp(src) != before:
             raise RuntimeError(
                 "it changed while it was transcoded (is it still being recorded?)"
             )
@@ -148,15 +148,6 @@ def transcode_file(
         (encoded or 0) / max(took, 1e-3),
     )
     return output
-
-
-def _stamp(path: Path) -> tuple[int, int] | None:
-    """*path*'s size and mtime: whether anybody wrote it since."""
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    return stat.st_size, stat.st_mtime_ns
 
 
 def _keeps_frame_count(ffmpeg_params: str) -> bool:

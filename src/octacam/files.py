@@ -84,6 +84,17 @@ def is_partial(path: Path) -> bool:
     return PARTIAL_INFIX in path.name
 
 
+def file_stamp(path: Path) -> tuple[int, int] | None:
+    """*path*'s size and mtime, None when it is gone: the same twice means that
+    nobody wrote it in between.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
 def flock_held(path: Path, mode: str = "r") -> bool | None:
     """Whether another process holds an exclusive flock on *path*: True, False
     (the probe's own lock is released at once), or None when the filesystem
