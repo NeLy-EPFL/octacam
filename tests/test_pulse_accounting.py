@@ -1167,6 +1167,7 @@ class EndingSource(Plugin):
         self.count = count
         self.generates_trigger = managed
         self.report = report
+        self.outlived_a_stale_finish = False
         self._thread = None
 
     def take_ceiling_s(self, params):
@@ -1189,9 +1190,11 @@ class EndingSource(Plugin):
             time.sleep(0.3)  # an external source does not wait for octacam
         self._pulse(self.count)
         time.sleep(0.2)
-        # A stale take's id ends nothing.
-        self.controller.finish_recording(self.name, take_id=take_id + 1)
-        assert self.controller.recording_active
+        # A stale take's id ends nothing. (The monitor thread ends a take it is told
+        # to end within its next poll.)
+        self.controller.finish_recording(self.name, take_id=take_id - 1)
+        time.sleep(0.5)
+        self.outlived_a_stale_finish = self.controller.recording_active
         self.controller.finish_recording(
             self.name, pulses=self.count if self.report else None, take_id=take_id
         )
@@ -1214,6 +1217,7 @@ def _record_ended(system, tmp_path, source, trigger_source):
         duration_s=30.0,
     )
     assert summary["completed"] is True and summary["ended_by"] == "board"
+    assert source.outlived_a_stale_finish
     return summary
 
 

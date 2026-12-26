@@ -288,6 +288,17 @@ def test_check_sync_flags_frames_the_writer_skipped():
     assert summary["sync"]["ok"] is False
 
 
+def test_check_sync_flags_a_camera_on_a_clock_of_its_own():
+    cams = [
+        _sync_camera("f0", 12_700_000),
+        _sync_camera("f1", 12_600_000, clock_mismatch=True),
+    ]
+    sync = _check(cams, {"f0": GS3, "f1": GS3})
+    assert not sync["ok"]
+    (warning,) = sync["warnings"]
+    assert "f1" in warning and "free-running" in warning
+
+
 def test_check_sync_flags_a_recording_camera_with_no_frame():
     cams = [_sync_camera("f0", 12_700_000), _sync_camera("f1", 0, frames=0)]
     sync = _check(cams, {"f0": GS3, "f1": GS3})

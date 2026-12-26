@@ -21,6 +21,7 @@ from octacam.config import RecordingSettings
 from octacam.controller import RecordingController
 from octacam.plugins.base import PluginManager
 from octacam.pulses import PulseClock
+from octacam.recording_format import is_provisional
 from octacam.take import Take, check_sync
 from octacam.writer import AsyncFrameWriter
 
@@ -316,3 +317,18 @@ def test_one_unplugged_camera_does_not_end_the_preview(fake_system):
     broken.set_trigger_source = unplugged
     with pytest.raises(BackendError, match="camera FAKE-1 does not respond"):
         fake_system.set_trigger_source(True)
+
+
+def test_a_running_take_has_a_provisional_summary(fake_system, tmp_path):
+    # What stays when octacam dies in the middle: `process` and `check` go by it.
+    seen = []
+
+    def during(_controller):
+        path = tmp_path / "rec" / "001" / INFO_DIR / "recording_summary.json"
+        seen.append(json.loads(path.read_text()))
+
+    _folder, summary, _check, _errors = _record(
+        fake_system, tmp_path, Board(fake_system, 50), during
+    )
+    assert is_provisional(seen[0])
+    assert not is_provisional(summary)
