@@ -1674,6 +1674,14 @@ def test_progress_bar_shows_one_task_per_file_copy_and_verify():
 # --- config: the interactive first-run wizard -------------------------------
 
 
+def _answers(*lines: str) -> str:
+    return "\n".join(lines) + "\n"
+
+
+# No camera names, no board, the eight [record] defaults, no transfer.
+WIZARD_DEFAULTS = _answers("n", "n", *[""] * 8, "n")
+
+
 def test_config_help_documents_scaffolding():
     result = runner.invoke(app, ["config", "-h"])
     assert result.exit_code == 0
@@ -1734,7 +1742,7 @@ def test_config_wizard_auto_detects_across_backends_without_backend_prompt(
         lambda name: [("BAS-1", "acA1300"), ("FLIR-1", None)],
     )
     target = tmp_path / "mixed-rig"
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn" + "\n"
+    inputs = WIZARD_DEFAULTS
     result = runner.invoke(
         app, ["config", str(target), "--no-snapshot-params"], input=inputs
     )
@@ -1753,9 +1761,12 @@ def test_config_wizard_writes_roundtrippable_config(tmp_path):
     from octacam.config import load_config_dir
 
     target = tmp_path / "rig1"
-    inputs = (
-        "y\ncam_a\ncam_b\ny\n\n\n\n\n\n/data/rig1\n%y%m%d/001\n\ny\n/mnt/nas\n\nn"
-        + "\n"
+    inputs = _answers(
+        *("y", "cam_a", "cam_b", "y"),  # camera names, a grid
+        "n",  # no board
+        *("", "", "", "", ""),  # fps, duration, unit, trigger, preview trigger
+        *("/data/rig1", "%y%m%d/001", ""),  # folders, save method
+        *("y", "/mnt/nas", ""),  # transfer, checksum
     )
     result = runner.invoke(
         app, ["config", str(target), "--backend", "fake"], input=inputs
@@ -1794,7 +1805,7 @@ def test_config_wizard_no_snapshot_params_skips_parameter_files(tmp_path):
     # --no-snapshot-params keeps the wizard enumeration-only: it writes the
     # config but never opens a camera, so no per-camera parameter file appears.
     target = tmp_path / "rig-noparams"
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn" + "\n"
+    inputs = WIZARD_DEFAULTS
     result = runner.invoke(
         app,
         ["config", str(target), "--backend", "fake", "--no-snapshot-params"],
@@ -1815,7 +1826,7 @@ def test_config_wizard_skips_params_when_cameras_busy(tmp_path, monkeypatch):
 
     monkeypatch.setattr("octacam.cameras.system.CameraSystem", busy)
     target = tmp_path / "rig-busy"
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn" + "\n"
+    inputs = WIZARD_DEFAULTS
     result = runner.invoke(
         app, ["config", str(target), "--backend", "fake"], input=inputs
     )
@@ -1825,45 +1836,58 @@ def test_config_wizard_skips_params_when_cameras_busy(tmp_path, monkeypatch):
     assert "Skipping sensor parameters" in result.output
 
 
+def test_config_wizard_defaults_give_each_take_a_folder_of_its_own(tmp_path):
+    # The schema's own defaults would put every take in the start folder itself.
+    from octacam.config import load_config_dir
+
+    target = tmp_path / "rig"
+    args = ["config", str(target), "--backend", "fake", "--no-snapshot-params"]
+    result = runner.invoke(app, args, input=WIZARD_DEFAULTS)
+    assert result.exit_code == 0, result.output
+    record = load_config_dir(target).record
+    assert record.directory == "~/octacam-data"
+    assert record.relative_directory == "%y%m%d/Fly1/001"
+    assert record.trigger_source == "software"
+
+
+def test_config_wizard_suggests_the_managed_trigger_for_a_trigger_board(
+    tmp_path, monkeypatch
+):
+    from octacam.cli import wizard
+    from octacam.config import load_config_dir
+
+    monkeypatch.setattr(wizard, "_detect_serial_ports", lambda console: [])
+    target = tmp_path / "rig"
+    args = ["config", str(target), "--backend", "fake", "--no-snapshot-params"]
+    answers = _answers("n", "y", "triggerbox", "/dev/ttyACM0", *[""] * 8, "n")
+    result = runner.invoke(app, args, input=answers)
+    assert result.exit_code == 0, result.output
+    config = load_config_dir(target)
+    assert [p.name for p in config.plugins] == ["triggerbox"]
+    assert config.record.trigger_source == "managed"
+
+
 def test_config_wizard_prompts_for_directory_when_omitted(tmp_path):
-    # With no CONFIG_DIR argument the wizard asks for one at the end.
+    # With no CONFIG_DIR argument the wizard asks for one, first.
     target = tmp_path / "prompted"
-    inputs = (
-        "\n".join(
-            [
-                "n",  # name cameras? no (leaves the grid unoffered)
-                "",  # fps
-                "",  # duration
-                "",  # unit
-                "",  # trigger
-                "",  # preview trigger
-                "",  # directory
-                "",  # relative directory
-                "",  # save method
-                "n",  # transfer? no
-                "n",  # enable a serial/trigger plugin? no
-                str(target),  # config directory to create
-            ]
-        )
-        + "\n"
-    )
+    inputs = _answers(str(target)) + WIZARD_DEFAULTS
     result = runner.invoke(app, ["config", "--backend", "fake"], input=inputs)
     assert result.exit_code == 0, result.output
     assert (target / "octacam_config.toml").exists()
 
 
 def test_config_wizard_aborts_without_overwriting(tmp_path):
-    # An existing config is never clobbered without consent: declining the
-    # overwrite prompt exits nonzero and leaves the file byte-for-byte intact.
+    # An existing config is never clobbered without consent, and a "no" comes before
+    # the other questions, not after all of them were answered.
     target = tmp_path / "existing"
     target.mkdir()
     sentinel = "# do not touch\n"
     (target / "octacam_config.toml").write_text(sentinel)
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn\nn" + "\n"
     result = runner.invoke(
-        app, ["config", str(target), "--backend", "fake"], input=inputs
+        app, ["config", str(target), "--backend", "fake"], input="n\n"
     )
     assert result.exit_code == 1
+    assert "Frame rate" not in result.output
     assert (target / "octacam_config.toml").read_text() == sentinel
 
 
@@ -1873,7 +1897,7 @@ def test_config_wizard_force_overwrites(tmp_path):
     target = tmp_path / "existing"
     target.mkdir()
     (target / "octacam_config.toml").write_text("# stale\n")
-    inputs = "n\n\n\n\n\n\n\n\n\nn\nn" + "\n"
+    inputs = WIZARD_DEFAULTS
     result = runner.invoke(
         app, ["config", str(target), "--backend", "fake", "--force"], input=inputs
     )
@@ -2649,7 +2673,8 @@ def test_record_closes_the_cameras_when_it_exits_before_recording(
         + "".join(f'[[cameras]]\nserial_number = "{s}"\n' for s in serials)
     )
     save_dir = tmp_path / "take"
-    save_dir.mkdir()  # exists, so an interactive run asks before overwriting it
+    save_dir.mkdir()
+    (save_dir / "a.mkv").touch()  # so an interactive run asks before overwriting it
     closed = []
     close = CameraSystem.close
     monkeypatch.setattr(
