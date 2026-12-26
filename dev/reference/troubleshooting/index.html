@@ -1009,11 +1009,12 @@ session's <strong>hard</strong> limit is still too low, raise it:</p>
 <li>Make sure the usbfs memory is bumped too:</li>
 </ul>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>cat<span class="w"> </span>/sys/module/usbcore/parameters/usbfs_memory_mb<span class="w">    </span><span class="c1"># want 1000</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="c1"># set usbcore.usbfs_memory_mb=1000 on the kernel command line</span>
 </code></pre></div>
+<p><a href="../../installation/#prepare-the-machine-once">Prepare the machine</a> says how to raise it.</p>
 <h2 id="another-octacam-instance-is-already-running-for-this-config">"Another octacam instance is already running for this config"<a class="headerlink" href="#another-octacam-instance-is-already-running-for-this-config" title="Permanent link">&para;</a></h2>
 <p>Only one octacam can own a rig's cameras at a time. Open the running instance's
-GUI in your browser, or stop it first. This guard is keyed on the config
+GUI in your browser, or stop it first (its shut-down button, or <code>kill &lt;pid&gt;</code>; both end a
+running take cleanly). This guard is keyed on the config
 directory, not the port — relaunching the same rig on a different <code>--port</code> is
 still refused. Two different configs can run at once.</p>
 <h2 id="could-not-open-the-cameras">"Could not open the cameras"<a class="headerlink" href="#could-not-open-the-cameras" title="Permanent link">&para;</a></h2>
@@ -1030,8 +1031,7 @@ or pick one:</p>
 <h2 id="flir-pyspin-missing">FLIR: PySpin missing<a class="headerlink" href="#flir-pyspin-missing" title="Permanent link">&para;</a></h2>
 <p>If a config pins <code>backend = "flir"</code> without PySpin installed, octacam exits with a
 clear message. The FLIR vendor tier needs the Spinnaker SDK and its PySpin wheel
-(Spinnaker 4.4 ships PySpin wheels for cp310–cp314 — install the one matching your
-interpreter) — see
+(the cp314 one, which Spinnaker 4.4 brings) — see
 <a href="../../guide/backends/#tier-1-flir-teledyne-spinnaker-pyspin">Tier 1 — FLIR / Teledyne</a>.
 When PySpin is not installed, the default <code>auto</code> cascade instead drives FLIR
 cameras through the <code>spinnaker</code> C-API tier (or the pycameleon floor), so no pin is
@@ -1078,7 +1078,7 @@ everywhere. To view an old <code>.mkv</code> directly, turn off hardware decodin
 Disable</em>).</p>
 <h2 id="colour-looks-wrong-after-transcoding">Colour looks wrong after transcoding<a class="headerlink" href="#colour-looks-wrong-after-transcoding" title="Permanent link">&para;</a></h2>
 <p>octacam resolves an ffmpeg binary (bundled <code>imageio-ffmpeg</code> by default), and
-colour-range flags can differ between ffmpeg versions. <code>octacam doctor</code> reports
+color-range flags can differ between ffmpeg versions. <code>octacam doctor</code> reports
 which ffmpeg is in use and whether a different system ffmpeg is on <code>PATH</code>. To
 force a specific binary, set <code>OCTACAM_FFMPEG=/path/to/ffmpeg</code>.</p>
 <h2 id="still-stuck">Still stuck?<a class="headerlink" href="#still-stuck" title="Permanent link">&para;</a></h2>

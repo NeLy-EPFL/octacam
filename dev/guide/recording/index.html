@@ -1014,6 +1014,14 @@ options override only the day-to-day values:</p>
 <td>Save directory, overriding the templated location.</td>
 </tr>
 <tr>
+<td><code>--user</code>, <code>-u</code></td>
+<td>Whose recording it is: <a href="../configuration/#users">their</a> transfer destination and plugin folders. Default: the last user on this machine.</td>
+</tr>
+<tr>
+<td><code>--force</code>, <code>-F</code></td>
+<td>Overwrite a take in the save directory, and record with cameras missing, without asking.</td>
+</tr>
+<tr>
 <td><code>--yes</code>, <code>-y</code></td>
 <td>Before recording, reflash without asking a serial plugin's board that runs an old build of its firmware (a blank or foreign board is only warned about; use <code>octacam flash</code>).</td>
 </tr>
@@ -1037,6 +1045,14 @@ options override only the day-to-day values:</p>
 </table>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>octacam<span class="w"> </span>record<span class="w"> </span>configs/my_rig<span class="w"> </span>--fps<span class="w"> </span><span class="m">100</span><span class="w"> </span>--duration<span class="w"> </span><span class="m">10</span>
 </code></pre></div>
+<p>Each run takes the next free take number of the config's template (<code>001</code>, <code>002</code>, …),
+also past takes that <code>octacam process</code> has moved away. When the folder you name with
+<code>--out</code> already holds a take, or a camera is missing, octacam asks before it records.
+In a script there is nobody to ask, so it records nothing and exits with 1 unless you
+pass <code>--force</code>.</p>
+<p>Ctrl-C, or <code>kill</code>, ends the take early and writes its summary; give it a few seconds.
+Closing the terminal lets the take run to its end. A take that still waits for an external
+trigger ends with the terminal.</p>
 <h2 id="recording-outputs">Recording outputs<a class="headerlink" href="#recording-outputs" title="Permanent link">&para;</a></h2>
 <p>Each recording gets its own save directory. It shows just the videos; everything
 else the recording writes goes into an <code>octacam_recording/</code> subfolder:</p>
@@ -1067,6 +1083,11 @@ plus the session start wall-clock time, the recording settings, the trigger
 train the recording was counted against (<code>pulse_train</code>), whether the take
 <code>completed</code> (ran to its end rather than being stopped) and a cross-camera <code>sync</code>
 verdict with its warnings and informational <code>notes</code>.</p>
+<p>octacam writes a provisional summary (<code>provisional: true</code>, no frames counted)
+when a take starts and replaces it when the take ends. If octacam dies during
+the take (a crash, a hard kill, a power cut), that provisional summary is what
+stays: <code>octacam check</code> reports the recording as interrupted, and <code>octacam
+process</code> still transcodes the frames that reached the disk.</p>
 <h3 id="frame-alignment-and-missed-trigger-pulses">Frame alignment and missed trigger pulses<a class="headerlink" href="#frame-alignment-and-missed-trigger-pulses" title="Permanent link">&para;</a></h3>
 <p>A camera that misses a trigger pulse delivers no frame for it, and nothing in
 its frame stream says so — the next frame just arrives one period late. Counting
@@ -1088,8 +1109,9 @@ pulses), from the trigger's sequence number on the software trigger.</p>
   <code>pulse_index</code> in the timestamps is the frame-to-pulse map. Lower the fps or
   resolution, use a faster encoder, or raise <code>record.writer_queue_size</code>.</li>
 <li>The recording <strong>stops on the train's pulse count</strong>: every camera ends on the
-  train's last pulse (a camera that missed the last pulses is padded to it), not
-  on its own frame count.</li>
+  train's last pulse, not on its own frame count. A camera that missed at most the
+  last 10 pulses, or the last second, is padded to it. One that stopped earlier keeps
+  its shorter video, and the take is not in sync.</li>
 <li>Before the train, the cameras are <strong>primed</strong> with a few sacrificial pulses,
   camera lines only, lights dark, whose frames are discarded. A FLIR
   Grasshopper3 ignores the first two triggers after its acquisition starts; without
@@ -1218,8 +1240,9 @@ from the recorder's own accounting: per frame from <code>timestamps.npz</code> w
 saved, otherwise from the summary's per-camera counts, which are authoritative.
 The recorder's own <code>sync</code> verdict counts: a failed one is a problem. Unequal frame
 counts are only a warning when the take was aborted or stopped before its train
-ended (<code>completed</code> false). A folder whose summary or timestamps cannot be read is
-reported as <em>unreadable</em> and fails the check.</p>
+ended (<code>completed</code> false). An <code>.mp4</code> with another number of frames than its take is a
+problem too. An interrupted take (above) fails the check, as does a
+folder whose summary or timestamps cannot be read (reported as <em>unreadable</em>).</p>
 <p>Recordings made before octacam counted pulses (summary <code>schema_version</code> &lt; 4)
 are checked by re-deriving the pulse of every frame from <code>timestamps.npz</code> —
 without it there is nothing to check, and a camera whose timestamps are host
@@ -1262,8 +1285,8 @@ directory and launch from it. The copy on your storage works too, since
 </code></pre></div>
 <p>(For an older recording with its files flat beside the videos, drop the
 <code>octacam_recording/</code> from the source path.)</p>
-<p>New recordings go to the templated save directory, with today's date and a fresh
-trial number. You can also run <code>octacam gui &lt;recording folder&gt;</code> directly: octacam
+<p>New recordings go to the templated save directory, with today's date and the next free
+take number. You can also run <code>octacam gui &lt;recording folder&gt;</code> directly: octacam
 finds the config in its <code>octacam_recording/</code> subfolder (or, for an older
 recording, in the folder itself), but a GUI <em>Save…</em> would then write into that
 recording.</p>

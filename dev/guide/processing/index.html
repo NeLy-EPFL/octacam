@@ -974,6 +974,7 @@ that snapshot. Point it at recording folders — the folders holding the videos 
 (or, with <code>-r</code>, parent directories) and it does the rest. The snapshot and
 summary live in each recording's <code>octacam_recording/</code> subfolder; older recordings
 that keep them flat beside the videos are processed just the same.</p>
+<p>A folder that is being recorded into is skipped with a warning, whoever records it; process it once the recording has ended.</p>
 <h2 id="the-three-steps">The three steps<a class="headerlink" href="#the-three-steps" title="Permanent link">&para;</a></h2>
 <p><code>process</code> runs three steps; skip any of them:</p>
 <table>
@@ -1009,6 +1010,53 @@ after the transfer, slow renders at the very end.</p>
 <p>Transcode and transfer run by default. The grid step only does something for a
 rig whose config asks for one, so <code>--no-transcode --no-transfer</code> regenerates just
 the grids after a layout change, and <code>--no-grid</code> skips even the configured ones.</p>
+<p>One bad recording never stops the others. <code>process</code> finishes what it can, then exits with an error that counts what is left:</p>
+<table>
+<thead>
+<tr>
+<th>Message</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>file(s) failed to transcode</code></td>
+<td>The log says why. The capture is kept and no <code>.mp4</code> is written: <code>ffmpeg could not read all of ...</code> means that it is damaged. To keep what can still be read, convert it by hand (<code>ffmpeg -i camera_LF.mkv -fps_mode passthrough camera_LF.mp4</code>) and run <code>process</code> again: it uses that <code>.mp4</code> and keeps the capture until you delete it.</td>
+</tr>
+<tr>
+<td><code>video(s) that lack frames</code></td>
+<td>An <code>.mp4</code> has fewer or more frames than the take (made by hand, or by octacam 0.3.3 or older, which did not count). It is used, and the capture stays. <code>--force</code> transcodes it again.</td>
+</tr>
+<tr>
+<td><code>video(s) missing</code></td>
+<td>The summary lists a capture that is gone, and there is no <code>.mp4</code> of it.</td>
+</tr>
+<tr>
+<td><code>file(s) failed to transfer</code></td>
+<td>Check that the share is mounted and has space, then run it again.</td>
+</tr>
+<tr>
+<td><code>grid(s) failed</code></td>
+<td>The log says why; the videos are fine.</td>
+</tr>
+<tr>
+<td><code>recording(s) with an unreadable config</code></td>
+<td>Fix the <code>octacam_config.toml</code> in the recording's <code>octacam_recording/</code> folder, then run it again.</td>
+</tr>
+<tr>
+<td><code>video(s) of an earlier take refused</code></td>
+<td>An <code>.mp4</code> is older than the take in its folder: run it without <code>--no-transcode</code>. If its capture is gone, look at it before you delete it: a computer whose clock was wrong gives the same message.</td>
+</tr>
+<tr>
+<td><code>local recording(s) not removed</code></td>
+<td>The copy is complete, but the local folder could not be deleted: the log says why.</td>
+</tr>
+<tr>
+<td><code>recording(s) replaced by a new take</code></td>
+<td>Somebody recorded into the folder during the run: process it again.</td>
+</tr>
+</tbody>
+</table>
 <p>Other options:</p>
 <table>
 <thead>
@@ -1058,6 +1106,8 @@ the same folder (it is older than the video it was made from), which is redone
 with a warning instead of being transferred as this recording's. Pass
 <code>--delete-source</code>/<code>-d</code> to delete each source <code>.mkv</code>/<code>.raw</code> once it transcodes
 successfully.</p>
+<p>Two videos are transcoded at once, which finishes a multi-camera recording sooner than one at a time; <code>[transcode].jobs</code> in the rig's config sets another number (<code>1</code> on a small machine). ffmpeg runs at the lowest CPU priority, so other programs in the same terminal come first, and it stops altogether while octacam uses the cameras (see <a href="#running-in-the-background-detached">below</a>).</p>
+<p>An <code>.mp4</code> appears only when it holds every frame that the recording's summary counts and ffmpeg read the capture without an error. A capture that was cut short (octacam or the camera's video writer died during the take) is transcoded as far as it goes, and <code>process</code> never deletes it: check its <code>.mp4</code>, then delete it by hand.</p>
 <p>Progress is shown as an octacam-style bar (<code>[i/N] name</code>, percent, fps, speed,
 elapsed) reformatted live from ffmpeg's output. Use <code>--progress-style ffmpeg</code> to
 stream ffmpeg's own output verbatim instead.</p>
@@ -1108,7 +1158,8 @@ The raw capture files (<code>.mkv</code> / <code>.raw</code>) stay local.</p>
 <a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">checksum</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                      </span><span class="c1"># content-verify each copy (default)</span>
 </code></pre></div>
 <p>The destination is <code>transfer.directory</code> joined with the recording's
-<code>relative_directory</code> (resolved at record time and stored in the summary), so a
+<code>relative_directory</code> (resolved at record time and stored in the summary; date codes
+in <code>transfer.directory</code> mean the day of the recording, not of the transfer), so a
 recording made under <code>.../260620-wt/Fly1/001-bhv</code> lands at
 <code>&lt;transfer.directory&gt;/260620-wt/Fly1/001-bhv</code>, and distinct trials that share a
 name never collide.</p>
@@ -1120,18 +1171,21 @@ files already present (videos by size; the small metadata files by content,
 since an edited config is often the same size), so a killed copy simply
 resumes — at most the one in-progress file is redone. Set <code>checksum = false</code> for a faster size-only
 verify on trusted, fast links.</p>
-<p><strong>A destination holding another recording is never written over.</strong> When the destination folder already holds a recording that started at a different time (a take name reused, say after its first local copy was deleted), <code>process</code> leaves both alone, counts the folder as failed and names them; move one aside and re-run.</p>
-<p><strong>Deleting the local copy.</strong> With <code>delete_after_transfer = true</code> (or <code>--delete-after-transfer</code> for one run; <code>--no-delete-after-transfer</code> overrides the config), <code>process</code> removes each local recording folder once every file in it is accounted for at the destination: every copy is content-verified then, whatever <code>checksum</code> says, and files already there are compared by content, not size. The raw captures (<code>.mkv</code> / <code>.raw</code>) are never copied: each counts once its transcoded mp4 is verified there, so the capture is deleted with the folder. It runs after the grids, which are built from the local videos, and keeps the folder, naming the reason, when:</p>
+<p>What the check covers: octacam has the copy written out, then reads it back from the server, not from this computer's memory, and compares every byte. What it cannot cover: whether the server has put it on its disks yet or still holds it in its own memory, and anything that happens to the file later. For data you cannot record again, rely on the server's own backups as well.</p>
+<p><strong>A destination holding another recording is never written over.</strong> When the destination folder already holds a recording that started at a different time (a take name reused, say after its first local copy was deleted), or one of the two has no start time and a file in them differs, <code>process</code> leaves both alone, counts the folder as failed and names them; move one aside and re-run.</p>
+<p><strong>Deleting the local copy.</strong> With <code>delete_after_transfer = true</code> (or <code>--delete-after-transfer</code> for one run; <code>--no-delete-after-transfer</code> overrides the config), <code>process</code> removes each local recording folder once every file in it is accounted for at the destination: every copy is content-verified then, whatever <code>checksum</code> says, and files already there are compared by content, not size. The raw captures (<code>.mkv</code> / <code>.raw</code>) are never copied: each counts once its transcoded mp4 is verified there and has every frame of the take, so the capture is deleted with the folder. It runs after the grids, which are built from the local videos, and keeps the folder, naming the reason, when:</p>
 <ul>
-<li>a file failed to transcode or transfer, or the folder's plugin step failed;</li>
+<li>a file failed to transcode or transfer, a grid failed, or the folder's plugin step failed;</li>
+<li>a capture was cut short (octacam or a video writer died during the take);</li>
+<li>a new take was recorded into it, or a file in it changed after it was copied;</li>
 <li>any other file in it is not at the destination with the same content (a camera never transcoded, a note of your own, a plugin's pending record);</li>
 <li>the destination is the folder itself, as when processing a recording that already sits on the destination.</li>
 </ul>
 <p><code>--dry-run</code> lists what it would remove.</p>
 <h2 id="selecting-recordings-from-the-cache">Selecting recordings from the cache<a class="headerlink" href="#selecting-recordings-from-the-cache" title="Permanent link">&para;</a></h2>
-<p>Instead of typing paths, let octacam remember where it recorded. Every finished
+<p>Instead of typing paths, let octacam remember where it recorded. Every
 recording (from the GUI or <code>octacam record</code>) is noted in a small cache under
-<code>~/.cache/octacam</code> (override with <code>OCTACAM_CACHE_DIR</code>):</p>
+<code>~/.cache/octacam</code> (override with <code>OCTACAM_CACHE_DIR</code>) as it starts:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>octacam<span class="w"> </span>process<span class="w"> </span>--last<span class="w">          </span><span class="c1"># the most recent recording folder</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>octacam<span class="w"> </span>process<span class="w"> </span>--last<span class="w"> </span>session<span class="w">  </span><span class="c1"># every folder from the last GUI session</span>
 <a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>octacam<span class="w"> </span>process<span class="w"> </span>--all<span class="w">           </span><span class="c1"># every folder still in the cache</span>
@@ -1144,8 +1198,10 @@ recording (from the GUI or <code>octacam record</code>) is noted in a small cach
 <li>When a GUI session ends, octacam prints ready-to-run <code>--last session</code> and
   <code>--all</code> commands.</li>
 <li>Folders deleted between recording and processing are silently skipped.</li>
-<li>The cache prunes itself (entries older than 30 days are dropped on each
-  write), so it never grows without bound.</li>
+<li>A take that octacam died during is listed too, and <code>octacam gui</code> names it at the
+  next start until it is transcoded.</li>
+<li>The cache keeps 30 days. A folder that leaves it untranscoded is named in a
+  warning: from then on, <code>--all</code> no longer includes it.</li>
 </ul>
 <h2 id="the-one-command-end-of-day-workflow">The one-command end-of-day workflow<a class="headerlink" href="#the-one-command-end-of-day-workflow" title="Permanent link">&para;</a></h2>
 <p>Because each recording embeds its own config, the entire pipeline — transcode →
@@ -1175,12 +1231,13 @@ pipeline as a background job that survives disconnect (no <code>tmux</code> need
 <div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>octacam<span class="w"> </span><span class="nb">jobs</span><span class="w"> </span>list<span class="w">                   </span><span class="c1"># id, state, phase, progress, age</span>
 <a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>octacam<span class="w"> </span><span class="nb">jobs</span><span class="w"> </span>attach<span class="w">                 </span><span class="c1"># follow the most recent job's live log + bar</span>
 <a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>octacam<span class="w"> </span><span class="nb">jobs</span><span class="w"> </span>attach<span class="w"> </span>&lt;job-id&gt;<span class="w">        </span><span class="c1"># …or a specific one</span>
-<a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>octacam<span class="w"> </span><span class="nb">jobs</span><span class="w"> </span>pause<span class="w">                  </span><span class="c1"># park it at the next file/folder boundary</span>
+<a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>octacam<span class="w"> </span><span class="nb">jobs</span><span class="w"> </span>pause<span class="w">                  </span><span class="c1"># stop it until you resume it</span>
 <a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a>octacam<span class="w"> </span><span class="nb">jobs</span><span class="w"> </span>resume<span class="w">                 </span><span class="c1"># clear a manual pause</span>
 <a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a>octacam<span class="w"> </span><span class="nb">jobs</span><span class="w"> </span>cancel<span class="w">                 </span><span class="c1"># stop it cleanly (finished work is kept)</span>
 </code></pre></div>
 <p><code>attach</code> is tmux-like: it streams the job's log and progress, and <strong>Ctrl-C only
-detaches the viewer</strong> — the job keeps running, and you can reattach any time.
+detaches the viewer</strong> — the job keeps running, and you can reattach any time. The
+log dates every line, with each file's duration and speed as it finishes.
 Job state lives under <code>~/.cache/octacam/jobs/</code> (override with <code>OCTACAM_CACHE_DIR</code>);
 a job that finished is kept for 30 days so you can still read its final log.</p>
 <p>From the GUI, the <strong>shut down</strong> button offers a <em>Shut down &amp; process</em> choice: it
@@ -1188,14 +1245,7 @@ starts a detached job for the session's recordings as it exits, which you then
 watch from a terminal with <code>octacam jobs attach</code>.</p>
 <div class="admonition info">
 <p class="admonition-title">Processing auto-pauses while the cameras are in use</p>
-<p>Transcoding runs slow x264 presets and saturates the CPU/GPU, so it would
-compete with live capture and risk dropped frames. A running <code>octacam
-process</code> (detached or foreground) therefore <strong>pauses between files/folders
-while an <code>octacam gui</code>/<code>octacam record</code> on the same machine owns the
-cameras</strong>, and resumes automatically when they are free. The pause releases
-the encoder between units (it holds no GPU/NVENC session while paused) and is
-crash-safe — if the gui/record crashes, the job resumes on its own. <code>octacam
-gui</code>/<code>record</code> also print a one-line note at startup when a job is active.</p>
+<p>Transcoding takes all the CPU it can get, which risks dropped frames. A running <code>octacam process</code> (detached or foreground) therefore pauses while an <code>octacam gui</code> or <code>octacam record</code> on the same machine uses the cameras, and goes on by itself when they are free, also after a crash of the gui/record. A video that is being encoded stops where it is, within about a second, and goes on from there. Only a copy, or a video encoded on the GPU (<code>*_nvenc</code>), is finished first. <code>octacam gui</code>/<code>record</code> print a one-line note at startup when a job is active.</p>
 <p>The marker is published only once the GUI actually holds the cameras, so a
 GUI that failed to open them never parks a processing run. The pause has no
 timeout, so to process <em>now</em> while a GUI sits on the preview, pass

@@ -636,6 +636,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#flash-the-board" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flash the board
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#finding-the-serial-device" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -887,6 +898,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#flash-the-board" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flash the board
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#finding-the-serial-device" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1005,6 +1027,7 @@ hardware-triggered cameras are driven for the recording's fps + duration.</p>
   dimmed pin can't also be a camera line or light: the board refuses such an
   arm while the level is above 0.</li>
 </ul>
+<p>Keep <code>pulse_us</code> shorter than every camera's exposure (some cameras otherwise run at their own rate) and the exposure shorter than a frame. The board runs whole frame rates only: a take set to 29.97 fps runs, and is saved, at 30. octacam warns about all three.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">[[plugins]]</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"triggerbox"</span>
 <a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
@@ -1028,7 +1051,7 @@ channels 1 and 2 strobing. The firmware and wiring notes are in
 <a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">lights</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">channel</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="n">pin</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"D10"</span><span class="p">,</span><span class="w"> </span><span class="n">mode</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"strobe"</span><span class="p">,</span><span class="w"> </span><span class="n">duty_mode</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"auto"</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">]</span>
 <a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="n">dim</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">pin</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"D9"</span><span class="p">,</span><span class="w"> </span><span class="n">percent</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="mi">40</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">]</span>
 </code></pre></div>
-<p>The level a recording started under is saved in its config snapshot. Dim outputs need the protocol v4 firmware (<code>TRIGGERBOX 4</code>); octacam offers to flash an older board as usual.</p>
+<p>The level a recording started under is saved in its config snapshot. Dim outputs need the protocol v4 firmware (<code>TRIGGERBOX 4</code>): <a href="#flash-the-board">flash</a> an older board.</p>
 <p>The board remembers its dim pins and drives them at full from power-up until octacam connects and sets their level, so the white LEDs are on at full as soon as the trigger board has power: flies in the arena see full white (about 5,000 lux) until then, which matters for CsChrimson flies.</p>
 <p>With <code>trigger_source = "managed"</code> the board also drives the cameras during live
 preview, strobing exactly as the recording will. When a recording starts,
@@ -1045,12 +1068,32 @@ the GUI and log and, on Linux, automatically attempts a USB bus reset to clear
 the stall and re-arm. If recovery still fails, power-cycle or replug the board.</p>
 <p>These plugins talk to their Arduino over serial via pyserial, which ships with
 octacam.</p>
+<h2 id="flash-the-board">Flash the board<a class="headerlink" href="#flash-the-board" title="Permanent link">&para;</a></h2>
+<p>A new board needs octacam's firmware once, and again when an update changes it. The sketches come with octacam; the compiler does not. Install <a href="https://arduino.github.io/arduino-cli/latest/installation/">arduino-cli</a> and your board's core, once per machine:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>arduino-cli<span class="w"> </span>core<span class="w"> </span>update-index
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>arduino-cli<span class="w"> </span>core<span class="w"> </span>install<span class="w"> </span>arduino:esp32<span class="w">   </span><span class="c1"># triggerbox (Arduino Nano ESP32)</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>arduino-cli<span class="w"> </span>core<span class="w"> </span>install<span class="w"> </span>arduino:avr<span class="w">     </span><span class="c1"># twophoton (Mega 2560), flywheel (Uno)</span>
+</code></pre></div>
+<p>Then flash with the board plugged in and octacam's GUI closed:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>octacam<span class="w"> </span>flash<span class="w"> </span>&lt;config_dir&gt;<span class="w">                                </span><span class="c1"># the boards a rig's config names</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>octacam<span class="w"> </span>flash<span class="w"> </span>--plugin<span class="w"> </span>triggerbox<span class="w"> </span>--device<span class="w"> </span>/dev/ttyACM0<span class="w">   </span><span class="c1"># one board, without a config</span>
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>octacam<span class="w"> </span>flash<span class="w"> </span>&lt;config_dir&gt;<span class="w"> </span>--check<span class="w">                        </span><span class="c1"># only say what each board runs</span>
+</code></pre></div>
+<p>octacam asks before it flashes. From then on it compares the board's firmware with its own at every start, and the board's tab in the GUI offers <strong>Flash firmware</strong> when they differ. "Differs" can also mean that the board is newer than this octacam.</p>
+<p>If the upload to a Nano ESP32 fails with <code>LIBUSB_ERROR_ACCESS</code>, let your user write to it, then replug the board:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>sudo<span class="w"> </span>tee<span class="w"> </span>/etc/udev/rules.d/71-nano-esp32.rules<span class="w"> </span><span class="s">&lt;&lt;'EOF'</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="s">SUBSYSTEM=="usb", ATTR{idVendor}=="2341", MODE="0666"</span>
+<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="s">SUBSYSTEM=="usb", ATTR{idVendor}=="303a", MODE="0666"</span>
+<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="s">EOF</span>
+<a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>sudo<span class="w"> </span>udevadm<span class="w"> </span>control<span class="w"> </span>--reload
+</code></pre></div>
+<p>Two environment variables override what octacam finds: <code>OCTACAM_ARDUINO_CLI</code> is the path of <code>arduino-cli</code>, and <code>OCTACAM_ARDUINO_DIR</code> a folder with your own version of the sketches.</p>
 <h2 id="finding-the-serial-device">Finding the serial device<a class="headerlink" href="#finding-the-serial-device" title="Permanent link">&para;</a></h2>
 <p>Each serial plugin's <code>device</code> option is the OS path to the board (e.g.
 <code>/dev/ttyACM0</code>, <code>/dev/arduinoCams</code>, <code>COM3</code>). To see what's connected and how
 octacam classifies it, run:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>octacam<span class="w"> </span>doctor<span class="w">            </span><span class="c1"># lists a "Serial devices" section (board, path, VID:PID)</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>octacam<span class="w"> </span>doctor<span class="w"> </span>--probe-serial<span class="w">   </span><span class="c1"># also reads each board's firmware identity</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>octacam<span class="w"> </span>doctor<span class="w">            </span><span class="c1"># lists a "Serial devices" section (board, path, VID:PID)</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>octacam<span class="w"> </span>doctor<span class="w"> </span>--probe-serial<span class="w">   </span><span class="c1"># also reads each board's firmware identity</span>
 </code></pre></div>
 <p><code>octacam doctor &lt;config_dir&gt;</code> cross-checks the device each enabled plugin is
 configured for against what's actually plugged in, and flags a missing or wrong
@@ -1059,9 +1102,9 @@ one (with a suggested udev rule for a stable path).</p>
 microcontroller-class port at launch, and reports a clear error if zero or more
 than one is present (so it never grabs the wrong board). An explicit path always
 wins over <code>"auto"</code>.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="k">[[plugins]]</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"triggerbox"</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">device</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"auto"</span><span class="w"> </span><span class="p">}</span><span class="w">   </span><span class="c1"># or "/dev/ttyACM0", or a udev symlink</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="k">[[plugins]]</span>
+<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"triggerbox"</span>
+<a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">device</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"auto"</span><span class="w"> </span><span class="p">}</span><span class="w">   </span><span class="c1"># or "/dev/ttyACM0", or a udev symlink</span>
 </code></pre></div>
 <p>In the GUI, each plugin tab's connection panel has a <strong>port dropdown</strong> so you can
 pick a detected board and (re)connect to it without editing the config — handy

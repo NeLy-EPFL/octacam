@@ -366,6 +366,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#prepare-the-machine-once" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Prepare the machine (once)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#update" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -829,6 +840,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#prepare-the-machine-once" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Prepare the machine (once)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#update" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -920,14 +942,38 @@ with no hardware.</p>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>.<span class="w">            </span><span class="c1"># puts an `octacam` command on your PATH</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>octacam<span class="w"> </span>doctor<span class="w">               </span><span class="c1"># diagnose the install and list detected cameras</span>
 </code></pre></div>
-<p>A fresh clone is on <code>main</code>, which is <strong>always the latest stable release</strong>, so this
-installs stable octacam. <code>uv tool install</code> manages an isolated Python and every
-dependency for you; the <code>octacam</code> command then works from any directory.</p>
+<p>A fresh clone is on <code>main</code>, the stable branch: the latest release and any fix made
+since. <code>uv tool install</code> manages an isolated Python and every dependency for you; the
+<code>octacam</code> command then works from any directory.</p>
+<h2 id="prepare-the-machine-once">Prepare the machine (once)<a class="headerlink" href="#prepare-the-machine-once" title="Permanent link">&para;</a></h2>
+<p>A new Linux machine needs four settings before it can drive a rig. <code>octacam doctor</code>
+says which of the last three are missing for the cameras and boards plugged in.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="c1"># 1. The USB library</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>sudo<span class="w"> </span>apt<span class="w"> </span>install<span class="w"> </span>libusb-1.0-0
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="c1"># 2. Let your user open USB cameras (2676 is Basler, 1e10 is FLIR)</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>sudo<span class="w"> </span>tee<span class="w"> </span>/etc/udev/rules.d/70-octacam-cameras.rules<span class="w"> </span><span class="s">&lt;&lt;'EOF'</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="s">SUBSYSTEM=="usb", ATTR{idVendor}=="2676", MODE="0666"</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="s">SUBSYSTEM=="usb", ATTR{idVendor}=="1e10", MODE="0666"</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="s">EOF</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>sudo<span class="w"> </span>udevadm<span class="w"> </span>control<span class="w"> </span>--reload<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>sudo<span class="w"> </span>udevadm<span class="w"> </span>trigger
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>
+<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="c1"># 3. Let your user open the trigger board (then log out and in again)</span>
+<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>sudo<span class="w"> </span>usermod<span class="w"> </span>-aG<span class="w"> </span>dialout<span class="w"> </span><span class="nv">$USER</span>
+<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>
+<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="c1"># 4. USB memory for several cameras: until the next restart</span>
+<a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="nb">echo</span><span class="w"> </span><span class="m">1000</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>sudo<span class="w"> </span>tee<span class="w"> </span>/sys/module/usbcore/parameters/usbfs_memory_mb
+</code></pre></div>
+<p>To keep the last one after a restart, add <code>usbcore.usbfs_memory_mb=1000</code> to
+<code>GRUB_CMDLINE_LINUX_DEFAULT</code> in <code>/etc/default/grub</code>, then run <code>sudo update-grub</code>.</p>
+<p>Then set up the rig itself: <a href="../quickstart/#3-what-is-a-config-directory"><code>octacam config</code></a>
+writes its config, <code>octacam doctor &lt;config_dir&gt;</code> checks it, and a trigger board is
+flashed as in <a href="../guide/plugins/">Plugins</a>.</p>
 <h2 id="update">Update<a class="headerlink" href="#update" title="Permanent link">&para;</a></h2>
 <p>Run this from inside your octacam clone (the folder you <code>git clone</code>d into):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>git<span class="w"> </span>pull<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>--force<span class="w"> </span>.
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>git<span class="w"> </span>pull<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>--force<span class="w"> </span>.
 </code></pre></div>
-<p><code>git pull</code> advances your clone to the latest stable <code>main</code>; <code>--force</code> rebuilds the
+<p><code>git pull</code> advances your clone to the latest <code>main</code>; <code>--force</code> rebuilds the
 tool so the <code>octacam</code> command matches what you just pulled. Check what you are
 running with <code>octacam --version</code>. octacam never updates itself — you choose when to
 pull. Using a FLIR camera? Read <a href="#cameras">Keep PySpin across updates</a> first — a
@@ -935,26 +981,26 @@ plain reinstall drops the vendor wheel.</p>
 <p><code>octacam doctor</code> reports when a newer release is available and prints the right
 upgrade command for how you installed it (uv tool / pip / pipx / conda); the web
 GUI shows the same as a dismissible banner. The check is read-only and
-fail-silent — it never updates anything for you, and it stays dormant until
-octacam is published to PyPI. Disable it with <code>OCTACAM_NO_UPDATE_CHECK=1</code> (or the
+fail-silent — it never updates anything for you, and it stays silent until
+octacam has a release on PyPI. Disable it with <code>OCTACAM_NO_UPDATE_CHECK=1</code> (or the
 cross-tool <code>DO_NOT_TRACK</code>).</p>
 <h2 id="pin-to-a-release-or-follow-development">Pin to a release, or follow development<a class="headerlink" href="#pin-to-a-release-or-follow-development" title="Permanent link">&para;</a></h2>
-<p><code>main</code> follows the latest stable release. From inside your clone, check out a
+<p><code>main</code> is the latest release and any fix made since. From inside your clone, check out a
 different ref and reinstall to hold a rig on a specific release:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>git<span class="w"> </span>checkout<span class="w"> </span>v0.3.0<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>--force<span class="w"> </span>.<span class="w">   </span><span class="c1"># pin to a tagged release</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>git<span class="w"> </span>checkout<span class="w"> </span>main<span class="w">   </span><span class="o">&amp;&amp;</span><span class="w"> </span>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>--force<span class="w"> </span>.<span class="w">   </span><span class="c1"># back to the latest stable</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>git<span class="w"> </span>checkout<span class="w"> </span>v0.3.0<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>--force<span class="w"> </span>.<span class="w">   </span><span class="c1"># pin to a tagged release</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>git<span class="w"> </span>checkout<span class="w"> </span>main<span class="w">   </span><span class="o">&amp;&amp;</span><span class="w"> </span>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>--force<span class="w"> </span>.<span class="w">   </span><span class="c1"># back to the stable branch</span>
 </code></pre></div>
 <p>Releases are tagged <code>vX.Y.Z</code> — see the
 <a href="https://github.com/NeLy-EPFL/octacam/releases">releases page</a> and the repository
 root's <code>CHANGELOG.md</code>. To follow active development instead, check out the
 <code>develop</code> branch before installing.</p>
 <h2 id="cameras">Cameras<a class="headerlink" href="#cameras" title="Permanent link">&para;</a></h2>
-<p>Basler (pypylon) and the always-on pycameleon USB3-Vision floor ship in core, so
-<strong>a rig works out of the box</strong>; the only system requirement is <code>libusb-1.0</code>.
-octacam auto-detects the best driver per camera — run <code>octacam doctor</code> to see which
+<p>The drivers for Basler cameras (pypylon) and for any other USB3-Vision camera
+(pycameleon) come with octacam, so a machine <a href="#prepare-the-machine-once">prepared</a> as
+above needs nothing more. octacam auto-detects the best driver per camera — run <code>octacam doctor</code> to see which
 backend each camera would use.</p>
 <p>FLIR / Teledyne cameras additionally need Teledyne's Spinnaker SDK, plus the PySpin
-wheel for the default FLIR tier (cp310–cp314; the SDK's C-API backend works without
+wheel for the default FLIR tier (its cp314 build, as octacam runs on Python 3.14; the SDK's C-API backend works without
 it). See <a href="../guide/backends/">Camera backends</a> for the setup.</p>
 <div class="admonition warning">
 <p class="admonition-title">Keep PySpin across updates</p>
@@ -974,10 +1020,10 @@ from:</p>
 <h2 id="develop-octacam">Develop octacam<a class="headerlink" href="#develop-octacam" title="Permanent link">&para;</a></h2>
 <p>To hack on octacam, work from the clone with an editable environment instead of the
 tool install:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>uv<span class="w"> </span>sync<span class="w">                              </span><span class="c1"># venv with runtime + dev dependencies</span>
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>uv<span class="w"> </span>run<span class="w"> </span>octacam<span class="w"> </span>--help<span class="w">                </span><span class="c1"># run from the checkout</span>
-<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>uv<span class="w"> </span>run<span class="w"> </span>pytest<span class="w">                        </span><span class="c1"># test suite</span>
-<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>uv<span class="w"> </span>run<span class="w"> </span>--group<span class="w"> </span>docs<span class="w"> </span>mkdocs<span class="w"> </span>serve<span class="w">     </span><span class="c1"># docs with live reload → http://127.0.0.1:8000</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>uv<span class="w"> </span>sync<span class="w">                              </span><span class="c1"># venv with runtime + dev dependencies</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>uv<span class="w"> </span>run<span class="w"> </span>octacam<span class="w"> </span>--help<span class="w">                </span><span class="c1"># run from the checkout</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>uv<span class="w"> </span>run<span class="w"> </span>pytest<span class="w">                        </span><span class="c1"># test suite</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>uv<span class="w"> </span>run<span class="w"> </span>--group<span class="w"> </span>docs<span class="w"> </span>mkdocs<span class="w"> </span>serve<span class="w">     </span><span class="c1"># docs with live reload → http://127.0.0.1:8000</span>
 </code></pre></div>
 <h2 id="next-steps">Next steps<a class="headerlink" href="#next-steps" title="Permanent link">&para;</a></h2>
 <p>Head to the <a href="../quickstart/">Quickstart</a> to record your first trial — no cameras

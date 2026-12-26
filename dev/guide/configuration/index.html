@@ -1051,7 +1051,9 @@ subfolder is a snapshot of the setup it was recorded with, and
 <p>Everything below is optional and has a sensible default — an empty or missing
 <code>octacam_config.toml</code> uses all detected cameras with defaults. octacam parses the
 file <strong>leniently</strong>: a malformed value is warned about and falls back to its
-default rather than crashing the rig.</p>
+default rather than crashing the rig, and a key octacam does not know (often a
+typo) is warned about with the key it probably meant. <code>octacam doctor
+&lt;config_dir&gt;</code> lists every such warning, so check a new or edited config with it.</p>
 <p>See <a href="https://github.com/NeLy-EPFL/octacam/tree/main/configs">configs/</a> for
 complete, working examples.</p>
 <h2 id="scaffolding-a-config">Scaffolding a config<a class="headerlink" href="#scaffolding-a-config" title="Permanent link">&para;</a></h2>
@@ -1094,7 +1096,7 @@ to a single backend. See <a href="../backends/">Camera backends</a>.</p>
 <a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="n">directory</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"/data/octacam"</span>
 <a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="n">relative_directory</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"%y%m%d-genotype/Fly1/001-bhv"</span><span class="w">   </span><span class="c1"># strftime template</span>
 <a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="n">save_method</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"ffmpeg"</span><span class="w">         </span><span class="c1"># ffmpeg | raw</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="n">save_method</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"ffmpeg"</span><span class="w">         </span><span class="c1"># ffmpeg | nvenc | raw</span>
 <a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="n">ffmpeg_params</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p"</span>
 <a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="n">save_transformed</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
 <a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a><span class="n">save_timestamps</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span>
@@ -1111,12 +1113,12 @@ to a single backend. See <a href="../backends/">Camera backends</a>.</p>
 <tr>
 <td><code>fps</code></td>
 <td><code>100.0</code></td>
-<td>Frame rate.</td>
+<td>Frame rate (above 0).</td>
 </tr>
 <tr>
 <td><code>duration</code></td>
 <td><code>5.0</code></td>
-<td>Recording length, in <code>duration_unit</code>.</td>
+<td>Recording length, in <code>duration_unit</code> (above 0).</td>
 </tr>
 <tr>
 <td><code>duration_unit</code></td>
@@ -1141,17 +1143,32 @@ to a single backend. See <a href="../backends/">Camera backends</a>.</p>
 <tr>
 <td><code>relative_directory</code></td>
 <td><code>""</code></td>
-<td>Sub-path appended to <code>directory</code>; a <code>strftime</code> template (e.g. <code>%y%m%d/…</code>), so trials sort into a date/subject/trial tree.</td>
+<td>Sub-path appended to <code>directory</code>; a <code>strftime</code> template (e.g. <code>%y%m%d/…</code>), so trials sort into a date/subject/trial tree. The date is filled in when octacam starts; a GUI left open overnight warns when the folder still has the old one.</td>
 </tr>
 <tr>
 <td><code>save_method</code></td>
 <td><code>"ffmpeg"</code></td>
-<td><code>ffmpeg</code> (encoded video) or <code>raw</code> (a <code>.raw</code> byte dump per camera).</td>
+<td><code>ffmpeg</code> (video encoded on the CPU), <code>nvenc</code> (H.264 encoded on an NVIDIA GPU) or <code>raw</code> (a <code>.raw</code> byte dump per camera).</td>
 </tr>
 <tr>
 <td><code>ffmpeg_params</code></td>
 <td>ultrafast x264, see above</td>
 <td>Encoder args used at record time. octacam writes Mono8 frames as full-range 4:2:0 (<code>yuv420p</code>, neutral chroma), so the pixel values are unchanged. An older <code>-pix_fmt gray</code> (monochrome 4:0:0) is also written as <code>yuv420p</code> for libx264/libx265, because NVIDIA hardware decoders (VLC's default on an NVIDIA machine) show 4:0:0 H.264 as flat gray frames. Frames with an odd width or height stay 4:0:0, since 4:2:0 can't encode them.</td>
+</tr>
+<tr>
+<td><code>nvenc_params</code></td>
+<td><code>-c:v h264_nvenc -preset p5 -tune hq -rc vbr -cq 16 -bf 0 -pix_fmt yuv420p</code></td>
+<td>Encoder args used at record time with <code>save_method = "nvenc"</code>.</td>
+</tr>
+<tr>
+<td><code>max_nvenc_sessions</code></td>
+<td>what the GPU allows</td>
+<td>How many cameras to encode on the GPU at once; the others are encoded on the CPU. With <code>save_method = "nvenc"</code>, <code>octacam doctor &lt;config_dir&gt;</code> prints what the GPU allows.</td>
+</tr>
+<tr>
+<td><code>writer_queue_size</code></td>
+<td><code>64</code></td>
+<td>Frames each camera may have waiting for its encoder. More rides out a longer stall and takes more memory (this many frames per camera).</td>
 </tr>
 <tr>
 <td><code>save_transformed</code></td>
@@ -1167,10 +1184,13 @@ to a single backend. See <a href="../backends/">Camera backends</a>.</p>
 </table>
 <h2 id="transcode"><code>[transcode]</code><a class="headerlink" href="#transcode" title="Permanent link">&para;</a></h2>
 <p>Encoder args <code>octacam process</code> uses to re-encode recordings to archival mp4.
-Usually a slower, higher-quality preset than the record-time params.</p>
+Usually a slower preset than the record-time params. <code>slow</code> is a good choice:
+<code>veryslow</code> takes more than twice as long for files about 2% smaller.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">[transcode]</span>
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">ffmpeg_params</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"-c:v libx264 -preset veryslow -crf 20 -pix_fmt yuv420p"</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">ffmpeg_params</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"-c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p"</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">jobs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">2</span><span class="w">                             </span><span class="c1"># videos transcoded at once (default)</span>
 </code></pre></div>
+<p><code>jobs = 2</code> suits a machine with many cores, where one encode leaves most of them idle. Set <code>1</code> on a small machine, or for a GPU encoder with few sessions.</p>
 <h2 id="transfer"><code>[transfer]</code><a class="headerlink" href="#transfer" title="Permanent link">&para;</a></h2>
 <p>Where <code>octacam process</code> copies finished outputs. Omit the whole section to
 disable transfer.</p>
@@ -1191,7 +1211,7 @@ disable transfer.</p>
 <tr>
 <td><code>directory</code></td>
 <td><code>""</code></td>
-<td>Destination base folder; recordings mirror into it under their relative directory. Blank disables transfer.</td>
+<td>Destination base folder; recordings mirror into it under their relative directory. Date codes such as <code>%y%m%d</code> mean the day of the recording. Blank disables transfer.</td>
 </tr>
 <tr>
 <td><code>checksum</code></td>
@@ -1210,10 +1230,10 @@ disable transfer.</p>
 <p><code>[users.&lt;initials&gt;]</code> lists who records on this rig, each with where their data
 goes. Picking a user (the Record tab's <strong>User</strong>, or <code>--user MD</code> on <code>gui</code> and
 <code>record</code>) replaces <code>[transfer].directory</code> with theirs, gives each plugin their
-own folders (a sub-table named after the plugin), brings back the last folder
-name they recorded under, and notes them in each recording's summary. The last
-user is remembered on this machine; <code>octacam record</code> without <code>--user</code> records
-as them, and warns so, naming where the data goes.</p>
+own folders (a sub-table named after the plugin), brings back the folder name they
+used earlier that day (else the config's), and notes them in each recording's
+summary. The last user is remembered on this machine; <code>octacam record</code> without
+<code>--user</code> records as them, and warns so, naming where the data goes.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">[users.MD]</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Matthias Durrieu"</span>
 <a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="n">transfer_directory</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"/mnt/upramdya_data/MD/BallPushing_Imaging"</span>
@@ -1351,6 +1371,7 @@ the archival <code>[transcode]</code> settings, at full size. A faster preset an
 <p>Check a directory before recording — this cross-checks declared vs detected
 cameras and resolves the save/transfer paths:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>octacam<span class="w"> </span>doctor<span class="w"> </span>&lt;config_dir&gt;
+<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>octacam<span class="w"> </span>doctor<span class="w"> </span>&lt;config_dir&gt;<span class="w"> </span>--set<span class="w"> </span>record.save_method<span class="o">=</span>nvenc<span class="w">   </span><span class="c1"># with a key changed</span>
 </code></pre></div>
 <p>See <a href="../../cli/#octacam-doctor"><code>doctor</code></a>.</p>
 <h2 id="environment-variables">Environment variables<a class="headerlink" href="#environment-variables" title="Permanent link">&para;</a></h2>

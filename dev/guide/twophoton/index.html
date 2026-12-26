@@ -985,17 +985,17 @@ day-to-day guide; the plugin's trigger is described under
 <tr>
 <td><code>match_window_s</code></td>
 <td><code>5</code></td>
-<td>Pairing by start time: a take and a 2P folder starting this close.</td>
+<td>Pairing by start time alone: a take and its 2P folder start this close. Pairing by signals allows 30 s, or this when it is longer.</td>
 </tr>
 <tr>
 <td><code>verify_window_s</code></td>
 <td><code>3600</code></td>
-<td>ThorSync folders this close to a take are checked by their signals.</td>
+<td>How far apart the clocks of the two computers may have been, when they were set since the takes. Used only when no 2P data started with the takes, and two of them agree on the offset; a warning says so.</td>
 </tr>
 <tr>
 <td><code>settle_s</code></td>
 <td><code>300</code></td>
-<td>A 2P folder is copied once nothing in it changed for this long.</td>
+<td>A 2P folder is copied once nothing in it changed for this long (by the clock of the 2P computer).</td>
 </tr>
 <tr>
 <td><code>verify_with_signals</code></td>
@@ -1015,7 +1015,7 @@ day-to-day guide; the plugin's trigger is described under
 <tr>
 <td><code>reconcile_recordings</code></td>
 <td><code>true</code></td>
-<td>Renumber the touched flies' sessions <code>RecordingN_&lt;Beh/2P/Synced&gt;</code>.</td>
+<td>Number the touched flies' sessions <code>RecordingN_&lt;Beh/2P/Synced&gt;</code>.</td>
 </tr>
 <tr>
 <td><code>write_manifest</code></td>
@@ -1043,6 +1043,11 @@ day-to-day guide; the plugin's trigger is described under
 <td>Render each anatomical Z-stack's max projections.</td>
 </tr>
 <tr>
+<td><code>skip_folders</code></td>
+<td><code>["analysis"]</code></td>
+<td>Folders at the top of the destination without recordings. Every run lists all the others: more than a minute for one large folder of analysis outputs.</td>
+</tr>
+<tr>
 <td><code>delete_share_data</code></td>
 <td><code>false</code></td>
 <td>With <code>delete_after_transfer</code>, delete your share folders once verified at the destination. Set it in your own <code>[users.&lt;initials&gt;.twophoton]</code>.</td>
@@ -1054,8 +1059,7 @@ day-to-day guide; the plugin's trigger is described under
 the Record tab's <strong>+ Add yourself…</strong>, which suggests it from the other users'.
 Picking the user points the ThorSync check and <code>octacam process</code> at it (the
 recording's snapshot keeps it).</p>
-<p>Install the extra for the signal pairing and the stacks:
-<code>pip install 'octacam[twophoton]'</code>. A recording made with the older
+<p>A recording made with the older
 <code>[transfer.twophoton]</code> table is still processed with it; <code>octacam doctor</code>
 says when a rig config still has one.</p>
 <div class="admonition warning">
@@ -1115,16 +1119,24 @@ the generic bucket (below).</p>
 <p>For the recordings of a run that enable the plugin, after their own videos
 and metadata are transferred:</p>
 <ol>
-<li><strong>Pair</strong> each armed take with its ThorSync and ThorImage folders: by
-   ThorSync's recorded camera pulses (the take's frame count) when there is a
-   <code>SyncData</code> folder, else by start time; copy them into the take as
-   <code>2P/&lt;name&gt;</code>, ThorImage's frames as one stack per channel (every page
-   compared with its frame when copies are verified; a capture stopped early
-   is stacked with the frames it recorded, and FastZ as one stack per
-   plane). A take whose 2P data is
-   still being written waits (<code>twophoton_pending.json</code>) and is paired by a
-   later run.</li>
+<li><strong>Pair</strong> each armed take with the ThorSync and ThorImage folders that
+   started with it: ThorSync's recorded camera pulses must be the take's frame
+   count when there is a <code>SyncData</code> folder, else the start times decide. Keep
+   the clocks of the two computers together (set both from the network). Each run
+   measures how far they are apart (it makes the empty file <code>.octacam_clock</code> on the
+   share for a moment) and allows for it; more than 30 s is warned about. After you
+   set a clock right, takes from before and after it are both paired. When no 2P
+   data started with a take even so, octacam pairs by the offset two takes agree
+   on. A single take is then not paired: the log names the folder, which stays on
+   the share until a second take shows the same offset, or until you delete the
+   recording here.</li>
 </ol>
+<p>The copies go into the take as <code>2P/&lt;name&gt;</code>, ThorImage's frames as
+   one stack per channel (every page compared with its frame when copies are
+   verified; a capture stopped early is stacked with the frames it recorded,
+   and FastZ as one stack per plane). A take whose 2P data is
+   still being written waits (<code>twophoton_pending.json</code>) and is paired by a
+   later run.</p>
 <p>A take ThorSync did not record is aligned on the trigger board's clock
    instead (<code>octacam_recording/twophoton_board_sync.json</code>): the board starts
    the cameras on the first 2P frame and its end-of-run report counts the 2P
@@ -1134,18 +1146,24 @@ and metadata are transferred:</p>
    lands within one camera frame of
    where ThorSync would put it (checked against ThorSync on real takes); a
    capture stopped early in ThorImage borrows the 2P frame period of the
-   day's completed captures. The synced video and scapepp use it in place of
-   ThorSync. The other ThorSync channels are lost; AirFlow is stood in for
-   when <code>airflow_logs</code> names airflow_control's log folder: the air commands it
+   day's completed captures, those already at the destination included. The
+   synced video and scapepp use it in place of ThorSync. The other ThorSync
+   channels are lost; AirFlow is stood in for when <code>airflow_logs</code> names
+   airflow_control's log folder: the air commands it
    logged during the take go beside it (<code>octacam_recording/airflow_commands.jsonl</code>;
    they give the AirFlow sensor's on/off on 99.9 % of camera frames, checked
    against ThorSync). airflow_control logs only changes, so a session counts
    from its first line to its shutdown, a constant flow included.
 2. <strong>Sweep</strong> the share for settled 2P data no take claims, filed under its
-   fly when ThorImage's name tells which, else in the generic bucket.
+   fly when ThorImage's name tells which, else in the generic bucket. Data that
+   started with a take you have not processed yet, or during one that is being
+   recorded, stays on the share for it: the log names the take. Process that take, or delete its recording, and the next
+   run takes the data.
 3. <strong>Rewrite</strong> the touched days' <code>2p_reconciliation.md</code>.
-4. <strong>Renumber</strong> the touched flies' sessions into one sequence. From here the
-   data is at its final place.
+4. <strong>Number</strong> the touched flies' new sessions. A session keeps its number:
+   after you delete one, the others stay as they are. Only a session that
+   started before numbered ones and comes in later renumbers its fly. From here
+   the data is at its final place.
 5. After the grids: render the synced behavior + 2P videos and the Z-stack
    projections.</p>
 <p>The share is scanned and the destination walked once per run. Each ThorSync
@@ -1159,11 +1177,20 @@ verified: a paired take's, and 2P-only data the sweep files (a Z-stack, a
 test). Each person decides for their own data: set it in your
 <code>[users.&lt;initials&gt;.twophoton]</code> table (the recording's snapshot keeps it); a
 user who does not keeps their 2P data on the imaging PC, copied but not
-deleted. Nothing outside the user's <code>source</code> folder is ever deleted. The share's account needs delete rights on the 2P PC for that (on a
-<code>noperm</code> CIFS mount the Windows server alone decides); without them octacam
-says so once and keeps going. <code>octacam twophoton verify</code> tells which folders
+deleted. Nothing outside the user's <code>source</code> folder is ever deleted, and a
+folder stays when any file of it is missing from the copy, changed since or
+cannot be read (the log says which). A ThorSync folder shared by several takes
+goes only once every one of them has its copy.</p>
+<p>A folder being deleted is first renamed <code>&lt;name&gt;.octacam-deleting</code>. One left with
+that name is safe at the destination; the next run deletes the rest of it. If you
+removed the copy in the meantime, it stays, and the log says so: rename it back to
+have it copied again.</p>
+<p>The share's account needs delete rights on the 2P PC for that (on a <code>noperm</code>
+CIFS mount the Windows server alone decides); without them octacam says so once
+and keeps going. <code>octacam twophoton verify</code> tells which folders
 are safe to delete, and <code>octacam twophoton verify --delete --all</code> (or naming
-the folders) deletes exactly those, for a backlog.</p>
+the folders) deletes exactly those, for a backlog. It keeps a folder that a take
+you have not processed yet may need.</p>
 <h2 id="where-things-land">Where things land<a class="headerlink" href="#where-things-land" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>&lt;transfer.directory&gt;/261014_PAM7xCI80/
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>  2p_reconciliation.md            # the day: every take and its 2P data
@@ -1179,6 +1206,10 @@ the folders) deletes exactly those, for a backlog.</p>
 <ul>
 <li><code>RecordingN_Beh</code>: behavior only. <code>RecordingN_2P_&lt;detail&gt;</code>: 2P only.
   <code>RecordingN_Synced_&lt;detail&gt;</code>: both.</li>
+<li>2P-only data whose folder name was used before on the same day (the share was
+  cleared in between) never lands in the first one's folder. It goes to
+  <code>&lt;transfer.directory&gt;/2p_only/&lt;experiment&gt;/&lt;date&gt;_&lt;time&gt;/&lt;name&gt;/</code>, and the log
+  says so.</li>
 <li>2P data octacam cannot attribute to one fly goes to
   <code>&lt;transfer.directory&gt;/2p_only/&lt;experiment&gt;/&lt;date&gt;/&lt;name&gt;/</code>: safe, just not
   filed. Rename it by hand, or let
@@ -1211,11 +1242,11 @@ are read the same way.</p>
 </tr>
 <tr>
 <td><code>octacam twophoton reconcile DAYS_OR_FLIES -c &lt;rig&gt;</code></td>
-<td>Renumber flies (<code>--all</code>: every fly, and group the generic bucket into new flies).</td>
+<td>Number flies' sessions (<code>--all</code>: every fly, and group the generic bucket into new flies).</td>
 </tr>
 <tr>
 <td><code>octacam twophoton reassemble -c &lt;rig&gt; FOLDERS</code></td>
-<td>Stack ThorImage folders still holding per-frame TIFFs, then delete the frames (<code>--all</code>: the whole destination).</td>
+<td>Stack ThorImage folders still holding per-frame TIFFs, then delete the frames (<code>--all</code>: the whole destination). A stack already there is replaced only when it holds fewer frames than are left beside it.</td>
 </tr>
 <tr>
 <td><code>octacam twophoton render PATHS</code></td>

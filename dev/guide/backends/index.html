@@ -968,7 +968,7 @@ by <code>auto</code> — it is named-only, reached by pinning the <code>backend<
 <td>1 (vendor)</td>
 <td><code>flir</code></td>
 <td>Spinnaker + PySpin</td>
-<td><strong>manual</strong>; PySpin wheels cp310–cp314</td>
+<td><strong>manual</strong>; PySpin's cp314 wheel</td>
 <td>full</td>
 </tr>
 <tr>
@@ -1018,27 +1018,26 @@ one:</p>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>octacam<span class="w"> </span>doctor<span class="w"> </span>--backend<span class="w"> </span>flir
 </code></pre></div>
 <h2 id="tier-1-basler-pypylon">Tier 1 — Basler (pypylon)<a class="headerlink" href="#tier-1-basler-pypylon" title="Permanent link">&para;</a></h2>
-<p>The pypylon runtime is bundled with octacam, so a Basler rig works out of the box
-— no separate SDK install. Per-camera sensor parameters live in <code>&lt;serial&gt;.pfs</code>
+<p>The pypylon runtime is bundled with octacam, so a Basler rig needs no separate SDK,
+only a machine <a href="../../installation/#prepare-the-machine-once">prepared</a> for USB cameras. Per-camera sensor parameters live in <code>&lt;serial&gt;.pfs</code>
 files (pylon's native format).</p>
 <p>To run without hardware, use Basler's built-in emulator:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nv">PYLON_CAMEMU</span><span class="o">=</span><span class="m">8</span><span class="w"> </span>octacam<span class="w"> </span>gui<span class="w"> </span>configs/emulate_basler
 </code></pre></div>
+<p>Use USB3 cameras. A Basler with another interface (GigE) opens, but octacam cannot read its clock, so its recordings cannot tell which trigger pulses it missed; octacam warns about it.</p>
 <h2 id="tier-1-flir-teledyne-spinnaker-pyspin">Tier 1 — FLIR / Teledyne (Spinnaker + PySpin)<a class="headerlink" href="#tier-1-flir-teledyne-spinnaker-pyspin" title="Permanent link">&para;</a></h2>
 <p>FLIR / Teledyne cameras use the Spinnaker SDK's <strong>PySpin</strong> wheel, which is <strong>not
-on PyPI</strong> (it ships with the SDK installer) but is provided for <strong>cp310–cp314</strong>
-(as of Spinnaker 4.4) — so the FLIR <em>vendor</em> tier is available on any supported
-Python whenever the wheel matching your interpreter is installed. If PySpin is
+on PyPI</strong>: it ships with the SDK installer, for octacam's Python 3.14 (cp314) since
+Spinnaker 4.4. If PySpin is
 not installed, the cascade claims the FLIR through the <code>spinnaker</code> tier (the
 Spinnaker SDK C API via ctypes) if the SDK is installed, otherwise through the
 always-present <code>pycameleon</code> floor — both drive FLIR cameras (just without the
 PySpin vendor SDK).</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># 1. Install the Spinnaker SDK for your platform (from Teledyne).</span>
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="c1"># 2. Install the PySpin wheel matching your interpreter into octacam's environment:</span>
-<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>pip<span class="w"> </span>install<span class="w"> </span>spinnaker_python-*.whl
-<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="c1"># 3. (optional) record the intent — installs nothing on its own:</span>
-<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"octacam[flir]"</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="c1"># 2. Reinstall octacam with its PySpin wheel, from inside your clone:</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>--force<span class="w"> </span>.<span class="w"> </span>--with<span class="w"> </span>spinnaker_python-*-cp314-*.whl
 </code></pre></div>
+<p>In a development checkout, use <code>uv pip install spinnaker_python-*-cp314-*.whl</code> instead.</p>
 <p>Per-camera sensor parameters persist as <code>&lt;serial&gt;.txt</code> (the native GenApi
 feature-persistence TSV). If a config pins
 <code>backend = "flir"</code> and PySpin is missing, octacam exits with a clear message

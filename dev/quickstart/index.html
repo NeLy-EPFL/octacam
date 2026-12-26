@@ -941,17 +941,23 @@ file — <code>&lt;serial&gt;.pfs</code> for Basler, <code>&lt;serial&gt;.txt</c
 <a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>├── 40002335.pfs
 <a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>└── …
 </code></pre></div>
+<p>To make one for a new rig (on a machine
+<a href="../installation/#prepare-the-machine-once">prepared</a> for its cameras), let octacam detect the attached cameras and ask
+for the recording and transfer settings, then check the result:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>octacam<span class="w"> </span>config<span class="w"> </span>configs/my_rig<span class="w">    </span><span class="c1"># scaffold: detect cameras, save their parameters</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>octacam<span class="w"> </span>doctor<span class="w"> </span>configs/my_rig<span class="w">    </span><span class="c1"># validate it against the attached cameras</span>
+</code></pre></div>
 <p>See <a href="https://github.com/NeLy-EPFL/octacam/tree/main/configs">configs/</a> for
 real examples, and the <a href="../guide/configuration/">Configuration reference</a> for
 every key.</p>
 <h2 id="4-preview-and-record">4. Preview and record<a class="headerlink" href="#4-preview-and-record" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>octacam<span class="w"> </span>gui<span class="w"> </span>&lt;config_dir&gt;
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>octacam<span class="w"> </span>gui<span class="w"> </span>&lt;config_dir&gt;
 </code></pre></div>
 <p>The GUI opens in your browser. Use the tabs to frame each camera (<strong>View</strong>),
 tune exposure/gain (<strong>Camera</strong>), and start/stop recording (<strong>Record</strong>). Frames
 are written to video as you record. See the <a href="../guide/gui/">Web GUI guide</a>.</p>
 <p>Prefer no browser (a script, or a remote box)? Record headlessly:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>octacam<span class="w"> </span>record<span class="w"> </span>&lt;config_dir&gt;<span class="w"> </span>--duration<span class="w"> </span><span class="m">10</span><span class="w"> </span>--fps<span class="w"> </span><span class="m">100</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>octacam<span class="w"> </span>record<span class="w"> </span>&lt;config_dir&gt;<span class="w"> </span>--duration<span class="w"> </span><span class="m">10</span><span class="w"> </span>--fps<span class="w"> </span><span class="m">100</span>
 </code></pre></div>
 <p>Either way, each recording writes its videos into its own folder, with a
 <code>recording_summary.json</code> and a snapshot of its config (with each camera's
@@ -961,15 +967,17 @@ can be relaunched later. See <a href="../guide/recording/#recording-outputs">Rec
 <p>Turn the day's recordings into transcoded videos (plus any composite grid videos
 the rig config asks for) and copies on shared storage — one command, no paths to
 type:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>octacam<span class="w"> </span>process<span class="w"> </span>--all
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>octacam<span class="w"> </span>process<span class="w"> </span>--all
 </code></pre></div>
 <p>octacam remembers where it recorded, so <code>--all</code> processes every recent recording.
 You can also pass explicit folders, or use <code>--last</code> / <code>--last session</code>. See
 <a href="../guide/processing/">Processing recordings</a>.</p>
 <h2 id="working-remotely">Working remotely<a class="headerlink" href="#working-remotely" title="Permanent link">&para;</a></h2>
-<p>Running octacam on a rig you reach over SSH? Tunnel the GUI to your laptop:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>ssh<span class="w"> </span>-L<span class="w"> </span><span class="m">8765</span>:127.0.0.1:8765<span class="w"> </span>&lt;rig-hostname&gt;<span class="w"> </span>octacam<span class="w"> </span>gui<span class="w"> </span>&lt;config_dir&gt;
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="c1"># then open http://localhost:8765 in your browser</span>
+<p>Running octacam on a rig you reach over SSH? Log in with a tunnel, then start the GUI
+there:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>ssh<span class="w"> </span>-L<span class="w"> </span><span class="m">8765</span>:127.0.0.1:8765<span class="w"> </span>&lt;rig-hostname&gt;
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>octacam<span class="w"> </span>gui<span class="w"> </span>&lt;config_dir&gt;<span class="w"> </span>--port<span class="w"> </span><span class="m">8765</span><span class="w">      </span><span class="c1"># on the rig</span>
+<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="c1"># then open http://localhost:8765 in your browser</span>
 </code></pre></div>
 <p>More on this in the <a href="../guide/gui/#remote-operation-over-ssh">Web GUI guide</a>.</p>
 

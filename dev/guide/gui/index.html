@@ -463,10 +463,21 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#instant-startup" class="md-nav__link">
+  <a href="#while-octacam-starts" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Instant startup
+        While octacam starts
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#during-a-take" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        During a take
       
     </span>
   </a>
@@ -809,10 +820,21 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#instant-startup" class="md-nav__link">
+  <a href="#while-octacam-starts" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Instant startup
+        While octacam starts
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#during-a-take" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        During a take
       
     </span>
   </a>
@@ -929,15 +951,22 @@ and exposes the sensor, layout, and recording controls.</p>
 </tbody>
 </table>
 <p>If the config directory is omitted it defaults to the current directory (<code>.</code>).</p>
-<h2 id="instant-startup">Instant startup<a class="headerlink" href="#instant-startup" title="Permanent link">&para;</a></h2>
-<p>The GUI serves the page <strong>before</strong> it opens the cameras, so it appears
-immediately — time-to-first-paint no longer waits on vendor-SDK camera
-enumeration or a trigger-board handshake. The preview area shows a <em>"Connecting
-to cameras…"</em> placeholder while the cameras and serial plugins are opened in
-parallel on a background thread; the grid fills in on its own once they are
-ready, with no reload. If the cameras cannot be opened (for example another
-octacam already holds them — see below), the reason is shown in the preview area
-instead of a spinner, and the server stays up.</p>
+<h2 id="while-octacam-starts">While octacam starts<a class="headerlink" href="#while-octacam-starts" title="Permanent link">&para;</a></h2>
+<p>The page opens before the cameras do and says <em>"Connecting to cameras…"</em>; the images
+appear by themselves, without a reload. If the cameras cannot be opened, for example
+because another octacam holds them (see below), the reason is shown in their place.</p>
+<h2 id="during-a-take">During a take<a class="headerlink" href="#during-a-take" title="Permanent link">&para;</a></h2>
+<p>A bar above the cameras, on every tab, shows the time left, the lost frames, the
+disk space (after ten seconds as the time it will last, in red when that is
+shorter than the take) and the worst message so far, with a <strong>Stop</strong> button. The
+time left is also in the browser tab's title. A camera that stops delivering
+frames is marked <strong>NO FRAMES</strong> on its image. Afterwards the bar says where the
+take was saved, how many frames each camera has, and whether they are aligned,
+until the next start. "Alignment at the start not checked" is not an error: when
+the first frame of each camera arrived cannot be compared between cameras that
+differ in model, image size or exposure.</p>
+<p>Press <code>?</code> for the keyboard shortcuts. <code>Ctrl+Enter</code> starts and stops a recording
+from any tab; a value you were typing is applied first.</p>
 <h2 id="the-tabs">The tabs<a class="headerlink" href="#the-tabs" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Record</strong> — only what a recording needs: duration and fps, who you are
@@ -953,9 +982,12 @@ instead of a spinner, and the server stays up.</p>
   <a href="../processing/">Processing</a> and <a href="../configuration/#users">Users</a>.</li>
 <li><strong>Camera</strong> — per-camera sensor controls (exposure, gain, ROI). Save them back
   to the per-camera sensor file from the <em>Save…</em> dialog.</li>
-<li><strong>View</strong> — arrange the preview layout and set each camera's rotation/flips.
-  These display transforms are baked into recordings by default (see
-  <a href="../recording/#transformed-vs-raw-frames">transformed vs raw</a>).</li>
+<li><strong>View</strong> — set each camera's rotation and flips, and show a crosshair. Drag the
+  tiles themselves to arrange them. Rotation and flips are baked into recordings
+  by default (see <a href="../recording/#transformed-vs-raw-frames">transformed vs raw</a>),
+  so they are the same in every browser and locked during a take. octacam starts
+  with the config's again unless you save them; a note above the buttons at the
+  bottom names the cameras not saved yet.</li>
 <li><strong>Benchmark</strong> — test whether a target frame rate is achievable on this rig and
   find the limiting step (the same check as <code>octacam benchmark</code>).</li>
 <li><strong>Flywheel</strong> / <strong>2-Photon</strong> / <strong>Triggerbox</strong> — appear only when the matching
@@ -967,8 +999,10 @@ USB3 devices exclusively). Launching a second <code>octacam gui</code> for the s
 directory — even on a different <code>--port</code> — is refused with a clear message
 rather than fighting over the cameras. Two genuinely different configs can run
 side by side.</p>
-<p>If the chosen port is already taken, octacam fails immediately and suggests a
-free one, instead of dying later with an opaque error.</p>
+<p>Several browsers can show one octacam at once: they share its settings, rotations
+and light program. When two change the triggers or lights at the same moment, the
+second is told to make the change again. A page left open from an earlier octacam
+reloads by itself.</p>
 <h2 id="automatic-browser-open">Automatic browser open<a class="headerlink" href="#automatic-browser-open" title="Permanent link">&para;</a></h2>
 <p><code>octacam gui</code> opens your default browser once the server is ready. It <strong>skips</strong>
 this automatically when it would be pointless or land on the wrong machine:</p>
@@ -979,13 +1013,26 @@ this automatically when it would be pointless or land on the wrong machine:</p>
 </ul>
 <p>In those cases it prints the URL so you can open it yourself.</p>
 <h2 id="remote-operation-over-ssh">Remote operation over SSH<a class="headerlink" href="#remote-operation-over-ssh" title="Permanent link">&para;</a></h2>
-<p>Keep the default loopback bind and forward the port from your machine:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>ssh<span class="w"> </span>-L<span class="w"> </span><span class="m">8765</span>:127.0.0.1:8765<span class="w"> </span>&lt;rig-hostname&gt;<span class="w"> </span>octacam<span class="w"> </span>gui<span class="w"> </span>&lt;config_dir&gt;
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="c1"># then open http://localhost:8765</span>
+<p>Keep the default loopback bind, forward the port from your machine, and start octacam in
+that shell:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>ssh<span class="w"> </span>-L<span class="w"> </span><span class="m">8765</span>:127.0.0.1:8765<span class="w"> </span>&lt;rig-hostname&gt;
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>octacam<span class="w"> </span>gui<span class="w"> </span>&lt;config_dir&gt;<span class="w"> </span>--port<span class="w"> </span><span class="m">8765</span><span class="w">      </span><span class="c1"># on the rig</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="c1"># then open http://localhost:8765</span>
 </code></pre></div>
+<p>Closing the browser tab does not stop octacam: press Ctrl-C in its shell, or use the
+GUI's shut-down button. When the connection drops, a take that is running finishes and
+octacam then stops. To keep it running, start it inside <code>tmux</code> on the rig.</p>
 <p>This runs octacam on the rig and tunnels the GUI to your browser — no need to
 expose the server on the network. octacam raises the websocket keepalive window
 so the preview stream survives a congested tunnel.</p>
+<p>If the page only says that octacam answers its own page, you reached it under
+another name than <code>localhost</code> (a tunnel shared with other computers, a proxy).
+Start octacam with <code>--host 0.0.0.0</code> for that, and read the warning below first.</p>
+<div class="admonition warning">
+<p class="admonition-title"><code>--host 0.0.0.0</code> has no login</p>
+<p>Anyone who can reach the rig over the network can then watch the cameras and
+start or stop recordings.</p>
+</div>
 <div class="admonition warning">
 <p class="admonition-title">Transcoding competes with capture</p>
 <p>Transcoding (via <code>octacam process</code>) is CPU-heavy and can cause dropped
