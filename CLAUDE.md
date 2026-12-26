@@ -163,6 +163,7 @@ the teardown in a fixed order (stop trigger → grab loops exit → writers drai
 sync check → `octacam_recording/recording_summary.json` + `timestamps.npz` +
 session-cache note). Subtleties that are easy to break:
 
+- **A running take holds an flock on its own provisional summary** (`Take.write_start_files` → `recording_format.hold_summary`, released in the teardown just before the final summary replaces it, as some network servers refuse to rename over a locked file, and when the monitor crashes). `recording_format.being_recorded(folder)` is the only test for "is this take still running": it works from any account and cache folder, unlike the capture marker. A provisional summary nobody holds is a take octacam died during. The folder is noted in the session cache at the start too, so such a take is listed.
 - **Plugin hooks dispatch OFF the controller lock** (a plugin's serial write can
   block on an ack), guarded by the `Take.hooks_done` event so a stop/abort can
   never overtake a not-yet-sent hardware arm.
@@ -815,7 +816,11 @@ hardware. The run side is `process_jobs`: `worker(jd)` yields the run's reporter
 (a `NullReporter` outside a detached job) and records done/cancelled/failed, and
 `pause_gate` holds a work unit while a gui/record has the cameras.
 
-**`process` never trusts an output that predates its source** (`process.is_stale`).
+**What `process` guarantees before it deletes anything** (`process.Batch` is one run's state). A folder being recorded into is skipped at planning, and `Batch.recorded_again` re-checks it (still the same `start_time_ns`, not running) before every transcode, transfer, grid and delete, since hours pass between them. `Batch.keep` holds each folder's reason to stay (any failure, a capture cut short: a provisional summary or `writer_failed`); such a capture is never deleted, not even with `--delete-source`. A config that does not load fails its recording only. `run_ffmpeg` fails an encode whose frame count differs from the summary's or that logged an error, because ffmpeg exits 0 after both a truncated and a damaged input; only a capture cut short, and grids, pass with a warning. A copy is verified by `transfer.file_digest(..., uncached=True)` (direct I/O, else dropped pages): a fresh copy read normally comes from this computer's page cache, never from the server. Files are deleted only while their size and mtime are those from before the copy.
+
+**Transcodes run `[transcode].jobs` at a time** (default 2), one thread each around its ffmpeg (at `nice` 19). Everything else stays on the main thread: the pause gate (entered only once no encode runs, so "paused" means the machine is free), counts, deletions. An interrupt calls `transcode.kill_encodes` until the pool is empty. `JobReporter` tracks items by index and shows the one started last; `--progress-style ffmpeg` runs one at a time.
+
+**`process` never trusts an output that predates its source** (`process.is_stale`), nor under `--no-transcode` an `.mp4` older than its take (`process._left_over`).
 A folder recorded into twice keeps the previous take's `*.mp4`/`grid.mp4` (the
 overwrite confirmation only replaces what the new take writes), which passed as
 finished work and were transferred as the new take's. mtime is the signal: an
