@@ -621,6 +621,43 @@ def pause_reasons(reporter: NullReporter, ignore_capture: bool = False) -> list[
     return reasons
 
 
+@contextlib.contextmanager
+def encodes_held(
+    reporter: NullReporter, ignore_capture: bool = False
+) -> Iterator[None]:
+    """Within it, the running ffmpegs stop where they are whenever the run should
+    pause (`hold_encodes`): their low priority does not keep them off the cores that a
+    recording needs, and an hour-long video takes hours. A transfer, or an encode on
+    the GPU, goes on to the next `pause_gate`.
+    """
+    from octacam.transcode import hold_encodes
+
+    ended = threading.Event()
+
+    def watch() -> None:
+        held = False
+        while not ended.wait(1.0):
+            reasons = pause_reasons(reporter, ignore_capture)
+            if reasons and hold_encodes(True):
+                if not held:
+                    log.info("Paused (%s). Resumes automatically.", "+".join(reasons))
+                held = True
+                reporter.set_paused(True, "+".join(reasons))
+            elif held and not reasons:
+                hold_encodes(False)
+                held = False
+                reporter.set_paused(False, None)
+                log.info("Resumed processing.")
+
+    watcher = threading.Thread(target=watch, name="pause-watch", daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        ended.set()
+        watcher.join()
+
+
 def pause_gate(
     reporter: NullReporter, *, unit: str, ignore_capture: bool = False
 ) -> None:

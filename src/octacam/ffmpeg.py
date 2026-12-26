@@ -134,6 +134,26 @@ def find_ffprobe() -> str:
     )
 
 
+def video_frames(video: Path) -> int | None:
+    """How many frames *video* holds, from its header (an `.mp4` has the count); None
+    when it cannot be read or there is no ffprobe.
+    """
+    try:
+        cmd = [find_ffprobe(), "-v", "error", "-select_streams", "v:0"]
+        cmd += ["-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(video)]
+        shown = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout
+        return int(shown.strip().rstrip(","))
+    except OSError, RuntimeError, ValueError, subprocess.SubprocessError:
+        return None
+
+
 def ffmpeg_source(exe: str) -> str:
     """Where *exe* sits in `find_ffmpeg`'s search, for `octacam doctor`."""
     key = _realpath(exe)
@@ -298,6 +318,11 @@ def _param_value(ffmpeg_params: str, names: tuple[str, ...]) -> str | None:
 def encoder_of(ffmpeg_params: str) -> str | None:
     """The video encoder named by an ffmpeg_params string (after -c:v), or None."""
     return _param_value(ffmpeg_params, _ENCODER_OPTS)
+
+
+def copies_video(ffmpeg_params: str) -> bool:
+    """Whether *ffmpeg_params* copy the video stream instead of encoding it."""
+    return _param_value(ffmpeg_params, _MONO_RULE_CODEC_OPTS) == "copy"
 
 
 def pix_fmt_of(ffmpeg_params: str) -> str | None:

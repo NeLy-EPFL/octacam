@@ -27,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
+from octacam.ffmpeg import video_frames
 from octacam.pulses import TimestampReport, analyze_timestamps, estimate_offset
 from octacam.recording_format import (
     RECORDING_SUMMARY_FILENAME,
@@ -36,6 +37,7 @@ from octacam.recording_format import (
     read_summary,
     recording_folder,
     recording_info_dir,
+    video_frame_count,
 )
 
 log = logging.getLogger("octacam")
@@ -231,6 +233,8 @@ def _check_summary(folder: Path, summary: dict, fps: float | None) -> RecordingC
         frames = int(meta.get("frames", 0) if ts is None else len(ts))
         cam = CameraCheck(name, frames)
         result.cameras.append(cam)
+        if problem := _short_video(folder, summary, meta):
+            result.problems.append(problem)
         if counted:
             _from_summary(cam, meta, filled)
             missed_flags = arrays.get(f"{name}/missed")
@@ -267,6 +271,23 @@ def _check_summary(folder: Path, summary: dict, fps: float | None) -> RecordingC
         )
     _cross_check(result, summary, reports, series)
     return result
+
+
+def _short_video(folder: Path, summary: dict, meta: dict) -> str | None:
+    """What is wrong when a camera's `.mp4` lacks frames of its take: octacam up to
+    0.3.3 did not look, and a transcode by hand does not either.
+    """
+    expected = video_frame_count(meta, summary)
+    video = (folder / (meta.get("file") or "?")).with_suffix(".mp4")
+    if not expected or is_provisional(summary) or meta.get("writer_failed"):
+        return None
+    count = video_frames(video) if video.is_file() else None
+    if count is None or count == expected:
+        return None
+    return (
+        f"{video.name} has {count} of the take's {expected} frames; while its capture "
+        "is still there, `octacam process --force` transcodes it again"
+    )
 
 
 def _from_summary(cam: CameraCheck, meta: dict, filled: bool) -> None:

@@ -305,13 +305,10 @@ def warn_if_transcoding() -> None:
         return
     if count:
         log.warning(
-            "%d octacam process run%s transcoding on this machine. They pause at "
-            "their next file/folder boundary while these cameras are in use "
-            "\N{EM DASH} "
-            "detached and foreground alike \N{EM DASH} and resume when they are free. "
-            "Files already being transcoded finish first (an hour or more for a long "
-            "video), at the lowest CPU priority. Use `octacam process "
-            "--ignore-capture` to opt out.",
+            "%d octacam process run%s transcoding on this machine. They pause while "
+            "these cameras are in use \N{EM DASH} detached and foreground alike "
+            "\N{EM DASH} and go on when they are free; only a video encoded on the GPU "
+            "is finished first. Use `octacam process --ignore-capture` to opt out.",
             count,
             " is" if count == 1 else "s are",
         )

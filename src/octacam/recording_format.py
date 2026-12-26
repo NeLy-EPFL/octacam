@@ -161,6 +161,17 @@ def read_summary(folder: str | Path) -> dict:
     return summary
 
 
+def video_frame_count(entry: dict, summary: dict) -> int | None:
+    """How many frames the video of *summary*'s camera *entry* holds, or None."""
+    frames = entry.get("frames")
+    if not isinstance(frames, int):
+        return None
+    if (summary.get("schema_version") or SCHEMA_VERSION) < 4:
+        # These summaries count the frames the writer dropped, which the video lacks.
+        frames -= entry.get("dropped") or 0
+    return frames
+
+
 def start_time_ns(summary: dict) -> int | None:
     """When the take started (wall clock), or None when *summary* does not say."""
     start = summary.get("start_time_ns")

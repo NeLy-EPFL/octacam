@@ -187,7 +187,8 @@ from the recorder's own accounting: per frame from `timestamps.npz` when it was
 saved, otherwise from the summary's per-camera counts, which are authoritative.
 The recorder's own `sync` verdict counts: a failed one is a problem. Unequal frame
 counts are only a warning when the take was aborted or stopped before its train
-ended (`completed` false). An interrupted take (above) fails the check, as does a
+ended (`completed` false). An `.mp4` with another number of frames than its take is a
+problem too. An interrupted take (above) fails the check, as does a
 folder whose summary or timestamps cannot be read (reported as *unreadable*).
 
 Recordings made before octacam counted pulses (summary `schema_version` < 4)

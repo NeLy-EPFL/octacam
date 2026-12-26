@@ -16,9 +16,10 @@ import fcntl
 import json
 import logging
 import os
+import threading
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from octacam import recording_format
@@ -150,7 +151,21 @@ def record_recording(folder: str | Path, session_id: str, kind: str = "gui") -> 
                 fresh = time is not None and time >= cutoff
                 (kept if fresh else dropped).append(e)
             _write_entries([*kept, entry])
-        for old in _existing([Path(e["folder"]) for e in dropped]):
+    except Exception as e:
+        log.warning("Could not update the recording cache: %s", e)
+        return
+    if dropped:
+        # A take is starting, and an old folder may be on a share that hangs.
+        threading.Thread(
+            target=_warn_untranscoded,
+            args=([Path(e["folder"]) for e in dropped],),
+            daemon=True,
+        ).start()
+
+
+def _warn_untranscoded(folders: list[Path]) -> None:
+    with suppress(OSError):
+        for old in _existing(folders):
             if recording_format.untranscoded(old):
                 log.warning(
                     "%s was recorded over %d days ago and is not transcoded yet: "
@@ -159,8 +174,6 @@ def record_recording(folder: str | Path, session_id: str, kind: str = "gui") -> 
                     old,
                     RETENTION_DAYS,
                 )
-    except Exception as e:
-        log.warning("Could not update the recording cache: %s", e)
 
 
 def _existing(folders: list[Path]) -> list[Path]:

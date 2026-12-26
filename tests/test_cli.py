@@ -2996,6 +2996,7 @@ def test_a_plugin_that_moves_a_take_steers_its_grids_and_a_rerun(tmp_path, monke
         extra_toml=_transfer_toml(dest_root) + '[[plugins]]\nname = "mover"\n',
     )
     (folder / "grid.mp4").unlink()  # built by this run
+    _set_start(folder, 1_000)
     renamed = dest_root / "Recording1"
 
     class MoverSteps(ProcessSteps):
@@ -3051,6 +3052,7 @@ def _deleting_recording(tmp_path, monkeypatch, delete_toml=True):
         return output
 
     monkeypatch.setattr("octacam.process.build_grid_video", build_grid)
+    monkeypatch.setattr("octacam.process.video_frames", lambda _video: 10)
     _forbid(monkeypatch, "octacam.process.transcode_file")
     return folder, dest_root / folder.name
 

@@ -252,8 +252,12 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - The check after a transfer reads the copy back from the server instead of this
   computer's memory, so a verified copy is one the server really returned. The check
   takes longer than before on a network share.
-- `octacam process` runs ffmpeg at the lowest CPU priority, so a recording that starts
-  meanwhile comes first.
+- `octacam process` stops the video it is encoding within about a second when octacam
+  uses the cameras, and goes on from there afterwards. Before, that video was finished
+  first, which could take hours. ffmpeg also runs at the lowest CPU priority.
+- `octacam process` counts the frames of an `.mp4` it finds, and `octacam check` too:
+  octacam up to 0.3.3 could leave one that lacks frames. Such a file fails the run and
+  its capture is kept; `--force` transcodes it again.
 - Date codes in `[transfer].directory` mean the day of the recording, not the day it is
   processed.
 - A run that leaves something undone says so and exits with an error: a grid that
@@ -399,6 +403,19 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - A take stopped early in ThorImage and processed again on its own keeps the frame
   timing it borrows from its day's completed takes.
 - The terminal keeps showing what you type after a synced 2-photon render.
+- `octacam process` with `delete_after_transfer` deletes a capture only when its `.mp4`
+  has every frame. It kept no count of an `.mp4` that was already there, and took a
+  `.raw` beside a `.mkv` of the same name for transcoded.
+- `octacam process` never writes over a recording at the destination whose start time it
+  cannot read, unless the files are the same. A folder without a summary could replace
+  another take of the same name.
+- A capture set to more than 1000 fps that the camera did not reach is transcoded; it was
+  refused each time.
+- `-c:v copy` works as encoder args of `octacam process`.
+- The videos of `octacam process` are on the disk before their captures are deleted, and
+  its ffmpeg ends with it when it is killed.
+- A take starts at once also when a folder recorded a month ago lies on a share that does
+  not answer.
 - "Overwrite?" now holds for the folder it names. Before, a folder that another browser
   chose in the meantime was overwritten instead.
 - A light edit just as a take starts can no longer replace the take's trigger with an

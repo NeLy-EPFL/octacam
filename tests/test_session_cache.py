@@ -2,6 +2,9 @@
 
 import datetime
 import os
+import threading
+
+from helpers import wait_until
 
 from octacam import session_cache
 from octacam.cli._common import warn_of_interrupted_takes
@@ -70,9 +73,12 @@ def test_a_recording_leaves_the_list_untranscoded_with_a_warning(
         session_cache.record_recording(folder, "s1")
     (done / "cam0.mp4").write_bytes(b"x")
     later = session_cache._now() + datetime.timedelta(days=31)
+    threads = threading.active_count()
     monkeypatch.setattr(session_cache, "_now", lambda: later)
     session_cache.record_recording(new, "s2")
     assert session_cache.all_folders() == [new.resolve()]
+    wait_until(lambda: caplog.messages)
+    wait_until(lambda: threading.active_count() == threads)
     (message,) = caplog.messages
     assert str(waiting.resolve()) in message
 
@@ -159,6 +165,28 @@ def test_retention_prunes_old_entries(cache_dir, tmp_path, monkeypatch):
     entries = session_cache._read_entries()
     assert [e["session"] for e in entries] == ["s_new"]  # the 60-day-old one pruned
     assert session_cache.last_folder() == fresh.resolve()
+
+
+def test_an_old_folder_on_a_dead_share_does_not_hold_up_a_take(
+    cache_dir, tmp_path, monkeypatch, caplog
+):
+    # Every Start notes the new take here, with the cameras waiting.
+    real_now = session_cache._now()
+    then = real_now - datetime.timedelta(days=60)
+    monkeypatch.setattr(session_cache, "_now", lambda: then)
+    session_cache.record_recording(_make(tmp_path, "old"), "s_old")
+    monkeypatch.setattr(session_cache, "_now", lambda: real_now)
+    share_answers = threading.Event()
+
+    def untranscoded(_folder):
+        assert share_answers.wait(20)
+        return True
+
+    monkeypatch.setattr(session_cache.recording_format, "untranscoded", untranscoded)
+    session_cache.record_recording(_make(tmp_path, "new"), "s_new")
+    assert "is not transcoded yet" not in caplog.text
+    share_answers.set()
+    wait_until(lambda: "is not transcoded yet" in caplog.text)
 
 
 def test_corrupt_lines_are_skipped(cache_dir, tmp_path):

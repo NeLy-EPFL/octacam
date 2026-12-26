@@ -26,7 +26,9 @@ START = time.time_ns() - 10 * 86400 * 10**9  # a take of ten days ago
 
 @pytest.fixture(autouse=True)
 def fakes(monkeypatch, caplog):
-    """Transcodes write the source's bytes behind `mp4:`; grids write `grid`."""
+    """Transcodes write the source's bytes behind `mp4:`; grids write `grid`. A video
+    has the take's 5 frames, or 3 when its bytes say `short`.
+    """
     caplog.set_level(logging.INFO, logger="octacam")
 
     def transcode(source, output, **_kwargs):
@@ -38,8 +40,12 @@ def fakes(monkeypatch, caplog):
             output.write_bytes(b"grid")
         return output
 
+    def frames(video):
+        return 3 if b"short" in video.read_bytes() else 5
+
     monkeypatch.setattr(process_mod, "transcode_file", transcode)
     monkeypatch.setattr(process_mod, "build_grid_video", grid)
+    monkeypatch.setattr(process_mod, "video_frames", frames)
 
 
 def _recording(folder, cameras=("cam0",), *, start=START, toml="", **summary):
@@ -156,7 +162,8 @@ def test_a_take_recorded_into_the_folder_during_the_run_is_kept(tmp_path, monkey
     def transcode(source, output, **_kwargs):
         transcoded.append(source.name)
         output.write_bytes(b"old take")
-        _recording(folder, ["cam0", "cam1"], start=START + 1, toml=toml)
+        if source.parent == folder:
+            _recording(folder, ["cam0", "cam1"], start=START + 1, toml=toml)
         return output
 
     monkeypatch.setattr(process_mod, "transcode_file", transcode)
@@ -194,7 +201,7 @@ def test_only_a_copy_with_the_same_content_replaces_the_local_one(
     folder = _recording(tmp_path / "rec", toml=toml)
     copy = tmp_path / "dest" / "rec" / "cam0.mp4"
     if damage == "before":
-        copy.parent.mkdir(parents=True)
+        _recording(copy.parent, [])  # an earlier transfer of this take
         copy.write_bytes(b"mp4:????")
         assert _run(folder) is None
         assert copy.read_bytes() == b"mp4:cam0" and not folder.exists()
@@ -252,11 +259,105 @@ def test_a_rerun_after_delete_source_still_builds_grids_and_transfers(tmp_path):
 def test_a_missing_capture_with_an_old_video_is_not_finished(tmp_path, caplog):
     folder = _recording(tmp_path / "rec", toml=_transfer(tmp_path))
     (folder / "cam0.mkv").unlink()
-    (folder / "cam0.mp4").write_bytes(b"earlier take")
+    (folder / "cam0.mp4").write_bytes(b"earlier take, short")
     os.utime(folder / "cam0.mp4", ns=(START - 10**9, START - 10**9))
-    _run(folder)
+    assert _run(folder) == "1 video(s) missing"
     assert "but it is missing" in caplog.text
     assert not (tmp_path / "dest").exists()
+
+
+@pytest.mark.parametrize("transcode", [True, False])
+def test_a_video_that_lacks_frames_never_replaces_its_capture(
+    tmp_path, caplog, transcode
+):
+    # octacam up to 0.3.3 kept what a failed ffmpeg had written.
+    toml = _transfer(tmp_path, delete=True)
+    folder = _recording(tmp_path / "rec", ["cam0", "cam1"], toml=toml)
+    (folder / "cam0.mp4").write_bytes(b"short")
+    (folder / "cam1.mp4").write_bytes(b"whole")
+    message = "1 video(s) that lack frames"
+    assert _run(folder, transcode=transcode) == message
+    assert "cam0.mp4 has 3 of the take's 5 frames" in caplog.text
+    assert {"cam0.mkv", "cam1.mkv"} <= set(_names(folder))
+    assert _run(folder, force=True) is None
+    assert not folder.exists()
+    assert (tmp_path / "dest/rec/cam0.mp4").read_bytes() == b"mp4:cam0"
+
+
+def test_a_capture_the_summary_does_not_list_is_kept(tmp_path, caplog):
+    # A `.raw` from before the rig's video format changed, beside the `.mkv` whose
+    # `.mp4` has the name that its own would have.
+    folder = _recording(tmp_path / "rec", toml=_transfer(tmp_path, delete=True))
+    (folder / "cam0.raw").write_bytes(b"another capture")
+    os.utime(folder / "cam0.raw", ns=(START, START))
+    assert _run(folder) is None
+    assert (folder / "cam0.raw").read_bytes() == b"another capture"
+    assert "not known to be at" in caplog.text
+
+
+def test_a_capture_newer_than_its_video_is_kept(tmp_path, monkeypatch):
+    folder = _recording(tmp_path / "rec", toml=_transfer(tmp_path, delete=True))
+    real = process_mod.transfer_folder
+
+    def transfer(source, *args, **kwargs):
+        result = real(source, *args, **kwargs)
+        (source / "cam0.mkv").write_bytes(b"recorded meanwhile")
+        later = time.time() + 60
+        os.utime(source / "cam0.mkv", (later, later))
+        return result
+
+    monkeypatch.setattr(process_mod, "transfer_folder", transfer)
+    assert _run(folder) is None
+    assert (folder / "cam0.mkv").read_bytes() == b"recorded meanwhile"
+
+
+@pytest.mark.parametrize("new_start", [1, 0], ids=["recorded", "being recorded"])
+def test_a_take_recorded_during_the_last_comparison_is_kept(
+    tmp_path, monkeypatch, new_start
+):
+    toml = _transfer(tmp_path, delete=True)
+    folder = _recording(tmp_path / "rec", toml=toml)
+
+    locks = []
+
+    def compare(*_args):
+        running = not new_start
+        _recording(folder, start=START + new_start, toml=toml, provisional=running)
+        if running:
+            locks.append(hold_summary(folder))
+        return []
+
+    monkeypatch.setattr(process_mod, "unaccounted_files", compare)
+    assert _run(folder) == "1 recording(s) replaced by a new take"
+    assert (folder / "cam0.mkv").exists()
+    for lock in locks:
+        lock.close()
+
+
+def test_a_folder_that_cannot_be_deleted_fails_the_run(tmp_path, monkeypatch, caplog):
+    folder = _recording(tmp_path / "rec", toml=_transfer(tmp_path, delete=True))
+
+    def rmtree(_path):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(process_mod.shutil, "rmtree", rmtree)
+    assert _run(folder) == "1 local recording(s) not removed"
+    assert "is on the same disk as the recording" in caplog.text  # no share there
+
+
+def test_with_a_wrong_clock_the_only_copy_is_still_used(tmp_path, caplog):
+    # The computer's clock was corrected after the take: its `.mp4` looks older than
+    # the take, and its capture is gone.
+    toml = _transfer(tmp_path)
+    folder = _recording(tmp_path / "rec", ["cam0", "cam1"], toml=toml)
+    for name, content in (("cam0", b"whole"), ("cam1", b"short")):
+        (folder / f"{name}.mkv").unlink()
+        (folder / f"{name}.mp4").write_bytes(content)
+        os.utime(folder / f"{name}.mp4", ns=(START - 10**9, START - 10**9))
+    message = "1 video(s) missing; 1 video(s) of an earlier take refused"
+    assert _run(folder, transcode=False) == message
+    assert _names(tmp_path / "dest/rec") == ["cam0.mp4"]
+    assert "look at it before you delete it" in caplog.text
 
 
 # ------------------------------------------------------- one bad recording
@@ -287,6 +388,29 @@ def test_a_failed_grid_fails_the_run_and_keeps_the_recording(tmp_path, monkeypat
 
 
 # ------------------------------------------------------------- destinations
+
+
+@pytest.mark.parametrize("whose", ["ours", "theirs", "theirs is unreadable"])
+def test_a_recording_without_a_start_never_replaces_another(tmp_path, caplog, whose):
+    # A folder without a summary goes to its bare name, which many takes have.
+    toml = _transfer(tmp_path, delete=True)
+    folder = _recording(tmp_path / "001", toml=toml)
+    dest = _recording(tmp_path / "dest" / "001")
+    (dest / "cam0.mkv").unlink()
+    (dest / "cam0.mp4").write_bytes(b"another take")
+    bad = recording_summary_path(folder if whose == "ours" else dest)
+    if whose.endswith("unreadable"):
+        bad.write_text("{")
+    else:
+        bad.unlink()
+    assert _run(folder) == "1 file(s) failed to transfer"
+    assert "already holds a different recording" in caplog.text
+    assert (dest / "cam0.mp4").read_bytes() == b"another take"
+    assert (folder / "cam0.mkv").exists()
+    (dest / "cam0.mp4").write_bytes(b"mp4:cam0")  # the same one
+    if whose != "theirs is unreadable":
+        (dest / "octacam_recording/octacam_config.toml").write_text(toml)
+        assert _run(folder) is None
 
 
 @pytest.mark.parametrize("relative", ["/abs/elsewhere/rec", "../../rec"])
@@ -432,6 +556,28 @@ def test_a_pause_waits_for_every_running_encode(tmp_path, monkeypatch):
     thread.join(20)
     assert result == [None]
     assert paused == [(True, set()), (False, set())]
+
+
+def test_an_interrupt_kills_until_no_encode_is_left(tmp_path, monkeypatch):
+    # One may only be about to start its ffmpeg at the first kill.
+    encodes = _Encodes(monkeypatch)
+    folder = _recording(tmp_path / "rec", ["a", "b", "c"])
+    kills = []
+
+    def kill():
+        kills.append(1)
+        if len(kills) == 3:
+            encodes.release("a", "b")
+
+    class Reporter(NullReporter):
+        def item_started(self, index, total, path):
+            if index == 2:
+                raise KeyboardInterrupt
+
+    monkeypatch.setattr(process_mod, "kill_encodes", kill)
+    with pytest.raises(KeyboardInterrupt):
+        _run(folder, reporter=Reporter())
+    assert len(kills) >= 3 and not encodes.running
 
 
 def test_a_job_shows_the_encode_started_last(tmp_path):

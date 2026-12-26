@@ -71,7 +71,7 @@ def _control_live_job(
 
 @command
 def jobs_pause(job_id: _JobArg = None, verbose: Verbose = False) -> None:
-    """Pause a running detached job (it parks at its next file/folder boundary)."""
+    """Pause a running detached job (a copy, or an encode on the GPU, ends first)."""
     from octacam import process_jobs
 
     _control_live_job(job_id, "pause", process_jobs.pause, "Requested pause of job %s.")

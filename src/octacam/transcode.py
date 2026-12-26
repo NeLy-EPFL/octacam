@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -22,12 +23,14 @@ from pathlib import Path
 from octacam.ffmpeg import (
     DEFAULT_PIX_FMT,
     VF_OPTS,
+    copies_video,
     find_ffmpeg,
     nvenc_encoder,
     output_args,
     quiet_argv,
     rawvideo_input_args,
     split_opts,
+    video_frames,
 )
 from octacam.files import file_stamp, flock_held, partial_glob, partial_path
 
@@ -96,11 +99,12 @@ def transcode_file(
     summary) are required, and *frames* (else the file size) sizes the bar. An
     encoded input uses *width*/*height* only to make a gray output 4:2:0.
 
-    *output* appears only when it holds the whole capture: exactly *frames*
-    frames (when known, and the encoder args keep the count), no error reported by
-    ffmpeg, and a source that did not change meanwhile (a take still being
-    recorded). Else it raises. A *cut_short* capture (its writer or octacam died)
-    has errors at its end and an unknown count, so those are only warned about.
+    *output* appears only when it holds the whole capture and is on the disk:
+    exactly *frames* frames (when known, and the encoder args keep the count), no
+    error reported by ffmpeg, and a source that did not change meanwhile (a take
+    still being recorded). Else it raises. A *cut_short* capture (its writer or
+    octacam died) has errors at its end and an unknown count, so those are only
+    warned about.
     """
     src, output = Path(src), Path(output)
     total_frames = frames
@@ -124,6 +128,8 @@ def transcode_file(
     # Built before the temp exists: no ffmpeg or bad quoting leaves the folder alone.
     exe = find_ffmpeg(require_encoder=nvenc_encoder(ffmpeg_params))
     cmd = [exe, *input_args, *output_args(ffmpeg_params, frame_size)]
+    expected = total_frames if keeps_frame_count(ffmpeg_params) else None
+    copied = copies_video(ffmpeg_params)
     before, start = file_stamp(src), time.monotonic()
     with atomic_output(output) as tmp:
         encoded = run_ffmpeg(
@@ -131,10 +137,14 @@ def transcode_file(
             src,
             on_progress=on_progress,
             total_frames=total_frames,
-            expect_frames=total_frames if _keeps_frame_count(ffmpeg_params) else None,
+            expect_frames=None if copied else expected,
             lenient=cut_short,
             raw_output=raw_output,
         )
+        if copied:  # ffmpeg counts no frame then
+            encoded = video_frames(tmp) or 0
+            if expected is not None and encoded != expected and not cut_short:
+                raise RuntimeError(f"it has {encoded} of {expected} frames")
         if file_stamp(src) != before:
             raise RuntimeError(
                 "it changed while it was transcoded (is it still being recorded?)"
@@ -150,7 +160,7 @@ def transcode_file(
     return output
 
 
-def _keeps_frame_count(ffmpeg_params: str) -> bool:
+def keeps_frame_count(ffmpeg_params: str) -> bool:
     """Whether one frame comes out per frame in: no rate, trim or select."""
     tokens = shlex.split(ffmpeg_params)
     filters = split_opts(tokens, VF_OPTS)[1]
@@ -229,6 +239,9 @@ def atomic_output(output: Path):
         _sweep_orphan_partials(output, keep=tmp)
         try:
             yield tmp
+            if lock is not None:
+                # What it was made from may be deleted next.
+                os.fsync(lock.fileno())
             os.replace(tmp, output)  # inside the try: a failed rename cleans up
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -242,7 +255,7 @@ def atomic_output(output: Path):
 # --- running ffmpeg ----------------------------------------------------------------
 
 
-# The ffmpegs running now, so that a cancel can end those of other threads.
+# The ffmpegs running now, so that a cancel or a pause reaches those of other threads.
 _running: set[subprocess.Popen] = set()
 
 
@@ -251,6 +264,19 @@ def kill_encodes() -> None:
     for proc in list(_running):
         with contextlib.suppress(OSError):
             proc.kill()
+
+
+def hold_encodes(hold: bool) -> int:
+    """Stop the running ffmpegs where they are, or let them go on; return how many.
+    Not one that encodes on the GPU: it needs little CPU, and stopped it would keep an
+    encoder session that a recording may want.
+    """
+    signum = signal.SIGSTOP if hold else signal.SIGCONT
+    held = [proc for proc in list(_running) if "_nvenc" not in str(proc.args)]
+    for proc in held:
+        with contextlib.suppress(OSError):
+            proc.send_signal(signum)
+    return len(held)
 
 
 def run_ffmpeg(
@@ -264,7 +290,9 @@ def run_ffmpeg(
     raw_output: bool = False,
 ) -> int:
     """Run the ffmpeg argv *args* (executable first) for *src*, at the lowest CPU
-    priority (a recording may start meanwhile); return the frames it encoded.
+    priority (which counts within one terminal or service only: the kernel shares a
+    core equally between those); return the frames it encoded. It ends with octacam,
+    even one that is killed.
     Raises RuntimeError on failure. With *raw_output* ffmpeg's own output goes to
     the terminal; otherwise its progress feeds *on_progress* and its messages are
     shown only when something is wrong.
@@ -276,9 +304,12 @@ def run_ffmpeg(
     It owns the reporting flags (-nostdin, -hide_banner, -loglevel, -progress,
     -stats, -nostats) and drops any in *args*: pass only inputs and outputs.
     """
-    nice = shutil.which("nice")
+    prefix = []
+    for command in (["setpriv", "--pdeathsig", "KILL"], ["nice", "-n", "19"]):
+        if shutil.which(command[0]):
+            prefix += command
     proc = subprocess.Popen(
-        [*([nice, "-n", "19"] if nice else []), *_reporting_args(args, raw_output)],
+        [*prefix, *_reporting_args(args, raw_output)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

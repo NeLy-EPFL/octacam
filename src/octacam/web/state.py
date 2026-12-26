@@ -172,8 +172,8 @@ class AppState:
 
     def refresh_jobs(self) -> bool:
         """Re-read the detached processing jobs into `jobs`; True when it
-        changed. A job that is live while this GUI is open pauses at its next
-        step boundary (the session marks capture-active); this only makes that
+        changed. A job that is live while this GUI is open pauses, at the latest at
+        its next step boundary (the session marks capture-active); this only makes that
         visible. A job seen live during this session that has since ended is
         listed under `ended`, so the GUI can say so. Fail-soft; never raises.
         """
