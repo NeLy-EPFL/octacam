@@ -6,6 +6,7 @@ import logging
 import os
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -225,6 +226,58 @@ def test_gui_reports_cameras_in_use(tmp_path, monkeypatch, error_type, expected)
     ctrl = captured["controller"]
     assert ctrl.ready is False
     assert (ctrl.init_error or "").startswith(expected)
+
+
+def test_gui_shuts_down_while_a_request_hangs(tmp_path, monkeypatch):
+    # The teardown finalizes the take and releases the cameras: a request that
+    # never returns (a hung share or port) must not keep it waiting.
+    import urllib.error
+    import urllib.request
+
+    from octacam import serial_ports
+
+    (tmp_path / "octacam_config.toml").write_text(
+        'backend = "fake"\n[[cameras]]\nserial_number = "FAKE-0"\n'
+        f'[record]\ndirectory = "{tmp_path / "rec"}"\n'
+    )
+    hanging, release = threading.Event(), threading.Event()
+
+    def hang():
+        hanging.set()
+        release.wait(60)
+        return []
+
+    monkeypatch.setattr(serial_ports, "list_serial_ports", hang)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/api"
+
+    def ask() -> None:
+        while not hanging.is_set():  # refused until the server is up
+            try:
+                urllib.request.urlopen(f"{url}/serial/ports")
+            except urllib.error.HTTPError as e:  # dropped by the shutdown
+                e.close()
+            except OSError:
+                time.sleep(0.1)
+
+    def shut_down() -> None:
+        hanging.wait(30)
+        urllib.request.urlopen(f"{url}/shutdown", data=b"").close()
+
+    for target in (ask, shut_down):
+        threading.Thread(target=target, daemon=True).start()
+    late = threading.Timer(30, release.set)  # so that a failure ends too
+    late.start()
+    result = runner.invoke(
+        app, ["gui", str(tmp_path), "--port", str(port), "--no-browser"]
+    )
+    ended_first = not release.is_set()
+    late.cancel()
+    release.set()
+    assert result.exit_code == 0, result.output
+    assert hanging.is_set() and ended_first
 
 
 def _fake_camera_system(cam):

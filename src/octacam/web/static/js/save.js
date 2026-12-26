@@ -1,6 +1,6 @@
 // Save dialog: persist sensor params (.pfs) and/or the display layout (.toml)
 // to the active config dir or a new sibling config dir. The browser owns the
-// display state (runtime rotate/flip + tile layout), so it sends it up.
+// tile layout, so it sends the display state up.
 
 import { api, Modal } from "./util.js";
 
@@ -89,8 +89,6 @@ export class SaveDialog extends Modal {
     this._syncButtons();
 
     if (r && r.ok) {
-      // Fold runtime rotate/flip into the base so it isn't double-applied.
-      if (this.display.checked) this.grid.commitRuntime();
       this.notify("info", `Configuration saved to ${r.data?.config_dir || target}`);
       this.close();
     } else if (r) {

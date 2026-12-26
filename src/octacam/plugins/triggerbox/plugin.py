@@ -35,6 +35,7 @@ default, which an arm may take over.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -280,6 +281,10 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             )
         # A tab edit re-arms the board only during an (indefinite) preview arm.
         self._preview_armed = False
+        # Counts the adopted edits of the camera lines and lights (set_spec), so a
+        # tab can tell a newer program from an older one.
+        self._spec_rev = 0
+        self._spec_lock = threading.Lock()
 
     @classmethod
     def from_options(cls, options: dict) -> TriggerboxPlugin:
@@ -441,15 +446,25 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         return {
             **super().status(),
             "guard_us": self._strobe_guard_us,
-            "cameras": [asdict(c) for c in self._cameras],
-            "lights": [asdict(lt) for lt in self._lights],
         }
 
     def link_status(self) -> dict:
-        """The base fields plus the dim levels: every status, state push and
-        reconnect reply carries them, so each tab shows what the board outputs.
+        """The base fields, the dim levels and the light program: every status,
+        state push and reconnect reply carries them, so each tab shows what the
+        board outputs and what a take will arm.
         """
-        return {**super().link_status(), "dim": self._dim_list()}
+        return {
+            **super().link_status(),
+            "dim": self._dim_list(),
+            **self._spec_status(),
+        }
+
+    def _spec_status(self) -> dict:
+        return {
+            "spec_rev": self._spec_rev,
+            "cameras": [asdict(c) for c in self._cameras],
+            "lights": [asdict(lt) for lt in self._lights],
+        }
 
     # -------------------------------------------------- dim outputs
 
@@ -716,26 +731,23 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         self._cancel()
         self._set_state("idle")
 
-    def on_ws_message(self, message: dict, client_id: int) -> bool:
-        """Adopt a camera/light edit the tab pushes, so the preview arm and the
-        timing follow the tab. A running preview is re-armed with it: a same-fps
-        re-arm keeps the board's frame clock and takes effect at the next edge,
-        so the exposing cameras never see a stray trigger.
+    def set_spec(self, spec: dict) -> None:
+        """Adopt an edit of the camera lines and lights (a tab's) as the one
+        program: every tab shows it, and a preview or a take arms it. A running
+        preview is re-armed with it: a same-fps re-arm keeps the board's frame
+        clock and takes effect at the next edge, so the exposing cameras never see
+        a stray trigger.
         """
-        if not isinstance(message, dict) or message.get("type") != "triggerbox_spec":
-            return False
-        spec = message.get("spec")
-        if not isinstance(spec, dict):
-            return True  # ours, but malformed
-        new_cams = self._cameras_from_spec(spec)
-        new_lights = self._lights_from_spec(spec)
-        changed = new_cams != self._cameras or new_lights != self._lights
-        self._cameras = new_cams
-        self._lights = new_lights
-        # The tab also pushes on redraws: re-arm only on a real change.
-        if changed and self._preview_armed and self._link.is_open:
-            self._arm(spec, recording=False)
-        return True
+        with self._spec_lock:
+            cameras = self._cameras_from_spec(spec)
+            lights = self._lights_from_spec(spec)
+            if cameras == self._cameras and lights == self._lights:
+                return
+            self._cameras, self._lights = cameras, lights
+            self._spec_rev += 1
+            if self._preview_armed and self._link.is_open:
+                self._arm(spec, recording=False)
+            self._push_state()
 
     # -------------------------------------------------- arming
 
@@ -868,6 +880,12 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             if error is not None:
                 raise HTTPException(409, error)
             return {"dim": self._dim_list()}
+
+        @router.put("/api/triggerbox/spec")
+        def put_spec(spec: dict = Body()):
+            """Set the camera lines and lights: `{"fps", "cameras", "lights"}`."""
+            self.set_spec(spec)
+            return self._spec_status()
 
         @router.get("/api/triggerbox/exposures")
         def get_exposures():

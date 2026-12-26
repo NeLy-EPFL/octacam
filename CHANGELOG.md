@@ -11,6 +11,14 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Added
 
+- A bar above the cameras, on every tab, shows the running take: time left, lost frames,
+  how long the disk will last, the worst message so far, and **Stop**. The time left is
+  also in the browser tab's title. Afterwards the bar says where the take was saved, how
+  many frames each camera has, and whether they are aligned.
+- A camera that stops delivering frames during a take is marked **NO FRAMES** on its
+  image, and missed trigger pulses are counted beside dropped frames.
+- A note names the cameras whose rotation or flips are not saved in the config: octacam
+  starts with the config's again unless you save them.
 - `octacam process` transcodes two videos at once, which finishes a multi-camera
   recording sooner. `[transcode].jobs` in the rig's config sets another number (`1` on a
   small machine).
@@ -194,6 +202,17 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- Rotation and flips are the same in every browser and are locked during a take, since
+  they are part of its video.
+- The triggerbox tab shows one light program, the server's, in every browser. A take
+  uses it whichever browser starts the take.
+- A user's folder name comes back on the same day only, also after a restart. On another
+  day, or for a first-time user, the config's dated folder is used.
+- `Ctrl+Enter` and `Ctrl+S` also work while you type in a field: the value is applied
+  first. If the last change was refused, the recording does not start.
+- octacam refuses requests that come from other web pages. Scripts and `curl` work as
+  before.
+- A hidden or minimized browser tab no longer asks the rig for preview images.
 - The check after a transfer reads the copy back from the server instead of this
   computer's memory, so a verified copy is one the server really returned. The check
   takes longer than before on a network share.
@@ -325,6 +344,19 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- A rotated camera was shown unrotated after a page reload or in a second browser, and a
+  rotation tried during a take stayed on screen although the videos did not have it.
+- A page left open from an earlier octacam could show, and save, the old rig's cameras.
+  It now reloads by itself.
+- A hung network share could block **Stop**, **Shut down** and `Ctrl+C`. The Ready strip
+  now names the share that does not answer.
+- The Ready strip called a folder ready that could not be written, and did not follow a
+  changed path.
+- Emptying the FPS or duration field set 0.01, which could freeze the page for minutes.
+  The field now goes back to its last value.
+- "Recording finished" no longer hides the error of the take that just ended.
+- Camera settings no longer stay grayed out after a take, reconnecting no longer repeats
+  the event log, and Escape closes only the top dialog.
 - `octacam process` leaves a take alone while it is being recorded, also when another
   account records it. It used to transcode the unfinished videos and could then delete
   them.

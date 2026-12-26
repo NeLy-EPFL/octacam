@@ -21,7 +21,19 @@
   <div id="update-banner" class="hidden"></div>
   <div id="jobs-banner" class="hidden" role="status" aria-live="polite"></div>
 
-  <main id="grid"></main>
+  <div id="stage">
+    <!-- The running take, or how the last one ended (js/takebar.js). -->
+    <div id="take-bar" hidden>
+      <span id="take-state"></span>
+      <span id="take-time" title="Until the take ends, or its length so far when a plugin ends it"></span>
+      <span id="take-loss" title="Lost frames of all cameras. Missed: trigger pulses a camera gave no frame for."></span>
+      <span id="take-disk" title="Free space where this take is recorded, as the time it lasts at this take's rate once that is known"></span>
+      <span id="take-note"></span>
+      <button type="button" id="take-stop" title="The Record tab's button, from any tab">Stop</button>
+    </div>
+    <main id="grid"></main>
+  </div>
+  <div id="take-live" class="visually-hidden" role="status"></div>
 
   <div id="sidebar-resizer" title="Drag to resize the control panel"></div>
 
@@ -83,7 +95,7 @@
               title="Fly folder, e.g. Fly2">
             <span class="take-sep">/</span>
             <input id="take-take" type="text" spellcheck="false" class="take-short"
-              title="Take folder, e.g. 001; it counts up by itself after each recording">
+              title="Take folder, e.g. 001: its number counts up after each recording; a name without one gets _002">
             <button type="button" id="next-fly-btn" class="btn"
               title="Move on to the next fly: Fly number +1, take back to 001">Next fly</button>
           </div>
@@ -260,7 +272,9 @@
           </span>
         </div>
         <button type="button" id="view-reset" class="btn wide"
-          title="Clear all rotation and flips for the selected camera">Reset</button>
+          title="Go back to the rotation and flips saved in the config, for the selected camera">Reset</button>
+        <span id="view-locked" class="hint" hidden>Rotation and flips are part of the
+          video, so they are locked during a take.</span>
         <label class="center" title="Overlay centering crosshairs on every preview tile">
           <input type="checkbox" id="display-cross"> Display cross</label>
       </fieldset>
@@ -305,6 +319,8 @@
 
     <div id="events"></div>
     <div id="footer">
+      <div id="unsaved-note" class="hidden"
+        title="Recordings use the rotation on screen, but octacam starts with the config's again. Keep this one with the Save button below."></div>
       <div id="footer-status">
         <span id="version"></span>
         <span id="conn-state" title="Live connection status to the octacam server"></span>

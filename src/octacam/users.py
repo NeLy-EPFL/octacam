@@ -6,8 +6,8 @@ gives each plugin its per-user options (`[users.MD.twophoton] source = ...`,
 the ones a plugin lists in `Plugin.user_options`). Users live in the rig's own
 config, so each rig keeps its own (two microscopes rarely share paths); adding
 one appends a self-contained block to that file and touches nothing else in
-it. Which user was last chosen on this machine, and each user's last
-recording folder name, are remembered in octacam's cache.
+it. Which user was last chosen on this machine, and each user's recording folder
+name of today, are remembered in octacam's cache.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 import tomllib
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -159,14 +160,28 @@ def path_status(path: str) -> str:
 # ------------------------------------------------- per-machine memory
 
 
+def _today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
 @dataclass
 class UserMemory:
     """What this machine remembers for a rig: the last user, and each user's
-    last recording folder name (so switching user brings back theirs).
+    recording folder name (`folders`, "" for no user) with the day they last
+    changed it. It comes back that day only: another day's takes start from the
+    config's template.
     """
 
     last_user: str = ""
-    relative_by_user: dict[str, str] = field(default_factory=dict)
+    folders: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def set_folder(self, initials: str, name: str) -> None:
+        self.folders[initials] = {"name": name, "date": _today()}
+
+    def folder(self, initials: str) -> str:
+        """*initials*' folder name of today, else ""."""
+        entry = self.folders.get(initials, {})
+        return entry.get("name", "") if entry.get("date") == _today() else ""
 
 
 def _memory_file() -> Path:
@@ -184,9 +199,12 @@ def load_memory(config_dir: str | Path) -> UserMemory:
         data = json.loads(_memory_file().read_text()).get(_rig_key(config_dir), {})
         return UserMemory(
             last_user=str(data.get("last_user", "")),
-            relative_by_user=dict(data.get("relative_by_user", {})),
+            folders={
+                user: {"name": str(entry["name"]), "date": str(entry["date"])}
+                for user, entry in data.get("folders", {}).items()
+            },
         )
-    except OSError, ValueError, AttributeError:
+    except OSError, ValueError, AttributeError, LookupError, TypeError:
         return UserMemory()
 
 
@@ -200,7 +218,7 @@ def save_memory(config_dir: str | Path, memory: UserMemory) -> None:
         data = {}
     data[_rig_key(config_dir)] = {
         "last_user": memory.last_user,
-        "relative_by_user": memory.relative_by_user,
+        "folders": memory.folders,
     }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,7 +238,7 @@ def settings_for_user(
     pinned: Collection[str] = (),
 ) -> dict:
     """The settings changes choosing *initials* makes: the user, their
-    transfer directory (else the rig's), and their remembered folder name.
+    transfer directory (else the rig's), and *relative_directory* unless None.
     *pinned*: the config keys the launch's `--set` gave; those win over the
     user's (`transfer.directory`: a test take to /tmp stays there).
     ValueError for an unknown user ("" clears the choice).
@@ -235,7 +253,7 @@ def settings_for_user(
         changes["transfer_directory"] = (
             user.transfer_directory if user else ""
         ) or rig_transfer
-    if relative_directory:
+    if relative_directory is not None:
         changes["relative_directory"] = relative_directory
     return changes
 

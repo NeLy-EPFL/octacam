@@ -61,6 +61,14 @@ def router(state: AppState) -> APIRouter:
         # A node-map snapshot would contend with the record grab loops.
         if controller.recording_active:
             raise HTTPException(409, "Cannot save the config while recording")
+        # A page that shows another rig must not write its cameras into this one.
+        known = {c.serial_number for c in controller.camera_system}
+        unknown = {c.serial for c in req.cameras} - known - set(state.camera_configs())
+        if unknown:
+            raise HTTPException(
+                409,
+                f"This rig has no camera {', '.join(sorted(unknown))}: reload the page",
+            )
         try:
             saved = config_writer.save_rig_config(
                 controller,
@@ -88,6 +96,7 @@ def router(state: AppState) -> APIRouter:
         # even if applying it to the cameras fails (a 500, not a refused save).
         if saved.raw is not None:
             state.adopt_config(saved.raw)
+            state.broadcast_system()  # what is saved now, for every browser
         return {
             "status": "ok",
             "config_dir": str(saved.directory),

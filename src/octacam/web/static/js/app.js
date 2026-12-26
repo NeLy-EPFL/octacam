@@ -14,6 +14,7 @@ import { SaveDialog } from "./save.js";
 import { ShutdownDialog } from "./shutdown.js";
 import { DirPicker } from "./dirpicker.js";
 import { ReadyStrip } from "./ready.js";
+import { TakeBar } from "./takebar.js";
 import { UsersPanel } from "./users.js";
 import { initShortcuts } from "./shortcuts.js";
 import { initUpdateBanner } from "./update.js";
@@ -24,8 +25,10 @@ const byId = (id) => document.getElementById(id);
 // Room for the backlog the server replays on (re)connect plus the live tail.
 const MAX_EVENTS = 200;
 const events = [];
+const shownEvents = new Set(); // the server's, by id: it replays them on a reconnect
 
 function addEvent(evt) {
+  if (evt.id != null) shownEvents.add(evt.id);
   events.push(evt);
   while (events.length > MAX_EVENTS) events.shift();
   const list = byId("events");
@@ -84,6 +87,7 @@ async function main() {
   let initError = system.init_error || null;
   let recordingActive = false;
   let recordingsMade = 0; // this session's, for "Shut down & process"
+  let reloading = false; // see applySystem
 
   // The grid's view spec (per-tile resolution, crop, pause) goes up at most
   // once per animation frame, and only when it changed.
@@ -92,17 +96,20 @@ async function main() {
   function sendViewNow() {
     viewRaf = 0;
     if (!grid) return;
-    const cameras = grid.getViewSpec();
+    // A hidden tab asks for no frames: encoding them costs the rig as much.
+    const cameras = document.hidden ? grid.pausedViewSpec() : grid.getViewSpec();
     const json = JSON.stringify(cameras);
     if (json === lastViewJson) return;
     if (conn.send({ type: "view", cameras })) lastViewJson = json;
   }
   function scheduleViewSend() {
-    if (!viewRaf) viewRaf = requestAnimationFrame(sendViewNow);
+    if (document.hidden) sendViewNow(); // no animation frame runs there
+    else if (!viewRaf) viewRaf = requestAnimationFrame(sendViewNow);
   }
   // devicePixelRatio can change (browser zoom, another monitor) with no
   // element resize.
   window.addEventListener("resize", scheduleViewSend);
+  document.addEventListener("visibilitychange", sendViewNow);
 
   let record = null;
   const notify = (level, message) => {
@@ -157,6 +164,7 @@ async function main() {
     },
     notify,
   });
+  const takeBar = new TakeBar({ record });
   record.setManagedAvailable(!!system.managed_trigger_available);
 
   // A loaded but not-ready plugin keeps its tab (with a Reconnect button), so
@@ -213,18 +221,44 @@ async function main() {
     byId("view-fields").disabled = !camReady;
   }
 
-  function applyCameraStats(cameras) {
+  // A camera that stopped after its first frame of the take. All at once is no
+  // fault where something else paces the take: an external trigger may pause.
+  function stalledCameras({ state, remaining_ms, ended_by_plugin, settings, cameras }) {
+    if (state !== "recording" || remaining_ms === 0) return [];
+    const stalled = cameras.filter((c) => c.frames > 0 && c.fps === 0);
+    const mayPause = settings?.trigger_source === "external" || ended_by_plugin;
+    return mayPause && stalled.length === cameras.length ? [] : stalled;
+  }
+
+  function applyCameraStats(snap) {
     if (!grid) return; // stats arrive before the grid is built during init
+    const { cameras } = snap;
+    const stalled = stalledCameras(snap);
     const failed = [];
     cameras.forEach((c, i) => {
       const index = grid.indexBySerial.has(c.serial) ? grid.indexBySerial.get(c.serial) : i;
-      grid.updateStats(index, { fps: c.fps, dropped: c.dropped, writerFailed: c.writer_failed });
+      grid.updateStats(index, {
+        fps: c.fps,
+        dropped: c.dropped,
+        missed: c.missed,
+        stalled: stalled.includes(c),
+        writerFailed: c.writer_failed,
+      });
       if (c.writer_failed) failed.push(c.name || `camera ${index}`);
     });
     record.setWriterFailure(failed);
   }
 
+  // The Ready strip checks these folders: again when one changed.
+  let folders = null;
+  function checkFolders(s) {
+    const now = JSON.stringify([s.record_directory || s.save_dir, s.transfer_directory]);
+    if (folders !== null && now !== folders) ready.refresh();
+    folders = now;
+  }
+
   function handleJson(msg) {
+    if (reloading) return;
     switch (msg.type) {
       case "system":
         applySystem(msg);
@@ -247,15 +281,19 @@ async function main() {
           if (!grid) showGridPlaceholder();
         }
         record.applyState(msg);
+        takeBar.applyState(msg);
         benchmark.applyState(msg);
         grid?.setRecording(recordingActive);
         cameraTab?.setRecording(recordingActive);
-        if (Array.isArray(msg.cameras)) applyCameraStats(msg.cameras);
+        viewTab?.setRecording(recordingActive);
+        ready.setRecording(recordingActive);
+        if (Array.isArray(msg.cameras)) applyCameraStats(msg);
         break;
       case "settings":
         record.applySettings(msg);
         benchmark.applySettings(msg);
         usersPanel?.applySettings(msg);
+        checkFolders(msg);
         break;
       case "diagnostics":
         benchmark.applyReport(msg);
@@ -273,12 +311,17 @@ async function main() {
       case "camera_name":
         cameraTab?.applyName(msg);
         break;
+      case "camera_transform":
+        grid?.applyTransform(msg.index, msg.transform);
+        break;
       case "presence":
         conn.setPeers(msg.clients);
         break;
       case "event":
+        if (shownEvents.has(msg.id)) break;
         addEvent(msg);
         record.handleEvent(msg);
+        takeBar.render();
         break;
       default:
         // A plugin's "<name>_state" push.
@@ -300,7 +343,7 @@ async function main() {
   // Recording continues on the rig if the tab closes, but a stray close
   // mid-trial is worth a speed-bump (browsers show a generic prompt).
   window.addEventListener("beforeunload", (e) => {
-    if (recordingActive) {
+    if (recordingActive && !reloading) {
       e.preventDefault();
       e.returnValue = "";
     }
@@ -325,10 +368,24 @@ async function main() {
     ph.appendChild(el("div", "grid-placeholder-msg", initError || "Connecting to cameras…"));
   }
 
-  // Build the grid, View/Camera tabs and Save dialog. The camera set is fixed
-  // for a session, so a later `system` message (a reconnect) is a no-op.
+  // A View-tab rotation is recorded at once but lost at the next start unless the
+  // config is saved: say so beside the Save button.
+  function showUnsavedTransforms() {
+    const names = grid?.unsavedTransforms() ?? [];
+    const note = byId("unsaved-note");
+    note.classList.toggle("hidden", names.length === 0);
+    note.textContent = `⚠ Rotation of ${names.join(", ")} is not saved in the config`;
+  }
+
+  // Build the grid, View/Camera tabs and Save dialog. The camera set is fixed for
+  // a session (another session reloads the page), so later calls only take over
+  // what can change: names, rotations and flips.
   function buildCameras(cameras) {
-    if (grid) return;
+    if (grid) {
+      grid.applySystem(cameras);
+      for (const { index, name } of cameras) cameraTab.applyName({ index, name });
+      return;
+    }
     const gridEl = byId("grid");
     gridEl.querySelector(".grid-placeholder")?.remove();
     grid = new CameraGrid(gridEl, cameras, {
@@ -338,6 +395,8 @@ async function main() {
       },
       onRename: (i, name) => cameraTab?.renameCamera(i, name),
       onViewChange: scheduleViewSend,
+      onTransform: showUnsavedTransforms,
+      notify,
     });
     viewTab = new ViewTab({ cameras, grid, onSelect: (i) => grid.select(i) });
     cameraTab = new CameraTab({
@@ -352,6 +411,8 @@ async function main() {
     saveDialog = new SaveDialog({ grid, notify, getRecording: () => recordingActive });
     if (cameras.length) grid.select(0);
     grid.setRecording(recordingActive);
+    viewTab.setRecording(recordingActive);
+    showUnsavedTransforms();
     syncEnabled();
     lastViewJson = "";
     scheduleViewSend();
@@ -359,6 +420,14 @@ async function main() {
 
   // Apply a /api/system descriptor (the WS handshake or the init's push).
   function applySystem(sys) {
+    // Another octacam run answers now, maybe with another rig's config: nothing on
+    // this page is its own. Reload, without the "leave the page?" of a take the
+    // old run was in.
+    if (sys.session !== system.session) {
+      reloading = true;
+      location.reload();
+      return;
+    }
     systemReady = Boolean(sys.ready);
     if (sys.jobs) jobsNotice.apply(sys.jobs);
     ready.refresh(true); // the cameras (or their failure) are in

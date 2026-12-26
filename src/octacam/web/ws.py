@@ -34,10 +34,11 @@ async def telemetry_loop(hub: Hub, controller: RecordingController) -> None:
 
 async def jobs_loop(state: AppState) -> None:
     """Push the background-processing notice (`AppState.refresh_jobs`) to every
-    client whenever it changes.
+    client whenever it changes, and keep the user's folder name remembered.
     """
     loop = asyncio.get_running_loop()
     while True:
+        await loop.run_in_executor(None, state.remember_folder)
         changed = await loop.run_in_executor(None, state.refresh_jobs)
         if changed and state.hub.clients:
             state.hub.broadcast("jobs", state.jobs)

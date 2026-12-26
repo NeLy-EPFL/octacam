@@ -204,7 +204,7 @@ def gui(
     from octacam.config import RecordingSettings, load_config_dir, override_keys
     from octacam.controller import RecordingController
     from octacam.plugins import build_plugins
-    from octacam.web.app import create_app
+    from octacam.web.app import LOOPBACK_HOSTS, create_app
 
     # A wildcard bind address is not connectable; the browser uses loopback.
     browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
@@ -303,10 +303,14 @@ def gui(
     app = None
     init_thread: threading.Thread | None = None
     try:
-        pinned = override_keys(sets)
-        app = create_app(controller, config, user=user, pinned=pinned)
-        if not pinned & {"record.directory", "record.relative_directory"}:
-            controller.start_at_free_take()
+        app = create_app(
+            controller,
+            config,
+            user=user,
+            pinned=override_keys(sets),
+            loopback=host in LOOPBACK_HOSTS,
+        )
+        app.state.app_state.start_at_free_take()
         init_thread = threading.Thread(
             target=_initialize_rig,
             args=(app.state.app_state,),
@@ -342,6 +346,8 @@ def gui(
         # kills a live GUI (1011); the default ping interval still reaps dead
         # clients. websockets-sansio: "auto" picks uvicorn's legacy websockets
         # implementation, which warns of deprecation on every connection.
+        # timeout_graceful_shutdown: the teardown below (finalize the take, release
+        # the cameras) must not wait for a request that never ends.
         uvicorn.run(
             app,
             host=host,
@@ -349,6 +355,7 @@ def gui(
             log_level="warning",
             ws="websockets-sansio",
             ws_ping_timeout=60.0,
+            timeout_graceful_shutdown=3,
         )
     finally:  # Ctrl+C, /api/shutdown and errors all land here
         hold_signals()

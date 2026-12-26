@@ -1,10 +1,20 @@
 // Record tab: settings inputs, start/stop button state machine, status line.
 
-import { api, clamp, clampInput, el, formatBytes, formatHMS, request, store } from "./util.js";
+import {
+  api,
+  clamp,
+  clampInput,
+  el,
+  formatBytes,
+  formatHMS,
+  request,
+  settingsSaved,
+  store,
+} from "./util.js";
 
 const BUSY_STATES = new Set(["waiting", "recording", "finishing"]);
+const RANK = { error: 0, warning: 1, info: 2 };
 
-// The Advanced-options switch is remembered per browser; off by default.
 // Each collapsible section's open state, per browser: `${SECTION_KEY}<name>`.
 const SECTION_KEY = "octacam.record.section.";
 
@@ -67,19 +77,19 @@ function trimNum(v) {
 }
 
 // How each kind of input shows a server value (one of its type) and reads an
-// edit.
+// edit (`current`, the server's value, for a blank number).
 const KINDS = {
   number: {
     accepts: (v) => typeof v === "number",
     show: (input, v) => (input.value = trimNum(v)),
-    read: (input) => clampInput(input),
+    read: (input, current) => clampInput(input, current),
   },
   // Clamped and rounded, and written back: the server rejects a non-integer.
   int: {
     accepts: (v) => typeof v === "number",
     show: (input, v) => (input.value = trimNum(v)),
-    read: (input) => {
-      const v = Math.round(clampInput(input));
+    read: (input, current) => {
+      const v = Math.round(clampInput(input, current));
       input.value = String(v);
       return v;
     },
@@ -146,7 +156,8 @@ export class RecordTab {
     // Skip the bar's width transition once, so a fresh countdown never sweeps
     // backward to its start.
     this.barJump = false;
-    this.lastEvent = null;
+    this.lastEvent = null; // see handleEvent
+    this.takeBegan = null; // the running or last take's start, in the events' time
     this.connected = false;
     this.requestPending = false;
 
@@ -211,7 +222,7 @@ export class RecordTab {
     this._fields = FIELDS.map(([key, id, kind]) => {
       const input = document.getElementById(id);
       input.addEventListener("change", () =>
-        this._put({ [key]: KINDS[kind].read(input) }, [input])
+        this._put({ [key]: KINDS[kind].read(input, this.settings?.[key]) }, [input])
       );
       return { key, input, kind: KINDS[kind] };
     });
@@ -248,7 +259,12 @@ export class RecordTab {
     });
     this.maxNvencSessions.addEventListener("change", () =>
       this._put(
-        { max_nvenc_sessions: KINDS.int.read(this.maxNvencSessions) },
+        {
+          max_nvenc_sessions: KINDS.int.read(
+            this.maxNvencSessions,
+            this.settings?.max_nvenc_sessions ?? this._nvencCaps?.max_sessions
+          ),
+        },
         [this.maxNvencSessions]
       )
     );
@@ -368,19 +384,42 @@ export class RecordTab {
 
   applyState(snap) {
     this.state = snap.state;
+    this.takeBegan = snap.take_began ?? null;
     // Settings first: _syncCountdown reads duration_s to size the progress bar.
     if (snap.settings) this.applySettings(snap.settings);
     this._syncCountdown(snap);
-    if (typeof snap.disk_free_bytes === "number") {
-      this.diskFree.textContent = `${formatBytes(snap.disk_free_bytes)} free`;
+    if (snap.disk_free_bytes !== undefined) {
+      const free = snap.disk_free_bytes; // null: the folder does not answer
+      this.diskFree.textContent = free === null ? "free space unknown" : `${formatBytes(free)} free`;
     }
     this.updateControls();
     this.renderStatus();
   }
 
+  // The newest message, except that the worst one since the take began stays until
+  // the next take: "Recording finished" must not hide what went wrong in it.
   handleEvent(evt) {
+    const last = this.lastEvent;
+    if (last && this._ofTake(last) && RANK[evt.level] > RANK[last.level]) return;
     this.lastEvent = evt;
     this.renderStatus();
+  }
+
+  _ofTake(evt) {
+    return this.takeBegan != null && evt.time >= this.takeBegan;
+  }
+
+  // The running take's worst message, or null (takebar.js).
+  trouble() {
+    const evt = this.lastEvent;
+    return evt && this._ofTake(evt) && evt.level !== "info" ? evt : null;
+  }
+
+  // The running take's time in ms: `left`, or `elapsed` when a plugin ends it.
+  clock() {
+    const elapsed =
+      this.elapsedStart != null ? Math.max(0, performance.now() - this.elapsedStart) : null;
+    return { left: this._remainingMs(), elapsed };
   }
 
   setConnected(connected) {
@@ -497,14 +536,13 @@ export class RecordTab {
   }
 
   renderStatus() {
-    const remaining = this._remainingMs();
+    const { left: remaining, elapsed } = this.clock();
     let text = "";
     let level = "";
     if (this.state === "waiting") {
       text = "Waiting for first trigger...";
     } else if (this.state === "recording") {
-      if (this.elapsedStart != null) {
-        const elapsed = Math.max(0, performance.now() - this.elapsedStart);
+      if (elapsed != null) {
         text = `Recording (${this.endedBy} ends it) \u2014 ${formatHMS(elapsed)} elapsed`;
       } else {
         text =
@@ -564,8 +602,8 @@ export class RecordTab {
   // ------------------------------------------------------ UI -> server
 
   _commitDuration() {
-    const v = clampInput(this.durationValue);
     const factor = Number(this.durationUnit.value) || 1;
+    const v = clampInput(this.durationValue, this.settings?.duration_s / factor);
     this._put({ duration_s: v * factor }, [
       this.durationValue,
       this.durationUnit,
@@ -682,6 +720,11 @@ export class RecordTab {
   }
 
   async _start() {
+    // A field left by this click or shortcut commits now: the take is to use it.
+    if (!(await settingsSaved())) {
+      this.notify("error", "Start cancelled: the last change was not taken");
+      return;
+    }
     // Recording alongside a still-running processing step (a grid encode,
     // a transfer) shares the workstation with it: ask first.
     const busy = this.backgroundJobWarning?.();

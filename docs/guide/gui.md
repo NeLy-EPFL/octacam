@@ -33,6 +33,19 @@ ready, with no reload. If the cameras cannot be opened (for example another
 octacam already holds them — see below), the reason is shown in the preview area
 instead of a spinner, and the server stays up.
 
+## During a take
+
+A bar above the cameras, on every tab, shows the time left, the lost frames, the
+disk space (after ten seconds as the time it will last, in red when that is
+shorter than the take) and the worst message so far, with a **Stop** button. The
+time left is also in the browser tab's title. A camera that stops delivering
+frames is marked **NO FRAMES** on its image. Afterwards the bar says where the
+take was saved, how many frames each camera has, and whether they are aligned,
+until the next start.
+
+Press `?` for the keyboard shortcuts. `Ctrl+Enter` starts and stops a recording
+from any tab; a value you were typing is applied first.
+
 ## The tabs
 
 - **Record** — only what a recording needs: duration and fps, who you are
@@ -48,9 +61,12 @@ instead of a spinner, and the server stays up.
   [Processing](processing.md) and [Users](configuration.md#users).
 - **Camera** — per-camera sensor controls (exposure, gain, ROI). Save them back
   to the per-camera sensor file from the *Save…* dialog.
-- **View** — arrange the preview layout and set each camera's rotation/flips.
-  These display transforms are baked into recordings by default (see
-  [transformed vs raw](recording.md#transformed-vs-raw-frames)).
+- **View** — set each camera's rotation and flips, and show a crosshair. Drag the
+  tiles themselves to arrange them. Rotation and flips are baked into recordings
+  by default (see [transformed vs raw](recording.md#transformed-vs-raw-frames)),
+  so they are the same in every browser and locked during a take. octacam starts
+  with the config's again unless you save them; a note above the buttons at the
+  bottom names the cameras not saved yet.
 - **Benchmark** — test whether a target frame rate is achievable on this rig and
   find the limiting step (the same check as `octacam benchmark`).
 - **Flywheel** / **2-Photon** / **Triggerbox** — appear only when the matching
@@ -64,8 +80,8 @@ directory — even on a different `--port` — is refused with a clear message
 rather than fighting over the cameras. Two genuinely different configs can run
 side by side.
 
-If the chosen port is already taken, octacam fails immediately and suggests a
-free one, instead of dying later with an opaque error.
+Several browsers can show one octacam at once: they share its settings, rotations
+and light program. A page left open from an earlier octacam reloads by itself.
 
 ## Automatic browser open
 
@@ -96,6 +112,10 @@ octacam then stops. To keep it running, start it inside `tmux` on the rig.
 This runs octacam on the rig and tunnels the GUI to your browser — no need to
 expose the server on the network. octacam raises the websocket keepalive window
 so the preview stream survives a congested tunnel.
+
+!!! warning "`--host 0.0.0.0` has no login"
+    Anyone who can reach the rig over the network can then watch the cameras and
+    start or stop recordings.
 
 !!! warning "Transcoding competes with capture"
     Transcoding (via `octacam process`) is CPU-heavy and can cause dropped

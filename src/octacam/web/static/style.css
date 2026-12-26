@@ -13,6 +13,7 @@
   --red: #e5534b;
   --amber: #d4a72c;
   --lime: #00ff00;
+  --tile-text: #a9b3be; /* small, and also on --selected-bg */
   --selected-bg: #20354e; /* tinted title bar of the selected tile */
   --video-bg: #151a21; /* faint blue letterbox so an all-black frame's window
                           shape stays visible against the black page */
@@ -34,6 +35,7 @@
   --green: #1a7f37;
   --red: #cf222e;
   --amber: #845800;
+  --tile-text: #5b6571;
   --selected-bg: #dbe7fb;
   --video-bg: #fff;
 }
@@ -160,12 +162,74 @@ body {
   border-color: var(--text-dim);
 }
 
-/* ------------------------------------------------------- camera grid */
+/* ------------------------------------------- take bar, camera grid */
+
+#stage {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* The connection banner lies over the top edge: keep the time left readable. */
+body:has(#banner:not(.hidden)) #stage { padding-top: 30px; }
+body:has(#take-bar.live) #update-banner { display: none; }
+
+/* js/takebar.js. Large while a take runs: it is read from the bench. */
+#take-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 18px;
+  padding: 5px 12px;
+  background: var(--panel);
+  border-bottom: 2px solid var(--green);
+  font-size: 14px;
+}
+#take-bar[hidden], #take-bar [hidden] { display: none; }
+#take-bar.live { border-bottom-color: var(--red); font-size: 18px; }
+#take-bar.bad { border-bottom-color: var(--red); }
+#take-state { font-weight: 700; }
+#take-bar.live #take-state { color: var(--red); }
+#take-bar.bad:not(.live) #take-state { color: var(--red); }
+#take-time {
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+#take-loss, #take-disk.bad { color: var(--red); font-weight: 700; }
+#take-note { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
+#take-bar.live #take-note { font-size: 15px; font-weight: 600; }
+#take-note.error { color: var(--red); }
+#take-note.warning { color: var(--amber); }
+#take-stop {
+  margin-left: auto;
+  padding: 6px 26px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--red);
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+#take-stop:disabled { opacity: 0.55; cursor: default; }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 #grid {
   position: relative;
   flex: 1;
   min-width: 0;
+  min-height: 0;
   overflow: hidden;
   /* Contain the tiles' (unbounded, raise-counter) z-indexes in their own
      stacking context so they can never climb over the banner or modals. */
@@ -258,7 +322,7 @@ body {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  color: var(--text-dim);
+  color: var(--tile-text);
 }
 
 .tile.rec .tile-name::before {
@@ -291,7 +355,7 @@ body {
   font-family: ui-monospace, "SF Mono", Consolas, monospace;
 }
 
-.tile-fps { color: var(--text-dim); }
+.tile-fps { color: var(--tile-text); }
 .tile-dropped { color: var(--red); }
 
 .tile-body {
@@ -334,17 +398,24 @@ body {
   background: var(--lime);
 }
 
-/* Badge over a tile whose writer failed (a red name tint alone is easy to
-   miss on a busy grid). */
-.tile-fail {
+/* Badges over a tile whose writer failed or whose camera stopped (a red name
+   tint alone is easy to miss on a busy grid). */
+.tile-badges {
   position: absolute;
   top: 6px;
   left: 6px;
   z-index: 3;
+  display: flex;
+  gap: 6px;
+}
+.tile.stalled { border-color: var(--red); }
+.tile-stall { font-size: 16px; }
+.tile-fail { font-size: 10px; }
+.tile-fail,
+.tile-stall {
   padding: 2px 7px;
   background: var(--red);
   color: #fff;
-  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.05em;
   border-radius: 3px;
@@ -794,6 +865,8 @@ input[type="radio"], input[type="checkbox"] { accent-color: var(--accent); }
   color: var(--text-dim);
 }
 
+#unsaved-note { text-align: center; color: var(--amber); }
+
 #footer-status {
   display: flex;
   align-items: center;
@@ -1044,53 +1117,6 @@ details.adv-group[open] > summary.adv-group-head { margin-bottom: 6px; }
   font-weight: 500;
   color: var(--text-dim);
   margin-bottom: 6px;
-}
-
-/* Compact on/off switch (the Advanced-options toggle). The real checkbox is
-   invisible but covers the track so clicks/keyboard toggles work natively. */
-.switch {
-  position: relative;
-  flex: none;
-  display: inline-block;
-  width: 34px;
-  height: 18px;
-}
-.switch input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  opacity: 0;
-  cursor: pointer;
-}
-.switch-track {
-  display: block;
-  width: 100%;
-  height: 100%;
-  background: var(--border);
-  border-radius: 999px;
-  transition: background 0.15s ease;
-}
-.switch-thumb {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  transition: transform 0.15s ease, background 0.15s ease;
-}
-.switch input:checked + .switch-track { background: var(--accent); }
-.switch input:checked + .switch-track .switch-thumb {
-  transform: translateX(16px);
-  background: #fff;
-}
-.switch input:focus-visible + .switch-track {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 #camera-status {
@@ -1458,6 +1484,9 @@ details.adv-group[open] > summary.adv-group-head { margin-bottom: 6px; }
     overflow-y: auto;
   }
 
+  /* The take bar stays in view while the page scrolls. */
+  #stage { display: contents; }
+  #take-bar { position: sticky; top: 0; z-index: 5; }
   #grid {
     flex: none;
     height: 45vh;
@@ -1507,7 +1536,16 @@ details.adv-group[open] > summary.adv-group-head { margin-bottom: 6px; }
 .ready-strip--warn { border-left-color: var(--amber); }
 .ready-strip--error { border-left-color: var(--red, #f85149); }
 .ready-head { display: flex; align-items: center; gap: 6px; }
-.ready-summary { flex: 1 1 auto; }
+.ready-summary {
+  flex: 1 1 auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
 .ready-refresh { padding: 0 6px; }
 .ready-list { margin: 6px 0 0; padding: 0; list-style: none; }
 .ready-item { display: flex; gap: 6px; padding: 1px 0; line-height: 1.4; }
