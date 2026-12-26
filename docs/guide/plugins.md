@@ -110,6 +110,8 @@ Every output is chosen at run time from the config — no reflashing to rewire:
   dimmed pin can't also be a camera line or light: the board refuses such an
   arm while the level is above 0.
 
+Keep `pulse_us` shorter than every camera's exposure (some cameras otherwise run at their own rate) and the exposure shorter than a frame. The board runs whole frame rates only: a take set to 29.97 fps runs, and is saved, at 30. octacam warns about all three.
+
 ```toml
 [[plugins]]
 name = "triggerbox"
