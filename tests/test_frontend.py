@@ -2597,7 +2597,7 @@ def test_a_rotation_during_a_take_is_refused_on_screen_too(live, browser):
         "() => document.getElementById('record-button').textContent"
         " === 'Stop recording'"
     )
-    page.click("[data-tab=view]")
+    _click(page, "[data-tab=view]")
     assert page.is_disabled("#rotate-cw")
     assert page.is_visible("#view-locked")
     page.keyboard.press("r")  # the shortcut does not go through the button
@@ -2660,4 +2660,102 @@ def test_a_page_left_open_reloads_for_another_octacam_run(live, browser):
     )
     assert page.get_attribute("#version", "title") == str(second.config_dir)
     assert dialogs == []
+    page.close()
+
+
+def _light_mode(page: Page, channel: int = 1) -> str:
+    return page.eval_on_selector_all(
+        ".tb-light-mode", "(els, i) => els[i].value", channel - 1
+    )
+
+
+def _set_light_mode(page: Page, mode: str, channel: int = 1) -> None:
+    page.locator(".tb-light-mode").nth(channel - 1).select_option(mode)
+
+
+def _wait_for_light_mode(page: Page, mode: str, channel: int = 1) -> None:
+    page.wait_for_function(
+        "([i, mode]) => document.querySelectorAll('.tb-light-mode')[i].value === mode",
+        arg=[channel - 1, mode],
+    )
+
+
+def test_every_browser_shows_and_records_the_servers_light_program(live, browser):
+    """An edit in one page shows in the other; opening or redrawing a page edits
+    nothing; and a take arms that program whichever page starts it.
+    """
+    from test_triggerbox_plugin import _arms, _last_arm, _plugin_with_fake
+
+    plugin, link = _plugin_with_fake(
+        lights=[{"channel": 1, "mode": "strobe", "duty_percent": 30}]
+    )
+    rig = live(plugins=[plugin])
+    one, two = _open(browser, rig), _open(browser, rig)
+    for page in (one, two):
+        _click(page, "[data-tab=triggerbox]")  # a redraw
+    _set_light_mode(one, "off")
+    _wait_for_light_mode(two, "off")
+
+    # Two redraws in the page that did not make the edit, then another edit there.
+    two.set_viewport_size({"width": 900, "height": 700})
+    _click(two, "[data-tab=record]")
+    _click(two, "[data-tab=triggerbox]")
+    _set_light_mode(two, "continuous", channel=2)
+    _wait_for_light_mode(one, "continuous", channel=2)
+    assert _light_mode(one) == _light_mode(two) == "off"
+    assert plugin.status()["spec_rev"] == 2
+
+    # Started within the edit's debounce, from the page that made it.
+    _set_light_mode(one, "continuous", channel=3)
+    _click(one, "#record-button")
+    wait_until(lambda: _arms(link), timeout=10)
+    armed = {channel for channel, *_ in _last_arm(link)["lights"]}
+    assert len(armed) == 2 and _light_mode(two) == "off"
+    assert [lt["mode"] for lt in plugin.status()["lights"]] == [
+        "off",
+        "continuous",
+        "continuous",
+    ]
+    for page in (one, two):
+        page.close()
+
+
+def test_a_light_edit_the_server_does_not_take_is_undone_and_holds_the_start(
+    live, browser, monkeypatch
+):
+    from test_triggerbox_plugin import _plugin_with_fake
+
+    plugin, _link = _plugin_with_fake(lights=[{"channel": 1, "mode": "off"}])
+    rig = live(plugins=[plugin])
+    page = _open(browser, rig)
+    page.route("**/api/triggerbox/spec", lambda route: route.fulfill(status=500))
+    _click(page, "[data-tab=triggerbox]")
+    _set_light_mode(page, "continuous")
+    _click(page, "#record-button")
+    _wait_for_light_mode(page, "off")
+    page.wait_for_function(
+        "() => document.getElementById('events').textContent.includes('Start cancel')"
+    )
+    assert rig.controller.state == "preview"
+    page.close()
+
+
+def test_typing_a_light_value_is_not_interrupted_by_another_browsers_edit(
+    live, browser
+):
+    from test_triggerbox_plugin import _plugin_with_fake
+
+    plugin, _link = _plugin_with_fake(
+        lights=[{"channel": 1, "mode": "strobe", "duty_percent": 30}]
+    )
+    rig = live(plugins=[plugin])
+    page = _open(browser, rig)
+    _click(page, "[data-tab=triggerbox]")
+    page.focus(".tb-l-duty")
+    spec = {**plugin.status(), "fps": 50}
+    plugin.set_spec({**spec, "lights": [{"channel": 1, "mode": "continuous"}]})
+    page.wait_for_timeout(300)
+    assert page.evaluate("() => document.activeElement.className") == "tb-l-duty"
+    page.evaluate("() => document.activeElement.blur()")
+    _wait_for_light_mode(page, "continuous")
     page.close()
