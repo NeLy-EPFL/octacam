@@ -297,6 +297,26 @@ def camera_open_error(e: Exception) -> str:
     )
 
 
+def rig_in_use(config_dir: Path, holder: str) -> str:
+    """The message for a rig another octacam (process *holder*) has."""
+    return (
+        f"Another octacam (pid {holder}) is already running for this config "
+        f"({config_dir}). Open its GUI in a browser, or stop it first."
+    )
+
+
+def lock_rig(ctx: typer.Context, config_dir: Path) -> None:
+    """Own the rig until the command ends, or exit naming who does: opening its trigger
+    board would cut a take the other one records.
+    """
+    from octacam import locks
+
+    try:
+        ctx.with_resource(locks.instance_lock(config_dir))
+    except locks.RigInUse as e:
+        sys.exit(rig_in_use(config_dir, e.holder))
+
+
 def open_rig(
     config: OctacamConfig, config_dir: Path, backend: str | None = None
 ) -> CameraSystem:

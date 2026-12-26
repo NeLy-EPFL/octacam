@@ -2667,7 +2667,7 @@ def test_record_closes_the_cameras_when_it_exits_before_recording(
         monkeypatch.setattr(CameraSystem, failure, fail)
     # Called directly: CliRunner's streams are never a tty, so it cannot prompt.
     with pytest.raises((SystemExit, RuntimeError)):  # typer.Exit is a RuntimeError
-        record(rig, out=save_dir)
+        record(typer.Context(typer.main.get_command(app)), rig, out=save_dir)
     assert len(closed) == 1
 
 

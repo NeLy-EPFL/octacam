@@ -17,6 +17,7 @@ from octacam.cli._common import (
     Verbose,
     check_user,
     command,
+    lock_rig,
     open_rig,
     positive,
     resolve_config_arg,
@@ -144,6 +145,7 @@ def _drive_record_progress(controller, duration_s: float) -> None:
 
 @command
 def record(
+    ctx: typer.Context,
     config_dir: Annotated[
         Path,
         typer.Argument(
@@ -248,6 +250,7 @@ def record(
 
     warn_if_transcoding()
 
+    lock_rig(ctx, config_dir)
     system = open_rig(config, config_dir)
     # Until the controller owns the cameras, every exit closes them.
     try:
