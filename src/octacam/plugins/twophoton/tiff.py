@@ -58,6 +58,7 @@ from octacam.plugins.twophoton.matching import (
     EXPERIMENT_XML_FILENAME,
     thorimage_timepoints,
 )
+from octacam.transfer import drop_cached
 
 log = logging.getLogger("octacam")
 
@@ -565,6 +566,8 @@ def assemble_channel_stack(
         temp_path.unlink(missing_ok=True)
         raise
 
+    if full_verify:
+        drop_cached(temp_path)  # check what the destination stored
     try:
         with tifffile.TiffFile(temp_path) as tf:
             written = len(tf.pages)

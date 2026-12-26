@@ -52,9 +52,9 @@ def _control_live_job(
     action: Callable[[JobStatus], bool],
     done: str,
     hint: str = "",
-) -> None:
-    """Apply `action` to a live job (the latest when no id is given); exit on
-    failure.
+) -> JobStatus:
+    """Apply `action` to a live job (the latest when no id is given) and return
+    it; exit on failure.
     """
     from octacam import process_jobs
 
@@ -66,6 +66,7 @@ def _control_live_job(
     if not action(job):
         sys.exit(f"Could not {verb} job {job.job_id}{hint}.")
     log.info(done, job.job_id)
+    return job
 
 
 @command
@@ -91,13 +92,19 @@ def jobs_cancel(job_id: _JobArg = None, verbose: Verbose = False) -> None:
     """Cancel a running detached job (a clean stop; already-done work is kept)."""
     from octacam import process_jobs
 
-    _control_live_job(
+    job = _control_live_job(
         job_id,
         "cancel",
         process_jobs.cancel,
         "Cancelling job %s.",
         hint=" (it may have already finished)",
     )
+    if not process_jobs.wait_ended(job):
+        sys.exit(
+            f"Job {job.job_id} is still running. Look at what it is doing with: "
+            f"octacam jobs attach {job.job_id}"
+        )
+    log.info("Job %s has stopped.", job.job_id)
 
 
 def _human_size(num_bytes: int) -> str:

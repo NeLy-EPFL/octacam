@@ -10,16 +10,18 @@ forever: every reader goes through `recording_info_dir`.
 from __future__ import annotations
 
 import datetime
+import fcntl
 import itertools
 import json
 import os
+import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 import numpy as np
 
 from octacam.ffmpeg import encoder_of, nvenc_max_sessions
-from octacam.files import atomic_write, atomic_write_text
+from octacam.files import atomic_write, atomic_write_text, flock_held, is_partial
 
 if TYPE_CHECKING:
     from octacam.cameras.take import CameraStats
@@ -41,6 +43,13 @@ SCHEMA_VERSION = 4
 # Summary lists of per-pulse indices are capped at this length (the full series
 # is in timestamps.npz); the counts next to them are never capped.
 SUMMARY_INDEX_LIMIT = 1000
+
+# A recording's own captures, which `octacam process` turns into `.mp4`s.
+CAPTURE_SUFFIXES = (".mkv", ".raw")
+
+# Where flock cannot tell (some network mounts), a provisional take is running
+# while a file in its folder changed this recently.
+_RUNNING_IDLE_S = 60.0
 
 
 # ------------------------------------------------------------------ layout
@@ -127,6 +136,17 @@ def find_recordings(paths, recursive: bool) -> list[Path]:
     return list(found.values())
 
 
+def untranscoded(folder: str | Path) -> list[Path]:
+    """The captures in *folder* with no `.mp4` beside them."""
+    return [
+        path
+        for path in sorted(Path(folder).glob("*"))
+        if path.suffix in CAPTURE_SUFFIXES
+        and not is_partial(path)
+        and not path.with_suffix(".mp4").exists()
+    ]
+
+
 # ----------------------------------------------------------------- summary
 
 
@@ -141,12 +161,24 @@ def read_summary(folder: str | Path) -> dict:
     return summary
 
 
+def start_time_ns(summary: dict) -> int | None:
+    """When the take started (wall clock), or None when *summary* does not say."""
+    start = summary.get("start_time_ns")
+    if isinstance(start, int) and start > 0:
+        return start
+    try:
+        started = datetime.datetime.fromisoformat(summary.get("start_time") or "")
+    except TypeError, ValueError:
+        return None
+    return int(started.timestamp() * 1e9)
+
+
 def is_provisional(summary: dict) -> bool:
     """Whether *summary* is the one written at a take's start, which only the
-    teardown replaces: octacam died during the take (a hard kill, a crash, a
-    power cut), so it counts no frame though the videos hold them. Before the
-    `provisional` key, such a summary was aborted with no `completed` verdict
-    and no frame on any camera.
+    teardown replaces. It counts no frame though the videos hold them: the take
+    is still running (`being_recorded`), or octacam died during it (a hard kill,
+    a crash, a power cut). Before the `provisional` key, such a summary was
+    aborted with no `completed` verdict and no frame on any camera.
     """
     marked = summary.get("provisional")
     if marked is not None:
@@ -158,6 +190,47 @@ def is_provisional(summary: dict) -> bool:
         and bool(cameras)
         and all(c.get("frames") == 0 for c in cameras if isinstance(c, dict))
     )
+
+
+def hold_summary(folder: str | Path) -> IO | None:
+    """Lock the summary now in *folder* until the returned handle is closed (or
+    this process dies): a take holds its provisional one while it runs, which is
+    how any other process, under any account, tells it from a dead one
+    (`being_recorded`). None where it cannot be locked.
+    """
+    try:
+        handle = open(recording_summary_path(folder))  # noqa: SIM115
+    except OSError:
+        return None
+    for _ in range(20):
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except BlockingIOError:  # another process's probe, over in an instant
+            time.sleep(0.01)
+        except OSError:
+            break
+    handle.close()
+    return None
+
+
+def being_recorded(folder: str | Path) -> bool:
+    """Whether a take is being recorded into *folder* right now, by any octacam on
+    this machine. Read the summary after this, not before: the take may end in
+    between.
+    """
+    held = None
+    try:
+        held = flock_held(recording_summary_path(folder))
+        # A finished take's summary is locked only by another process's probe.
+        if held is False or not is_provisional(read_summary(folder)):
+            return False
+        if held:
+            return True
+        newest = max(p.stat().st_mtime for p in Path(folder).iterdir())
+    except OSError, ValueError:
+        return bool(held)  # a locked file is unreadable on some network mounts
+    return time.time() - newest < _RUNNING_IDLE_S
 
 
 def write_summary(folder: str | Path, summary: dict) -> Path:
@@ -361,7 +434,7 @@ def build_recording_summary(
         # The args of the encoder used (nvenc's for save_method="nvenc").
         "ffmpeg_params": settings.video_format().ffmpeg_params,
         "record_form": settings.record_form,
-        # Resolved now, so a transfer on a later day never re-templates the date.
+        # Resolved now, so a transfer on a later day keeps the recording's date.
         "relative_directory": settings.relative_save_dir(),
         # Who recorded it (the rig config's [users] key), or None.
         "user": settings.user or None,

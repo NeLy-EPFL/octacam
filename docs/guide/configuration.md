@@ -107,7 +107,10 @@ Usually a slower preset than the record-time params. `slow` is a good choice:
 ```toml
 [transcode]
 ffmpeg_params = "-c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p"
+jobs = 2                             # videos transcoded at once (default)
 ```
+
+`jobs = 2` suits a machine with many cores, where one encode leaves most of them idle. Set `1` on a small machine, or for a GPU encoder with few sessions.
 
 ## `[transfer]`
 
@@ -123,7 +126,7 @@ delete_after_transfer = false        # keep the local recording (default)
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `directory` | `""` | Destination base folder; recordings mirror into it under their relative directory. Blank disables transfer. |
+| `directory` | `""` | Destination base folder; recordings mirror into it under their relative directory. Date codes such as `%y%m%d` mean the day of the recording. Blank disables transfer. |
 | `checksum` | `true` | blake2b content-verify each copy. `false` = faster size-only verify. |
 | `delete_after_transfer` | `false` | Remove the local recording once every file in it is accounted for at the destination: content-verified copies, and each capture once its mp4 is there. See [Deleting the local copy](processing.md#transfer). |
 

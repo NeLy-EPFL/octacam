@@ -470,6 +470,19 @@ def test_two_visualizations_do_not_rebuild_each_other(tmp_path, monkeypatch):
     assert built == [], f"rebuilt grids that were already current: {built}"
 
 
+def test_a_grid_needs_an_ffmpeg_with_its_encoder(tmp_path, monkeypatch, caplog):
+    # The bundled ffmpeg has no NVENC. The grid must ask for one that does, and be
+    # skipped where there is none: raising ended the run before its last transfer.
+    def none_has_it(require_encoder=None):
+        raise RuntimeError(f"no ffmpeg with {require_encoder}")
+
+    monkeypatch.setattr("octacam.grid.find_ffmpeg", none_has_it)
+    _gray_mp4_sized(tmp_path, "a", 64, 48, 100)
+    grid = build_grid_video(tmp_path, [["a"]], ffmpeg_params="-c:v h264_nvenc -cq 19")
+    assert grid is None
+    assert "no ffmpeg with h264_nvenc" in caplog.text
+
+
 def test_a_grid_older_than_its_source_is_still_rebuilt(tmp_path, monkeypatch):
     """The staleness check itself must survive the fix: a genuinely stale grid
     (older than a camera video it composites) is still redone.

@@ -2,12 +2,18 @@
 and the gui shutdown-and-process hand-off.
 """
 
+import re
+import signal
+import subprocess
 from pathlib import Path
 
 import pytest
+from helpers import wait_until
+from rich.text import Text
 from typer.testing import CliRunner
 
 from octacam import process_jobs as pj
+from octacam import session_cache
 from octacam.cli import app, gui
 
 runner = CliRunner()
@@ -94,9 +100,51 @@ def test_jobs_cancel_delegates(cache_dir, monkeypatch):
     monkeypatch.setattr(
         pj, "cancel", lambda job: called.setdefault("id", job.job_id) or True
     )
+    monkeypatch.setattr(pj, "wait_ended", lambda _job: True)
     result = runner.invoke(app, ["jobs", "cancel", "live"])
     assert result.exit_code == 0
     assert called["id"] == "live"
+    # A job that goes on is no success: it may still delete the local data.
+    monkeypatch.setattr(pj, "wait_ended", lambda _job: False)
+    result = runner.invoke(app, ["jobs", "cancel", "live"])
+    assert result.exit_code == 1
+    assert "Job live is still running" in result.output
+
+
+def test_a_job_started_from_a_background_script_can_be_cancelled(
+    cache_dir, tmp_path, monkeypatch
+):
+    # The real child: `sh -c "octacam ... &"` starts it with SIGINT ignored. Its log
+    # must also say when things happened, one line for each.
+    folder = tmp_path / "-".join(["a-long-folder-name"] * 6)
+    folder.mkdir()
+    (folder / "cam0.mkv").write_bytes(b"x")
+    children, popen = [], subprocess.Popen
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *a, **k: children.append(popen(*a, **k)) or children[0],
+    )
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        with session_cache.mark_capture_active():  # so the job waits
+            job = pj.spawn_detached(
+                argv_tail=["--no-transfer", str(folder)], folders=[folder]
+            )
+            jd = pj.job_dir(job.job_id)
+            wait_until(lambda: (s := pj.read_status(jd)) and s.paused, timeout=30)
+            result = runner.invoke(app, ["jobs", "cancel"])
+            assert result.exit_code == 0, result.output
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        for child in children:
+            child.kill()
+            child.wait()
+    assert pj.read_status(jd).state == pj.CANCELLED
+    log = Text.from_ansi((jd / "log.txt").read_text()).plain
+    stamp = r"^20\d\d-\d\d-\d\d \d\d:\d\d:\d\d"
+    warning = rf"No .* in {folder}; transcoding 1 file\(s\) with defaults$"
+    assert re.search(f"{stamp} WARNING +{warning}", log, re.MULTILINE), log
 
 
 def test_jobs_pause_resume_delegate(cache_dir, monkeypatch):

@@ -4,6 +4,8 @@ import datetime
 import os
 
 from octacam import session_cache
+from octacam.cli._common import warn_of_interrupted_takes
+from octacam.recording_format import hold_summary, write_summary
 
 
 def _make(tmp_path, name):
@@ -27,6 +29,52 @@ def test_record_and_last_folder(cache_dir, tmp_path):
     session_cache.record_recording(a, "s1")
     session_cache.record_recording(b, "s1")
     assert session_cache.last_folder() == b.resolve()
+
+
+def test_last_folder_is_the_newest_finished_take(cache_dir, tmp_path):
+    # A take is noted at its start: `process --last` then still means the one before.
+    a, b = _make(tmp_path, "a"), _make(tmp_path, "b")
+    session_cache.record_recording(a, "s1")
+    session_cache.record_recording(b, "s1")
+    write_summary(b, {"provisional": True})
+    lock = hold_summary(b)
+    assert session_cache.last_folder() == a.resolve()
+    lock.close()
+    assert session_cache.last_folder() == b.resolve()
+
+
+def test_an_interrupted_take_is_named_at_the_next_start(cache_dir, tmp_path, caplog):
+    dead, live, done = (_make(tmp_path, n) for n in ("dead", "live", "done"))
+    for folder in (dead, live, done):
+        (folder / "cam0.mkv").write_bytes(b"x")
+        write_summary(folder, {"provisional": folder != done})
+        session_cache.record_recording(folder, "s1")
+    lock = hold_summary(live)
+    warn_of_interrupted_takes()
+    (message,) = caplog.messages
+    assert f"octacam process {dead.resolve()}" in message
+    lock.close()
+    caplog.clear()
+    (dead / "cam0.mp4").write_bytes(b"x")
+    (live / "cam0.mp4").write_bytes(b"x")
+    warn_of_interrupted_takes()
+    assert not caplog.messages
+
+
+def test_a_recording_leaves_the_list_untranscoded_with_a_warning(
+    cache_dir, tmp_path, caplog, monkeypatch
+):
+    waiting, done, new = (_make(tmp_path, n) for n in ("waiting", "done", "new"))
+    for folder in (waiting, done):
+        (folder / "cam0.mkv").write_bytes(b"x")
+        session_cache.record_recording(folder, "s1")
+    (done / "cam0.mp4").write_bytes(b"x")
+    later = session_cache._now() + datetime.timedelta(days=31)
+    monkeypatch.setattr(session_cache, "_now", lambda: later)
+    session_cache.record_recording(new, "s2")
+    assert session_cache.all_folders() == [new.resolve()]
+    (message,) = caplog.messages
+    assert str(waiting.resolve()) in message
 
 
 def test_last_folder_none_when_empty(cache_dir):
@@ -80,7 +128,8 @@ def test_all_folders_empty_when_no_cache(cache_dir):
 def test_all_folders_skips_deleted_and_dedups(cache_dir, tmp_path):
     a, b = _make(tmp_path, "a"), _make(tmp_path, "b")
     session_cache.record_recording(a, "s1")
-    session_cache.record_recording(a, "s1")  # same folder twice -> one entry
+    session_cache.record_recording(a, "s1")  # noted at its start and its end
+    assert session_cache.recordings_count() == 1
     session_cache.record_recording(b, "s2")
     b.rmdir()  # gone since recording -> dropped
     assert session_cache.all_folders() == [a.resolve()]

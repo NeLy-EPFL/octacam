@@ -5,8 +5,10 @@ options, opening the rig, and the camera enumeration doctor and the wizard read.
 import functools
 import logging
 import os
+import shlex
 import socket
 import sys
+import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -35,6 +37,28 @@ def stderr_console() -> Console:
     from rich.console import Console
 
     return Console(stderr=True)
+
+
+def log_as_job() -> None:
+    """Log as a detached job from here on: each message on one line, however long,
+    with its date and time, in the colors `octacam jobs attach` shows.
+    """
+    from rich.console import Console
+    from rich.logging import RichHandler
+    from rich.text import Text
+
+    class JobLogHandler(RichHandler):
+        def render(self, *, record, traceback, message_renderable):
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.created))
+            level = self.get_level_text(record)
+            return Text.assemble(
+                (when, "log.time"), " ", level, " ", message_renderable
+            )
+
+    # Far wider than any path: the log is a file, and rich would wrap it.
+    console = Console(stderr=True, width=10_000)
+    log.handlers.clear()
+    log.addHandler(JobLogHandler(console=console, markup=False))
 
 
 #: `-v/--verbose`, which every command takes.
@@ -273,11 +297,31 @@ def warn_if_transcoding() -> None:
             "their next file/folder boundary while these cameras are in use "
             "\N{EM DASH} "
             "detached and foreground alike \N{EM DASH} and resume when they are free. "
-            "A file "
-            "already being transcoded finishes first, so capture may be slowed "
-            "briefly. Use `octacam process --ignore-capture` to opt out.",
+            "Files already being transcoded finish first (an hour or more for a long "
+            "video), at the lowest CPU priority. Use `octacam process "
+            "--ignore-capture` to opt out.",
             count,
             " is" if count == 1 else "s are",
+        )
+
+
+def warn_of_interrupted_takes() -> None:
+    """Name (best-effort) the takes octacam died during whose videos wait to be
+    transcoded: no session's `process` hint lists them.
+    """
+    from octacam import session_cache
+
+    try:
+        folders = session_cache.interrupted_folders()
+    except Exception:
+        log.debug("Could not look for interrupted takes", exc_info=True)
+        return
+    for folder in folders:
+        log.warning(
+            "octacam died while recording %s, and what it recorded is not transcoded "
+            "yet. Run: octacam process %s",
+            folder,
+            shlex.quote(str(folder)),
         )
 
 

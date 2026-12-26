@@ -1,10 +1,11 @@
 """The recording cache behind `octacam process --last/--all`, and the
 cross-process activity markers.
 
-Each finished recording is one line of `recordings.jsonl` in the cache dir:
+Each recording is one line of `recordings.jsonl` in the cache dir:
 `{"folder", "time", "session", "kind"}`, where `session` groups one
-`gui`/`record` process. Every write rewrites the file atomically under an
-flock (two rigs may record at once) and drops entries past
+`gui`/`record` process. It is noted when the take starts, so that one octacam
+dies during is listed too, and again when it ends. Every write rewrites the file
+atomically under an flock (two rigs may record at once) and drops entries past
 `RETENTION_DAYS`. Queries skip folders deleted since.
 """
 
@@ -20,6 +21,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from octacam import recording_format
 from octacam.files import atomic_write_text, flock_held
 from octacam.recording_format import holds_take
 
@@ -126,11 +128,13 @@ def _write_entries(entries: list[dict]) -> None:
 
 
 def record_recording(folder: str | Path, session_id: str, kind: str = "gui") -> None:
-    """Note that `folder` was just recorded, pruning entries past retention.
-    Never raises: a cache failure must not disturb recording teardown.
+    """Note that `folder` is or was just recorded (once per session), and drop the
+    entries past retention, with a warning for one not transcoded yet. Never
+    raises: a cache failure must not disturb a recording.
     """
+    name = str(Path(folder).resolve())
     entry = {
-        "folder": str(Path(folder).resolve()),
+        "folder": name,
         "time": _now().isoformat(),
         "session": session_id,
         "kind": kind,
@@ -138,13 +142,23 @@ def record_recording(folder: str | Path, session_id: str, kind: str = "gui") -> 
     try:
         with _locked():
             cutoff = _now() - datetime.timedelta(days=RETENTION_DAYS)
-            kept = [
-                e
-                for e in _read_entries()
-                if (t := _parse_time(e.get("time"))) is not None and t >= cutoff
-            ]
-            kept.append(entry)
-            _write_entries(kept)
+            kept, dropped = [], []
+            for e in _read_entries():
+                if e["folder"] == name and e.get("session") == session_id:
+                    continue
+                time = _parse_time(e.get("time"))
+                fresh = time is not None and time >= cutoff
+                (kept if fresh else dropped).append(e)
+            _write_entries([*kept, entry])
+        for old in _existing([Path(e["folder"]) for e in dropped]):
+            if recording_format.untranscoded(old):
+                log.warning(
+                    "%s was recorded over %d days ago and is not transcoded yet: "
+                    "`octacam process --all` no longer includes it. Run `octacam "
+                    "process` on the folder, or delete it",
+                    old,
+                    RETENTION_DAYS,
+                )
     except Exception as e:
         log.warning("Could not update the recording cache: %s", e)
 
@@ -188,10 +202,12 @@ def is_taken(folder: Path) -> bool:
 
 
 def last_folder() -> Path | None:
-    """The most recent recording folder that still exists, or None."""
+    """The most recent recording folder that still exists, or None. A take still
+    being recorded does not count.
+    """
     for entry in reversed(_read_entries()):
         folder = Path(entry["folder"])
-        if folder.exists():
+        if folder.exists() and not recording_format.being_recorded(folder):
             return folder
     return None
 
@@ -212,6 +228,25 @@ def session_folders(session_id: str | None = None) -> list[Path]:
 def all_folders() -> list[Path]:
     """Every existing recording folder in the cache, in recorded order."""
     return _existing([Path(entry["folder"]) for entry in _read_entries()])
+
+
+def interrupted_folders() -> list[Path]:
+    """The folders of takes octacam died during whose videos are not transcoded
+    yet.
+    """
+    found = []
+    for folder in all_folders():
+        try:
+            summary = recording_format.read_summary(folder)
+        except OSError, ValueError:
+            continue
+        if (
+            recording_format.is_provisional(summary)
+            and recording_format.untranscoded(folder)
+            and not recording_format.being_recorded(folder)
+        ):
+            found.append(folder)
+    return found
 
 
 # ---------------------------------------------------------------------------

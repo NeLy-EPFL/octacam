@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 from octacam import config_writer, session_cache
 from octacam.cameras import CameraSystem
@@ -32,6 +32,7 @@ from octacam.recording_format import (
     TIMESTAMPS_FILENAME,
     build_recording_summary,
     build_timestamps_arrays,
+    hold_summary,
     write_summary,
     write_timestamps,
 )
@@ -609,6 +610,7 @@ class Take:
         self._record_kind = record_kind
         self._free_space = free_space
         self._free_at_start: int | None = None
+        self._summary_lock: IO | None = None  # held while the take runs
         self._stop = threading.Event()
         self._finish = threading.Event()
 
@@ -683,7 +685,9 @@ class Take:
     def write_start_files(self, camera_params: dict[str, str]) -> None:
         """The config snapshot, and a provisional summary (aborted, no frames) so
         a raw take keeps its geometry and stays transcodable if the process dies
-        before the teardown rewrites it.
+        before the teardown rewrites it. The summary stays locked until then, so
+        `octacam process` leaves the folder alone, and the folder is noted in the
+        session cache now, so a take octacam dies during is still listed there.
         """
         # A folder recorded into again must not keep the old take's timestamps, which
         # `octacam check` trusts over the summary.
@@ -694,6 +698,14 @@ class Take:
         self._write_summary(
             [take.stats() for take in self.camera_takes], aborted=True, provisional=True
         )
+        self._summary_lock = hold_summary(self.settings.save_dir)
+        self._note_in_session_cache()
+
+    def release_folder(self) -> None:
+        """Let other processes have the take's folder: its writers are done."""
+        if self._summary_lock is not None:
+            self._summary_lock.close()
+            self._summary_lock = None
 
     def start_sequence(self) -> None:
         """Prime, then count, then start the train, and set `hooks_done`. Each
@@ -1140,6 +1152,8 @@ class Take:
         """
 
         def write() -> None:
+            # Before the rename: some network servers refuse to replace a locked file.
+            self.release_folder()
             self._write_summary(stats, aborted=self.aborted)
             if self.settings.save_frame_timestamps:
                 self._write_timestamps(stats)
@@ -1180,6 +1194,7 @@ class Take:
                 transcode_ffmpeg_params=settings.transcode_ffmpeg_params,
                 transfer_directory=settings.transfer_directory,
                 transfer_checksum=settings.transfer_checksum,
+                transfer_delete=settings.transfer_delete,
             )
             patched = config_writer.with_record_settings(
                 patched, settings.record_config_values()

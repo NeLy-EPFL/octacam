@@ -26,7 +26,12 @@ from octacam.plugins.twophoton.matching import (
 )
 from octacam.plugins.twophoton.settings import TwoPhotonSettings
 from octacam.plugins.twophoton.takes import sidecar, write_json
-from octacam.transfer import TransferResult, transfer_folder, transfer_tree
+from octacam.transfer import (
+    TransferResult,
+    drop_cached,
+    transfer_folder,
+    transfer_tree,
+)
 
 log = logging.getLogger("octacam")
 
@@ -76,6 +81,7 @@ def verify_stack(stack: Path, source_files: list[Path]) -> str | None:
 
     from octacam.plugins.twophoton.tiff import _read_single_page
 
+    drop_cached(stack)
     try:
         with tifffile.TiffFile(stack) as tf:
             pages = tf.pages

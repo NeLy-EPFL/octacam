@@ -141,6 +141,38 @@ def test_a_take_after_midnight_warns_about_yesterdays_folder(
     assert "today is 261211" in warning
 
 
+def test_process_leaves_a_running_take_alone_and_keeps_its_every_frame(
+    fake_system, tmp_path, monkeypatch, cache_dir
+):
+    # Another account, with another cache folder, sees no capture marker: it must
+    # still tell the running take, whose growing captures transcode without error.
+    from octacam import session_cache
+    from octacam.process import ProcessOptions, run
+    from octacam.process_jobs import NullReporter
+    from octacam.recording_format import being_recorded
+
+    folder = tmp_path / "rec" / "001"
+    settings = RecordingSettings(fps=50.0, duration_s=3.0, save_dir=str(folder))
+    controller = RecordingController(fake_system, settings, auto_preview=False)
+    assert controller.start_recording().ok
+    # Listed from the start: octacam may die during the take.
+    assert session_cache.all_folders() == [folder.resolve()]
+    monkeypatch.setenv("OCTACAM_CACHE_DIR", str(tmp_path / "other-cache"))
+    options = ProcessOptions(delete_source=True)
+    wait_until(lambda: len(list(folder.glob("*.mkv"))) == 2)
+    assert being_recorded(folder)
+    with pytest.raises(SystemExit):
+        run([folder], options, NullReporter())
+    assert controller.recording_active
+    assert len(list(folder.glob("*.mkv"))) == 2 and not list(folder.glob("*.mp4"))
+    controller.join(timeout=20)
+
+    assert not being_recorded(folder)
+    # The transcode refuses any other frame count than the summary's.
+    run([folder], options, NullReporter())
+    assert len(list(folder.glob("*.mp4"))) == 2 and not list(folder.glob("*.mkv"))
+
+
 def test_writer_queue_size_reaches_each_writer(fake_system, tmp_path):
     # The config knob must flow settings -> CameraSystem -> Camera -> writer so a
     # deeper queue actually absorbs transient encoder stalls at record time.

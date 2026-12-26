@@ -11,6 +11,11 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Added
 
+- `octacam process` transcodes two videos at once, which finishes a multi-camera
+  recording sooner. `[transcode].jobs` in the rig's config sets another number (`1` on a
+  small machine).
+- `octacam gui` names, at its start, each take that octacam died during and whose videos
+  are not transcoded yet, with the command that does it.
 - **`octacam doctor` checks a new machine**: whether you may open the USB cameras and
   the trigger board, and whether there is enough USB memory for the cameras attached.
   The installation page has the commands ("Prepare the machine").
@@ -189,6 +194,18 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- The check after a transfer reads the copy back from the server instead of this
+  computer's memory, so a verified copy is one the server really returned. The check
+  takes longer than before on a network share.
+- `octacam process` runs ffmpeg at the lowest CPU priority, so a recording that starts
+  meanwhile comes first.
+- Date codes in `[transfer].directory` mean the day of the recording, not the day it is
+  processed.
+- A run that leaves something undone says so and exits with an error: a grid that
+  failed, a config that cannot be read, a leftover video of an earlier take, a folder
+  with no recording in it. One bad recording no longer stops the others.
+- The log of a detached job has the date and time on every line, and each file's
+  duration and speed.
 - **`octacam record` without a terminal (a script) no longer overwrites a take or
   records with a camera missing**: it exits with 1 unless `--force` is given.
 - **A launch starts at the first take number that is not recorded yet**, also past
@@ -308,6 +325,32 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Fixed
 
+- `octacam process` leaves a take alone while it is being recorded, also when another
+  account records it. It used to transcode the unfinished videos and could then delete
+  them.
+- A transcode that lost frames, because the capture is damaged or was recorded above
+  1000 fps, no longer passes as finished. A damaged capture is kept and reported;
+  captures above 1000 fps keep every frame.
+- `octacam process` never deletes a capture that was cut short because octacam or the
+  video writer died, nor a folder that was recorded into again, or changed, during the
+  run.
+- A take that octacam died during is included in `octacam process --last` and `--all`.
+  Recordings that drop out of that list after 30 days without being transcoded are named
+  in a warning.
+- Running `octacam process` again after `--delete-source` and a failed transfer finishes
+  the job. It used to skip the recording because its captures were gone.
+- `--no-transcode` no longer transfers a video left over from an earlier take in the
+  same folder.
+- A recording whose `relative_directory` is an absolute path or has `..` in it is
+  transferred under its folder's name, inside the transfer destination.
+- `--set transfer.delete_after_transfer=false` (or `true`) when starting a recording is
+  kept for its later processing.
+- NVENC encoder args work for `octacam process` and its grids when only the system's
+  ffmpeg has NVENC.
+- `octacam jobs cancel` also stops a job started from a background script, and says so
+  when a job is still running after 10 seconds.
+- Saving the config keeps option names with spaces or dots readable. The Save dialog now
+  says that the file's comments are dropped.
 - **`kill` and a closed terminal ended octacam in the middle of a take**, without a
   summary and with the trigger board still running. `kill` now ends it like Ctrl-C; a
   closed terminal, or a lost SSH connection, lets the take finish first (under `nohup`
@@ -327,8 +370,9 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - **A camera that is unplugged before Start is named in the error**, and the other
   cameras keep their preview. An unplugged camera no longer takes a whole CPU, which
   made the other cameras miss pulses.
-- A hanging encoder or network folder no longer blocks Stop or shutting down, and a
-  take is refused when its folder does not answer; a finished take that is being written can no longer be marked as aborted.
+- A hanging encoder or network folder no longer blocks Stop or shutting down, and a take
+  is refused when its folder does not answer; a finished take that is being written can
+  no longer be marked as aborted.
 - The grid lasts as long as the longest video; a camera that ended early turns black.
 - A take recorded into an existing folder no longer keeps the old timestamps, and a
   summary that cannot be written (a full disk) is reported.

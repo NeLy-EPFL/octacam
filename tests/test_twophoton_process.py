@@ -210,8 +210,10 @@ def test_takes_are_renumbered_and_the_grids_follow(tmp_path, monkeypatch):
     ]
 
 
-def test_a_fly_s_unclaimed_zstack_is_filed_under_it(tmp_path):
-    dest_root = tmp_path / "dest"
+@pytest.mark.parametrize("dated", ["", "%Y"], ids=["plain", "dated"])
+def test_a_fly_s_unclaimed_zstack_is_filed_under_it(tmp_path, dated):
+    # A date code in the destination is the take's, for the 2P data as well.
+    dest_root = tmp_path / "dest" / dated
     source_root = tmp_path / "share"
     take_start = 1_000_000_000.0  # a real-looking day for the same-day check
     _make_image_folder(
@@ -241,7 +243,8 @@ def test_a_fly_s_unclaimed_zstack_is_filed_under_it(tmp_path):
     summary.write_text(json.dumps(data))
     result = runner.invoke(app, ["process", "--no-transcode", "--no-grid", str(folder)])
     assert result.exit_code == 0, result.output
-    fly = dest_root / day / "Fly1"
+    year = time.strftime(dated, time.localtime(take_start))
+    fly = tmp_path / "dest" / year / day / "Fly1"
     assert (fly / "001" / "2P" / "Fly1_001").is_dir()
     assert (fly / "2P_only" / "Fly1_Zstack").is_dir()
     assert (fly / "2P_only" / "Fly1_Zstack" / ".octacam_2p_source.json").is_file()

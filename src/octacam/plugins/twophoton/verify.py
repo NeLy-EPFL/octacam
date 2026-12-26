@@ -82,7 +82,7 @@ def compare(source: Path, copy: Path) -> list[str]:
             problems.append(f"missing: {rel}")
         elif src.stat().st_size != dst.stat().st_size:
             problems.append(f"size mismatch: {rel}")
-        elif file_digest(src) != file_digest(dst):
+        elif file_digest(src) != file_digest(dst, uncached=True):
             problems.append(f"content mismatch: {rel}")
     return problems
 
