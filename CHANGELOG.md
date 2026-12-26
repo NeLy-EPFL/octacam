@@ -401,8 +401,8 @@ Releases are tagged `vX.Y.Z`; install a specific one with
   also when the clock of the 2P computer is behind, and two runs at once wait for each
   other. A take that one of them renumbers meanwhile keeps its 2P data.
 - 2-photon: a share folder whose delete failed, or that was kept for a take you then
-  deleted, leaves the share with the next run, and 2P data without a take that cannot be copied no longer keeps every
-  recording on this computer.
+  deleted, leaves the share with the next run, and 2P data without a take that cannot
+  be copied no longer keeps every recording on this computer.
 - 2-photon: a run over several days no longer files data twice when
   `[transfer].directory` contains the date.
 - 2-photon: a copy that was cut short is finished by the next run, and so is a
