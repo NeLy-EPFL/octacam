@@ -19,6 +19,8 @@ options override only the day-to-day values:
 | `--fps`, `-f` | Frame rate (default: from config). |
 | `--duration`, `-d` | Duration in seconds (default: from config's `duration`/`duration_unit`). |
 | `--out`, `-o` | Save directory, overriding the templated location. |
+| `--user`, `-u` | Whose recording it is: [their](configuration.md#users) transfer destination and plugin folders. Default: the last user on this machine. |
+| `--force`, `-F` | Overwrite a take in the save directory, and record with cameras missing, without asking. |
 | `--yes`, `-y` | Before recording, reflash without asking a serial plugin's board that runs an old build of its firmware (a blank or foreign board is only warned about; use `octacam flash`). |
 | `--plugin <name>` | Enable a [plugin](plugins.md) (repeatable). |
 | `--no-plugins` | Disable all plugins for this run. |
@@ -28,6 +30,15 @@ options override only the day-to-day values:
 ```bash
 octacam record configs/my_rig --fps 100 --duration 10
 ```
+
+Each run takes the next free take number of the config's template (`001`, `002`, …),
+also past takes that `octacam process` has moved away. When the folder you name with
+`--out` already holds a take, or a camera is missing, octacam asks before it records.
+In a script there is nobody to ask, so it records nothing and exits with 1 unless you
+pass `--force`.
+
+Ctrl-C, or `kill`, ends the take early and writes its summary. Closing the terminal lets
+the take run to its end.
 
 ## Recording outputs
 
@@ -226,8 +237,8 @@ octacam gui configs/wt-rerun
 (For an older recording with its files flat beside the videos, drop the
 `octacam_recording/` from the source path.)
 
-New recordings go to the templated save directory, with today's date and a fresh
-trial number. You can also run `octacam gui <recording folder>` directly: octacam
+New recordings go to the templated save directory, with today's date and the next free
+take number. You can also run `octacam gui <recording folder>` directly: octacam
 finds the config in its `octacam_recording/` subfolder (or, for an older
 recording, in the folder itself), but a GUI *Save…* would then write into that
 recording.

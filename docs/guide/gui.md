@@ -80,12 +80,18 @@ In those cases it prints the URL so you can open it yourself.
 
 ## Remote operation over SSH
 
-Keep the default loopback bind and forward the port from your machine:
+Keep the default loopback bind, forward the port from your machine, and start octacam in
+that shell:
 
 ```bash
-ssh -L 8765:127.0.0.1:8765 <rig-hostname> octacam gui <config_dir>
+ssh -L 8765:127.0.0.1:8765 <rig-hostname>
+octacam gui <config_dir> --port 8765      # on the rig
 # then open http://localhost:8765
 ```
+
+Closing the browser tab does not stop octacam: press Ctrl-C in its shell, or use the
+GUI's shut-down button. When the connection drops, a take that is running finishes and
+octacam then stops. To keep it running, start it inside `tmux` on the rig.
 
 This runs octacam on the rig and tunnels the GUI to your browser — no need to
 expose the server on the network. octacam raises the websocket keepalive window

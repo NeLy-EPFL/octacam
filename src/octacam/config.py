@@ -119,7 +119,7 @@ class CameraConfig(BaseModel):
 class RecordConfig(BaseModel):
     """The `[record]` section: how and where recordings are captured.
     `directory`/`relative_directory` take strftime `%`-codes, expanded at
-    record start (`resolve_save_path`).
+    launch (`resolve_save_path`).
     """
 
     fps: PositiveFloat = 100.0
@@ -255,7 +255,7 @@ class OctacamConfig(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Save paths (resolved at record start)
+# Save paths (resolved at launch)
 # ---------------------------------------------------------------------------
 
 _DURATION_UNIT_SECONDS = {"seconds": 1.0, "minutes": 60.0, "hours": 3600.0}

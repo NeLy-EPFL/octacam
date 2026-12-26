@@ -75,7 +75,7 @@ trigger_source = "software"    # software | managed | external
 directory = "/data/octacam"
 relative_directory = "%y%m%d-genotype/Fly1/001-bhv"   # strftime template
 
-save_method = "ffmpeg"         # ffmpeg | raw
+save_method = "ffmpeg"         # ffmpeg | nvenc | raw
 ffmpeg_params = "-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p"
 save_transformed = true
 save_timestamps = false
@@ -89,9 +89,12 @@ save_timestamps = false
 | `trigger_source` | `"software"` | `software`, `managed` (octacam drives the hardware trigger), or an `external` hardware trigger. |
 | `preview_trigger_source` | `"auto"` | How preview is triggered so it approximates the recording: `auto` (mirror `trigger_source`), `software`, or `free_running`. |
 | `directory` | `"./"` | Base save directory. |
-| `relative_directory` | `""` | Sub-path appended to `directory`; a `strftime` template (e.g. `%y%m%d/…`), so trials sort into a date/subject/trial tree. |
-| `save_method` | `"ffmpeg"` | `ffmpeg` (encoded video) or `raw` (a `.raw` byte dump per camera). |
+| `relative_directory` | `""` | Sub-path appended to `directory`; a `strftime` template (e.g. `%y%m%d/…`), so trials sort into a date/subject/trial tree. The date is filled in when octacam starts; a GUI left open overnight warns when the folder still has the old one. |
+| `save_method` | `"ffmpeg"` | `ffmpeg` (video encoded on the CPU), `nvenc` (H.264 encoded on an NVIDIA GPU) or `raw` (a `.raw` byte dump per camera). |
 | `ffmpeg_params` | ultrafast x264, see above | Encoder args used at record time. octacam writes Mono8 frames as full-range 4:2:0 (`yuv420p`, neutral chroma), so the pixel values are unchanged. An older `-pix_fmt gray` (monochrome 4:0:0) is also written as `yuv420p` for libx264/libx265, because NVIDIA hardware decoders (VLC's default on an NVIDIA machine) show 4:0:0 H.264 as flat gray frames. Frames with an odd width or height stay 4:0:0, since 4:2:0 can't encode them. |
+| `nvenc_params` | `-c:v h264_nvenc -preset p5 -tune hq -rc vbr -cq 16 -bf 0 -pix_fmt yuv420p` | Encoder args used at record time with `save_method = "nvenc"`. |
+| `max_nvenc_sessions` | what the GPU allows | How many cameras to encode on the GPU at once; the others are encoded on the CPU. `octacam doctor <config_dir>` prints what the GPU allows. |
+| `writer_queue_size` | `64` | Frames each camera may have waiting for its encoder. More rides out a longer stall and takes more memory (this many frames per camera). |
 | `save_transformed` | `true` | Bake each camera's rotation/flips into the file (see [Recording](recording.md#transformed-vs-raw-frames)). |
 | `save_timestamps` | `false` | Also write a single compressed per-frame timestamp file (`timestamps.npz`, in the recording's `octacam_recording/` subfolder) covering all cameras. |
 
@@ -247,6 +250,7 @@ cameras and resolves the save/transfer paths:
 
 ```bash
 octacam doctor <config_dir>
+octacam doctor <config_dir> --set record.save_method=nvenc   # with a key changed
 ```
 
 See [`doctor`](../cli.md#octacam-doctor).

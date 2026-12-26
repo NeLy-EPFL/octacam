@@ -1,7 +1,7 @@
 # Example FLIR / Teledyne (Spinnaker / PySpin) rig.
 #
 # `backend = "flir"` selects the Spinnaker backend (install the SDK + PySpin
-# wheel first; see the README). With no [[cameras]] entries, every detected
+# wheel first; see docs/guide/backends.md). With no [[cameras]] entries, every detected
 # FLIR camera is used; add entries keyed by serial_number to pin names and the
 # display layout. Per-camera sensor parameters persist next to this file as
 # <serial>.txt — the camera's native GenApi feature-persistence format (written
