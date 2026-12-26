@@ -12,6 +12,7 @@ from helpers import camera_stats, wait_until
 from test_pulse_accounting import FPS, INFO_DIR, PERIOD_NS, Board, fake_system
 
 import octacam.controller as controller_module
+import octacam.files as files_module
 import octacam.take as take_module
 import octacam.writer as writer_module
 from octacam import disk_space
@@ -22,6 +23,7 @@ from octacam.check import check_recording
 from octacam.config import RecordingSettings
 from octacam.controller import RecordingController, StartResult
 from octacam.plugins.base import Plugin, PluginManager
+from octacam.plugins.twophoton import TwoPhotonPlugin
 from octacam.pulses import PulseClock
 from octacam.recording_format import is_provisional
 from octacam.take import Take, check_sync
@@ -542,14 +544,17 @@ def test_a_stop_reaches_the_board_while_the_end_of_the_take_hangs(
 def test_a_crash_of_the_monitor_stops_the_plugins_once(
     fake_system, tmp_path, monkeypatch
 ):
-    def crash(_self, _stats):
+    def crash(*_args, **_kwargs):
         raise RuntimeError
 
-    monkeypatch.setattr(Take, "_write_files", crash)
+    monkeypatch.setattr(take_module, "check_sync", crash)
     board = StoppingBoard(fake_system)
     board.count = 10
-    _record(fake_system, tmp_path, board)
+    board.take_files = lambda: {"facts.json": "{}"}
+    folder, _summary, _check, errors = _record(fake_system, tmp_path, board)
+    assert controller_module.CRASHED in [message for _t, message in errors]
     assert board.calls == ["stop"]
+    assert (folder / INFO_DIR / "facts.json").exists()
 
 
 class HeldStart(Plugin):
@@ -650,6 +655,62 @@ def test_nothing_starts_moving_after_a_stop(fake_system, tmp_path):
         start.join(10)
         controller.join(20)
     assert calls == ["held starts", "held armed", "held stops"]
+
+
+@pytest.mark.parametrize("trouble", [None, "hangs", "fails"])
+def test_a_plugin_s_file_is_written_as_the_take_s_own_are(
+    fake_system, tmp_path, monkeypatch, trouble
+):
+    folder = tmp_path / "rec" / "001"
+    facts = folder / INFO_DIR / "twophoton.json"
+    answers = threading.Event()
+    atomic_write, release_folder = files_module.atomic_write, Take.release_folder
+    there = []
+
+    def write(path, *args):
+        if path == facts and trouble == "hangs":
+            answers.wait(20)
+        if path == facts and trouble == "fails":
+            raise OSError("no space left")
+        return atomic_write(path, *args)
+
+    def release(self):
+        there.append(facts.exists())
+        release_folder(self)
+
+    monkeypatch.setattr(files_module, "atomic_write", write)
+    monkeypatch.setattr(Take, "release_folder", release)
+    if trouble == "hangs":
+        monkeypatch.setattr(take_module, "FILES_TIMEOUT_S", 0.3)
+    settings = RecordingSettings(
+        fps=FPS,
+        duration_s=0.2,
+        save_dir=str(folder),
+        save_method="raw",
+        trigger_source="software",
+    )
+    controller = RecordingController(
+        fake_system, settings, PluginManager([TwoPhotonPlugin()]), auto_preview=False
+    )
+    params = {"twophoton": {"match_thorimage": False}}
+    try:
+        assert controller.start_recording(plugin_params=params).ok
+        controller.join(10)
+        assert controller.state == "idle"
+        errors = [e["message"] for e in controller.events if e["level"] == "error"]
+    finally:
+        answers.set()
+    if trouble is None:
+        # `octacam process` pairs the take by it as soon as the folder is free.
+        assert there == [True]
+        assert json.loads(facts.read_text())["armed"] is True
+        assert not errors
+    else:
+        assert len(errors) == 1 and "twophoton.json" in errors[0]
+    if trouble == "fails":
+        assert not is_provisional(
+            json.loads((folder / INFO_DIR / "recording_summary.json").read_text())
+        )
 
 
 # ------------------------------------------------------------ hanging writer

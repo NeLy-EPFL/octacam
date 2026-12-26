@@ -24,6 +24,7 @@ from octacam.cameras import CameraSystem
 from octacam.cameras.take import CameraStats, CameraTake
 from octacam.config import RecordingSettings
 from octacam.disk_space import FreeSpace
+from octacam.files import atomic_write_text
 from octacam.plugins.base import PluginManager
 from octacam.pulses import PulseClock
 from octacam.recording_format import (
@@ -1205,18 +1206,25 @@ class Take:
                     else "The cameras delivered no frames."
                 ),
             )
-        self._write_files(stats)
+        self.write_files(stats)
 
     # ---------------------------------------------------------------- files
 
-    def _write_files(self, stats: list[CameraStats]) -> None:
+    def write_files(self, stats: list[CameraStats] | None) -> None:
         """The finished take's files, on a thread of their own: a network folder whose
-        server is gone must not keep octacam from stopping.
+        server is gone must not keep octacam from stopping. `stats` is None after a
+        crash of the monitor, which leaves the provisional summary.
         """
+        plugin_files = self.plugins.take_files()
 
         def write() -> None:
+            # While the folder is still locked: `octacam process` reads them.
+            for name, text in plugin_files.items():
+                self._write_plugin_file(name, text)
             # Before the rename: some network servers refuse to replace a locked file.
             self.release_folder()
+            if stats is None:
+                return
             self._write_summary(stats, aborted=self.aborted)
             if self.settings.save_frame_timestamps:
                 self._write_timestamps(stats)
@@ -1226,11 +1234,20 @@ class Take:
         writing.start()
         writing.join(FILES_TIMEOUT_S)
         if writing.is_alive():
+            names = ", ".join(["summary", "timestamps", *plugin_files])
             self._event(
                 "error",
                 f"The recording folder does not answer ({self.settings.save_dir}): "
-                "this take's summary and timestamps may be missing",
+                f"files of this take may be missing ({names})",
             )
+
+    def _write_plugin_file(self, name: str, text: str) -> None:
+        path = Path(self.settings.save_dir) / RECORDING_INFO_DIRNAME / name
+        try:
+            atomic_write_text(path, text)
+        except Exception:
+            log.exception("Failed to write %s", path)
+            self._event("error", f"Could not write {path}")
 
     def _write_config_snapshot(self, camera_params: dict[str, str]) -> None:
         """Save the config into the recording's `octacam_recording` subfolder,

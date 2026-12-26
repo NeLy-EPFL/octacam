@@ -394,6 +394,9 @@ Releases are tagged `vX.Y.Z`; install a specific one with
   still being reset or another plugin was not ready yet. The camera trigger and the
   lights then ran for up to the take's whole length, without a take. The flywheel no
   longer starts to turn after such a stop either.
+- 2-photon: a recording folder that stops answering at the end of a take no longer
+  blocks octacam for good. When the take's 2-photon facts (`twophoton.json`) cannot be
+  written, an error says so, and `octacam process` never sees a take before they are.
 - A Record-tab field that you edit again right after a change no longer jumps back to
   the first value when the server's answer comes in.
 - 2-photon: a take is paired only with 2P data that started with it. A take ThorSync did

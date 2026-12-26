@@ -102,6 +102,13 @@ class Plugin:
         take.
         """
 
+    def take_files(self) -> dict[str, str]:
+        """The plugin's own files about the take that just stopped, as
+        `{name: text}`. octacam writes them into its `octacam_recording` folder,
+        before `octacam process` may read them. No I/O here.
+        """
+        return {}
+
     def default_start_params(
         self, fps: float, duration_s: float, *, fixed_duration: bool = False
     ) -> dict | None:
@@ -230,6 +237,12 @@ class PluginManager:
     def on_recording_stop(self, aborted: bool) -> None:
         for plugin in self.plugins:
             self._call(plugin, plugin.on_recording_stop, aborted)
+
+    def take_files(self) -> dict[str, str]:
+        files: dict[str, str] = {}
+        for plugin in self.plugins:
+            files |= self._call(plugin, plugin.take_files, default={})
+        return files
 
     def on_ws_message(self, message: dict, client_id: int) -> None:
         """Offer a message to each plugin until one claims it; a raising hook

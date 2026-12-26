@@ -1053,25 +1053,32 @@ def test_status_reports_the_match_config():
     assert status["stop_idle_ms"] == plugin.stop_idle_ms
 
 
-def test_the_take_info_lands_in_the_take_folder(tmp_path):
+def _twophoton_json(plugin):
+    return json.loads(plugin.take_files()["twophoton.json"])
+
+
+def test_the_take_info_goes_with_the_take():
     # process pairs a take with its 2P data from this file (there is no plugin
     # section in develop's summary).
     plugin, _ = _plugin_with_fake(match_thorimage=True)
-    _attach(plugin, tmp_path)
+    spy = _attach(plugin)
     plugin.on_recording_start({})
     plugin._on_status("A")
     plugin._on_status("T")
     report = {"reason": "thorimage", "edges": 9, "high_ms": 8, "run_ms": 7}
     plugin._on_stop_report(report)
     plugin.on_recording_stop(aborted=False)
-    info = json.loads((tmp_path / "octacam_recording" / "twophoton.json").read_text())
-    assert info == {
+    assert _twophoton_json(plugin) == {
         "armed": True,
         "match_thorimage": True,
         "stop_idle_ms": 2000,
         "firmware": None,
         "stop": report,
     }
+    # The next take was stopped before this plugin's start: these are not its facts.
+    spy.take_id += 1
+    plugin.on_recording_stop(aborted=True)
+    assert plugin.take_files() == {}
 
 
 @pytest.mark.parametrize("state", ["CURRENT", "OUTDATED"])
@@ -1090,13 +1097,12 @@ def test_the_take_records_the_board_s_build_whatever_the_source_says(state):
     assert "camera_phase" not in info
 
 
-def test_an_unarmed_take_is_recorded_as_such(tmp_path):
+def test_an_unarmed_take_is_recorded_as_such():
     plugin, _ = _plugin_with_fake()
-    _attach(plugin, tmp_path)
+    _attach(plugin)
     plugin.on_recording_start(None)
     plugin.on_recording_stop(aborted=True)
-    info = json.loads((tmp_path / "octacam_recording" / "twophoton.json").read_text())
-    assert info == {"armed": False, "match_thorimage": False}
+    assert _twophoton_json(plugin) == {"armed": False, "match_thorimage": False}
 
 
 # ---------------------------------------------------------------------------

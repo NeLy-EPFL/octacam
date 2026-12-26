@@ -386,12 +386,12 @@ class TwoPhotonPlugin(SerialPlugin[TwoPhotonLink]):
         # The chosen user's delete_share_data (None: they set none), carried
         # into their recordings' snapshots for `octacam process`.
         self._user_delete_share: bool | None = None
-        # The take in progress (or the last one): its folder, whether it was
-        # armed and synced with ThorImage, and the board's STOP report for it.
-        self._take_dir: Path | None = None
+        # The take in progress (or the last one): the controller's number for it,
+        # whether it was armed and synced with ThorImage, and the board's STOP
+        # report for it.
+        self._take_id: int | None = None
         self._take_armed = False
         self._take_armed_at = 0.0
-        self._take_id: int | None = None  # the controller's, for finish_recording
         # The GUI asks whether ThorImage's ThorSync box is ticked before the
         # session's first armed take, and again after a take ThorSync missed.
         self.thorsync_remind = True
@@ -694,9 +694,6 @@ class TwoPhotonPlugin(SerialPlugin[TwoPhotonLink]):
         A synced take runs until ThorImage stops, up to `max_duration_s`.
         """
         controller = self.controller
-        self._take_dir = (
-            Path(controller.get_settings().save_dir) if controller else None
-        )
         self._take_armed = params is not None
         self._take_armed_at = time.time()
         self._take_id = controller.take_id if controller else None
@@ -765,11 +762,9 @@ class TwoPhotonPlugin(SerialPlugin[TwoPhotonLink]):
         # so the state is reset here.
         self._link.send_cancel()
         self._set_state("idle")
-        armed = self._take_armed
-        self._write_take_info()
         # The take's own SyncData folder is now the newest: re-read its settings.
         self.refresh_thorsync_limit()
-        if armed and self._source_dir() is not None:
+        if self._take_armed and self._source_dir() is not None:
             threading.Thread(
                 target=self._check_thorsync_attached,
                 args=(self._take_armed_at,),
@@ -819,19 +814,11 @@ class TwoPhotonPlugin(SerialPlugin[TwoPhotonLink]):
             info["stop"] = self._stop_report
         return info
 
-    def _write_take_info(self) -> None:
-        from octacam.files import atomic_write_text
-        from octacam.recording_format import RECORDING_INFO_DIRNAME
-
-        take, self._take_dir = self._take_dir, None
-        if take is None or not take.is_dir():
-            return
-        path = take / RECORDING_INFO_DIRNAME / TAKE_INFO_FILENAME
-        try:
-            path.parent.mkdir(exist_ok=True)
-            atomic_write_text(path, json.dumps(self.take_info(), indent=2) + "\n")
-        except OSError as e:
-            log.error("twophoton: could not write %s: %s", path, e)
+    def take_files(self) -> dict[str, str]:
+        controller = self.controller
+        if controller is None or controller.take_id != self._take_id:
+            return {}  # stopped before this plugin's start: it knows nothing of it
+        return {TAKE_INFO_FILENAME: json.dumps(self.take_info(), indent=2) + "\n"}
 
     # ------------------------------------------------------------ doctor
 

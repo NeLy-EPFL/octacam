@@ -736,8 +736,9 @@ class RecordingController:
             self._finish_take(take)
         except Exception:
             log.exception("Recording monitor crashed; forcing idle")
-            take.stop_plugins()
-            take.release_folder()
+            with contextlib.suppress(Exception):
+                take.stop_plugins()
+                take.write_files(None)
             self._last_take = _take_outcome(take, {"ok": False, "warnings": [CRASHED]})
             with self._lock:
                 self._tearing_down = False
