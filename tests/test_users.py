@@ -278,6 +278,15 @@ def test_the_summary_names_who_recorded(tmp_path):
     assert json.dumps(summary)
 
 
+def test_users_cli_needs_an_existing_rig(tmp_path):
+    # A mistyped path used to start a new rig folder with only that user in it.
+    for command in (["list"], ["add"]):
+        args = ["users", *command, str(tmp_path / "typo")]
+        result = runner.invoke(app, args + (["MD"] if command == ["add"] else []))
+        assert result.exit_code == 2
+    assert not (tmp_path / "typo").exists()
+
+
 def test_saving_the_rig_config_keeps_its_users(rig):
     # The GUI's camera Save rewrites the whole file from its parsed copy.
     from octacam.config_writer import load_raw_config, write_config

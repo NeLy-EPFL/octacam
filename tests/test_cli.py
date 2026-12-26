@@ -1018,13 +1018,88 @@ def test_doctor_groups_cameras_by_model_including_non_basler(emulated_rig, monke
     assert "acA1920-150um: 40018619" in result.output
 
 
-def test_doctor_omits_free_gui_port_line(emulated_rig):
-    # The "GUI port is free" happy-path line was pruned -- the port is reported only
-    # when in use. Port 8765 is normally free under test, so the old code would
-    # have printed this line; its absence proves the removal (not a vacuous check).
-    result = runner.invoke(app, ["doctor"])
-    assert result.exit_code == 0, result.output
-    assert "GUI port 8765 is free" not in result.output
+def test_doctor_counts_nvenc_sessions_only_for_a_rig_that_uses_them(monkeypatch):
+    # Counting them opens encoders until one fails, some 5 s.
+    import octacam.ffmpeg as ff
+    from octacam.cli import doctor
+    from octacam.config import OctacamConfig, RecordConfig
+
+    monkeypatch.setattr(doctor, "_nvidia_gpus", lambda: ["FakeGPU"])
+    monkeypatch.setattr(ff, "ffmpeg_version", lambda exe: "n7.1")
+    monkeypatch.setattr(ff, "find_ffmpeg", lambda require_encoder=None: "ffmpeg")
+    monkeypatch.setattr(ff, "probe_nvenc_max_sessions", lambda: 8)
+
+    def counted(cfg):
+        report = doctor._Report()
+        report.section("Encoding toolchain")
+        doctor._doctor_gpu_encoding(report, cfg)
+        return any("sessions detected: 8" in t for _s, t in report.sections[0][1])
+
+    assert not counted(None)
+    assert not counted(OctacamConfig())
+    assert counted(OctacamConfig(record=RecordConfig(save_method="nvenc")))
+
+
+def test_doctor_checks_a_new_machines_usb_settings(tmp_path, monkeypatch):
+    from octacam.cli import doctor
+
+    limit = tmp_path / "usbfs_memory_mb"
+    monkeypatch.setattr(doctor, "_USBFS_PARAMETER", limit)
+    nodes = [tmp_path / "001", tmp_path / "002"]
+    for node in nodes:
+        node.touch()
+
+    def found(cameras, mb):
+        limit.write_text(f"{mb}\n")
+        monkeypatch.setattr(doctor, "_usb_camera_nodes", lambda: nodes[:cameras])
+        report = doctor._Report()
+        report.section("Camera backends")
+        doctor._doctor_usb_setup(report)
+        return [status for status, _text in report.sections[0][1]]
+
+    assert found(2, 16) == ["warn"]
+    assert found(1, 16) == []
+    assert found(2, 1000) == []
+    assert found(2, 0) == []  # no limit
+    assert found(0, 16) == []  # no camera, nothing to set up
+    monkeypatch.setattr(doctor.os, "access", lambda path, mode: path != nodes[0])
+    assert found(2, 1000) == ["error"]
+
+
+def test_usb_camera_nodes_are_the_camera_makers_devices(tmp_path):
+    from octacam.cli.doctor import _usb_camera_nodes
+
+    for name, vendor, bus, number in [
+        ("2-1", "2676", "2", "7"),
+        ("4-1", "1e10", "4", "12"),
+        ("1-2", "046d", "1", "3"),
+    ]:
+        device = tmp_path / name
+        device.mkdir()
+        for field, value in (("idVendor", vendor), ("busnum", bus), ("devnum", number)):
+            (device / field).write_text(value + "\n")
+    (tmp_path / "2-1:1.0").mkdir()  # an interface has none of these files
+    assert [str(node) for node in _usb_camera_nodes(tmp_path)] == [
+        "/dev/bus/usb/002/007",
+        "/dev/bus/usb/004/012",
+    ]
+
+
+def test_doctor_rejects_an_unknown_backend_and_a_set_without_a_rig():
+    result = runner.invoke(app, ["doctor", "--backend", "balser"])
+    assert result.exit_code == 2
+    assert "unknown backend" in result.output
+    result = runner.invoke(app, ["doctor", "--set", "record.fps=50"])
+    assert result.exit_code == 2
+
+
+def test_doctor_checks_the_rig_as_set_changes_it(emulated_rig, tmp_path):
+    (tmp_path / "octacam_config.toml").write_text("[record]\nfps = 50\n")
+    changed = tmp_path / "elsewhere"
+    args = ["doctor", str(tmp_path), "--json", "--set", f"record.directory={changed}"]
+    sections = json.loads(runner.invoke(app, args).stdout)["sections"]
+    texts = [item["text"] for section in sections for item in section["findings"]]
+    assert f"next recording \N{RIGHTWARDS ARROW} {changed}" in texts
 
 
 def test_doctor_gpu_encoding_drops_save_method_hint(monkeypatch):
@@ -1047,7 +1122,7 @@ def test_doctor_gpu_encoding_drops_save_method_hint(monkeypatch):
 
     report = _Report()
     report.section("Encoding toolchain")
-    _doctor_gpu_encoding(report)
+    _doctor_gpu_encoding(report, None)
     texts = [text for _status, text in report.sections[-1][1]]
     assert any("NVIDIA GPU: FakeGPU" in t for t in texts)  # took the GPU-present path
     assert any("NVENC record params" in t for t in texts)  # reached the section's end

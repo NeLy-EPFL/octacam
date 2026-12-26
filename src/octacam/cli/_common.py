@@ -34,7 +34,11 @@ def stderr_console() -> Console:
     """
     from rich.console import Console
 
-    return Console(stderr=True)
+    console = Console(stderr=True)
+    if console.is_terminal:
+        return console
+    # In a log file, a line cut at 80 columns splits the paths in it.
+    return Console(stderr=True, width=10_000)
 
 
 #: `-v/--verbose`, which every command takes.
@@ -63,6 +67,18 @@ def positive(value: float | None) -> float | None:
     if value is not None and value <= 0:
         raise typer.BadParameter("must be greater than 0")
     return value
+
+
+def check_backend(name: str | None) -> None:
+    """Exit naming the backends when *name* is not one of them."""
+    from octacam.cameras.registry import BACKENDS, is_auto
+
+    if name and not is_auto(name) and name.strip().lower() not in BACKENDS:
+        raise typer.BadParameter(
+            f"unknown backend {name!r}; expected 'auto' or one of "
+            f"{', '.join(BACKENDS)}",
+            param_hint="'--backend'",
+        )
 
 
 def check_user(config, user: str | None) -> None:

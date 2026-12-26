@@ -2,6 +2,7 @@
 (vendor SDKs open USB3 devices exclusively), so it is safe beside a live session.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -15,15 +16,17 @@ import typer
 
 import octacam
 from octacam.cli._common import (
+    Sets,
     Verbose,
     browser_skip_reason,
+    check_backend,
     command,
     enumerate_backend,
     in_ssh_session,
-    port_available,
     resolve_config_arg,
     serial_plugin,
     stderr_console,
+    with_sets,
 )
 from octacam.disk_space import nearest_existing
 
@@ -362,6 +365,57 @@ def _usb_camera_links(
     return out
 
 
+# What the pylon and Spinnaker USB stacks each want per streaming camera; the kernel's
+# default (16) is shared by all of them.
+_USBFS_MB_PER_CAMERA = 16
+_USBFS_PARAMETER = Path("/sys/module/usbcore/parameters/usbfs_memory_mb")
+
+
+def _usb_camera_nodes(root: Path = Path("/sys/bus/usb/devices")) -> list[Path]:
+    """The `/dev/bus/usb` device files of the connected Basler and FLIR cameras."""
+    nodes = []
+    try:
+        for dev in sorted(root.iterdir()):
+            with contextlib.suppress(OSError, ValueError):  # an interface, not a device
+                if (dev / "idVendor").read_text().strip() in _CAMERA_USB_VENDORS:
+                    bus, number = (
+                        int((dev / field).read_text()) for field in ("busnum", "devnum")
+                    )
+                    nodes.append(Path(f"/dev/bus/usb/{bus:03d}/{number:03d}"))
+    except OSError:
+        pass
+    return nodes
+
+
+def _doctor_usb_setup(report: _Report) -> None:
+    """The two settings of a new Linux machine that USB cameras need; silent when they
+    are right or when no Basler or FLIR camera is connected.
+    """
+    nodes = _usb_camera_nodes()
+    if not nodes:
+        return
+    closed = [n for n in nodes if n.exists() and not os.access(n, os.R_OK | os.W_OK)]
+    if closed:
+        report.add(
+            "error",
+            f"{len(closed)} connected USB camera(s) may not be opened by your user "
+            f"({', '.join(map(str, closed))}): install the udev rule from the "
+            "installation page, 'Prepare the machine'",
+        )
+    try:
+        limit = int(_USBFS_PARAMETER.read_text())
+    except OSError, ValueError:
+        return
+    need = _USBFS_MB_PER_CAMERA * len(nodes)
+    if 0 < limit < need:  # 0: no limit
+        report.add(
+            "warn",
+            f"USB memory is limited to {limit} MB, and {len(nodes)} cameras need "
+            f"about {need}: raise it for now with `echo 1000 | sudo tee "
+            f"{_USBFS_PARAMETER}`, and for good as the installation page says",
+        )
+
+
 def _doctor_backends(
     report: _Report, only_backend: str | None, scan: _CameraScan
 ) -> None:
@@ -407,6 +461,7 @@ def _doctor_backends(
             "SuperSpeed link fails to train drops back to USB 2.0 even in a USB 3 "
             "port; check/replace its cable, reseat it, or try another USB 3 port.",
         )
+    _doctor_usb_setup(report)
     if not only and os.environ.get("PYLON_CAMEMU"):
         report.add(
             "info",
@@ -426,7 +481,7 @@ def _doctor_backends(
                 report.add("list", f"{label} \N{RIGHTWARDS ARROW} {backend}")
 
 
-def _doctor_encoding(report: _Report) -> None:
+def _doctor_encoding(report: _Report, cfg) -> None:
     from octacam.ffmpeg import ffmpeg_query, ffmpeg_source, ffmpeg_version, find_ffmpeg
     from octacam.transcode import DEFAULT_TRANSCODE_FFMPEG_PARAMS
     from octacam.writer import DEFAULT_FFMPEG_PARAMS
@@ -464,12 +519,13 @@ def _doctor_encoding(report: _Report) -> None:
         )
     report.add("info", f"default record params:    {DEFAULT_FFMPEG_PARAMS}")
     report.add("info", f"default transcode params: {DEFAULT_TRANSCODE_FFMPEG_PARAMS}")
-    _doctor_gpu_encoding(report)
+    _doctor_gpu_encoding(report, cfg)
 
 
-def _doctor_gpu_encoding(report: _Report) -> None:
+def _doctor_gpu_encoding(report: _Report, cfg) -> None:
     """Report GPU (NVIDIA NVENC) encode availability -- the opt-in
-    save_method="nvenc".
+    save_method="nvenc". How many sessions the driver allows takes some 5 s to count,
+    so only for a rig that records with it.
     """
     from octacam.ffmpeg import ffmpeg_version, find_ffmpeg, probe_nvenc_max_sessions
     from octacam.writer import NVENC_H264_PARAMS
@@ -501,7 +557,8 @@ def _doctor_gpu_encoding(report: _Report) -> None:
         "ok",
         f"h264_nvenc works via {ffmpeg_version(nvexe) or 'ffmpeg'} at {nvexe}",
     )
-    sessions = probe_nvenc_max_sessions()
+    uses_nvenc = cfg is not None and cfg.record.save_method == "nvenc"
+    sessions = probe_nvenc_max_sessions() if uses_nvenc else None
     if sessions is not None:
         suffix = "+ (probe ceiling)" if sessions >= 12 else ""
         report.add(
@@ -512,7 +569,7 @@ def _doctor_gpu_encoding(report: _Report) -> None:
     report.add("info", f"NVENC record params: {NVENC_H264_PARAMS}")
 
 
-def _doctor_config(report: _Report, config_dir: Path):
+def _doctor_config(report: _Report, config_dir: Path, sets: list[str] | None):
     import tomllib
 
     from octacam.config import (
@@ -547,6 +604,9 @@ def _doctor_config(report: _Report, config_dir: Path):
     # Each key or value the config ignores (a typo runs the rig on a default).
     for warning in warnings:
         report.add("warn", warning)
+    if sets:
+        cfg = with_sets(cfg, sets)
+        report.add("info", f"checked with --set {' --set '.join(sets)}")
     report.add(
         "info",
         f"next recording \N{RIGHTWARDS ARROW} {resolve_save_path(cfg.record).save_dir}",
@@ -736,8 +796,16 @@ def _doctor_serial_vs_config(report: _Report, cfg, ports) -> None:
             continue
         real = os.path.realpath(device)
         if real in detected_real:
-            report.add("ok", f"plugin {name!r} device {device} is connected")
             used_real.add(real)
+            if os.path.exists(real) and not os.access(real, os.R_OK | os.W_OK):
+                report.add(
+                    "error",
+                    f"plugin {name!r} device {device} is connected, but your user may "
+                    "not open it: `sudo usermod -aG dialout $USER`, then log out and "
+                    "in again",
+                )
+            else:
+                report.add("ok", f"plugin {name!r} device {device} is connected")
         else:
             report.add(
                 "error",
@@ -861,8 +929,6 @@ def _doctor_runtime(report: _Report, config_dir: Path | None) -> None:
             )
         else:
             report.add("ok", "no other octacam instance holds this rig")
-    if not port_available("127.0.0.1", 8765):
-        report.add("warn", "GUI port 8765 is in use (launch gui with --port to change)")
     if in_ssh_session():
         report.add(
             "info",
@@ -970,6 +1036,7 @@ def doctor(
             "be armed.",
         ),
     ] = False,
+    sets: Sets = None,
     verbose: Verbose = False,
 ) -> None:
     """Diagnose the octacam install and, optionally, a rig config.
@@ -984,14 +1051,20 @@ def doctor(
     """
     if config_dir is not None:
         config_dir = resolve_config_arg(config_dir)
+    elif sets:
+        raise typer.BadParameter(
+            "needs a rig config to change: octacam doctor <config_dir> --set ...",
+            param_hint="'--set'",
+        )
+    check_backend(backend)
     report = _Report()
     # Enumeration is the slow part: one parallel scan serves every section.
     scan = _CameraScan(backend)
     _run_scan_with_progress(scan, quiet=json_output)
     _doctor_system(report)
     _doctor_backends(report, backend, scan)
-    _doctor_encoding(report)
-    cfg = _doctor_config(report, config_dir) if config_dir is not None else None
+    cfg = None if config_dir is None else _doctor_config(report, config_dir, sets)
+    _doctor_encoding(report, cfg)
     if cfg is not None:
         _doctor_cameras_vs_config(report, cfg, backend, scan)
         _doctor_storage(report, cfg)

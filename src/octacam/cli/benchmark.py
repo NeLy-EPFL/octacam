@@ -15,6 +15,7 @@ from typing import Annotated, Self
 import typer
 
 from octacam.cli._common import (
+    Sets,
     Verbose,
     command,
     open_rig,
@@ -22,6 +23,7 @@ from octacam.cli._common import (
     resolve_config_arg,
     stderr_console,
     warn_if_transcoding,
+    with_sets,
 )
 
 log = logging.getLogger("octacam")
@@ -373,6 +375,7 @@ def benchmark(
         bool,
         typer.Option("--json", help="Emit the report as JSON instead of the table."),
     ] = False,
+    sets: Sets = None,
     verbose: Verbose = False,
 ) -> None:
     """Benchmark a rig: is the target fps achievable, what is the max, and what limits
@@ -392,7 +395,7 @@ def benchmark(
     from octacam.config import RecordingSettings, load_config_dir
 
     config_dir = resolve_config_arg(config_dir)
-    config = load_config_dir(config_dir)
+    config = with_sets(load_config_dir(config_dir), sets)
     settings = RecordingSettings.from_config(config, fps=fps)
     if record_form is not None:
         settings.record_form = record_form.value

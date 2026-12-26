@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING, Annotated, get_args
 
 import typer
 
-from octacam.cli._common import Verbose, command, enumerate_backend, serial_plugin
+from octacam.cli._common import (
+    Verbose,
+    check_backend,
+    command,
+    enumerate_backend,
+    serial_plugin,
+)
 
 if TYPE_CHECKING:
     from octacam.config import RecordConfig
@@ -26,19 +32,11 @@ def _resolve_backend(console, cli_backend: str | None) -> str:
     """The wizard's backend, without prompting: `auto` (every installed
     backend, so mixed vendors just work) unless `--backend` pins one.
     """
-    from octacam.cameras.registry import BACKENDS, available_backends, is_auto
+    from octacam.cameras.registry import available_backends, is_auto
 
     if cli_backend is not None:
-        if is_auto(cli_backend):
-            return "auto"
-        key = cli_backend.strip().lower()
-        if key not in BACKENDS:
-            raise typer.BadParameter(
-                f"unknown backend {cli_backend!r}; expected 'auto' or one of "
-                f"{', '.join(BACKENDS)}",
-                param_hint="--backend",
-            )
-        return key
+        check_backend(cli_backend)
+        return "auto" if is_auto(cli_backend) else cli_backend.strip().lower()
     available = available_backends()
     if available:
         console.print(
