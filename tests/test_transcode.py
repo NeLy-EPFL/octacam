@@ -209,6 +209,20 @@ def test_a_short_transcode_fails_unless_the_capture_was_cut_short(tmp_path, capl
     assert any("encoded 20 of 30 frames" in m for m in caplog.messages)
 
 
+@pytest.mark.parametrize(("schema", "frames"), [(3, 28), (4, 30)])
+def test_an_old_summary_counts_the_frames_its_writer_dropped(tmp_path, schema, frames):
+    # Until schema 4 a dropped frame had no video frame; since then, it is filled.
+    from octacam.process import transcode_jobs
+
+    (tmp_path / "cam.mkv").write_bytes(b"x")
+    camera = {"file": "cam.mkv", "frames": 30, "dropped": 2}
+    (tmp_path / "recording_summary.json").write_text(
+        json.dumps({"schema_version": schema, "cameras": [camera]})
+    )
+    (job,) = transcode_jobs([tmp_path], recursive=False)
+    assert job.frames == frames
+
+
 @pytest.mark.parametrize("params", ["-r 25", "-vf fps=25", "-t 0.1"])
 def test_encoder_args_that_change_the_frame_count_are_not_a_loss(tmp_path, params):
     src = _capture(tmp_path / "cam.mkv", 20)

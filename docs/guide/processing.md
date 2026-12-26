@@ -41,7 +41,7 @@ One bad recording never stops the others. `process` finishes what it can, then e
 
 | Message | What to do |
 | --- | --- |
-| `file(s) failed to transcode` | The log says why. The capture is kept and no `.mp4` is written: `ffmpeg could not read all of ...` means that it is damaged. |
+| `file(s) failed to transcode` | The log says why. The capture is kept and no `.mp4` is written: `ffmpeg could not read all of ...` means that it is damaged. To keep what can still be read, convert it by hand (`ffmpeg -i camera_LF.mkv camera_LF.mp4`) and run `process` again. |
 | `file(s) failed to transfer` | Check that the share is mounted and has space, then run it again. |
 | `grid(s) failed` | The log says why; the videos are fine. |
 | `recording(s) with an unreadable config` | Fix the `octacam_config.toml` in the recording's `octacam_recording/` folder, then run it again. |

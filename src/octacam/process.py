@@ -42,6 +42,7 @@ from octacam.grid import build_grid_video
 from octacam.recording_format import (
     CAPTURE_SUFFIXES,
     RECORDING_SUMMARY_FILENAME,
+    SCHEMA_VERSION,
     being_recorded,
     find_recordings,
     is_provisional,
@@ -1138,9 +1139,14 @@ def _decodes_a_frame(video: Path) -> bool:
 
 def _job_from_entry(video: Path, entry: dict, summary: dict) -> TranscodeJob:
     frames = entry.get("frames")
+    if not isinstance(frames, int):
+        frames = None
+    elif (summary.get("schema_version") or SCHEMA_VERSION) < 4:
+        # These summaries count the frames the writer dropped, which the video lacks.
+        frames -= entry.get("dropped") or 0
     return TranscodeJob(
         input_path=video,
-        frames=frames if isinstance(frames, int) else None,
+        frames=frames,
         width=entry.get("width"),
         height=entry.get("height"),
         fps=entry.get("fps") or summary.get("fps_target"),
