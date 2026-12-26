@@ -106,8 +106,9 @@ def _pair_sync_folders(
 ) -> tuple[list[Session], dict[Path, list[Path]]]:
     """Fold each 2P-only ThorSync folder into the acquisition it recorded (a
     Z-stack's: one CaptureOn segment per slice; a stream's: its FrameOut count):
-    ThorSync is per session, so both belong in one RecordingN. Returns the
-    entries without them and {ThorImage folder: [its ThorSync folders]}.
+    ThorSync is per session, so both belong in one RecordingN. One that is in its
+    acquisition's session already stays there, unread. Returns the entries without
+    them and {ThorImage folder: [its ThorSync folders]}.
     """
     folders = {
         path: classify_twophoton_folder(path)
@@ -122,7 +123,10 @@ def _pair_sync_folders(
     for path, folder in folders.items():
         if folder is None or folder.kind != "sync":
             continue
-        image = correlate_sync_folder_to_image(folder, images)
+        together = RECONCILED_2P_DIR_RE.match(path.parent.parent.name)
+        image = next(
+            (f for f in images if together and f.path.parent == path.parent), None
+        ) or correlate_sync_folder_to_image(folder, images)
         if image is not None:
             companions.setdefault(image.path, []).append(path)
             paired.add(path)

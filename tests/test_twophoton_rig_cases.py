@@ -2791,6 +2791,20 @@ def test_reconcile_puts_a_zstack_and_its_thorsync_in_one_session(tmp_path):
     assert "SyncData171" in (fly / "reconciliation_log.md").read_text()
 
 
+def test_a_filed_thorsync_folder_stays_with_its_zstack_unread(tmp_path):
+    # Whose it is was read from its signals on every run: once they could not be,
+    # its session was split in two and every later one renamed.
+    dest_root = tmp_path / "dest"
+    fly = _fly_with_a_zstack_apart_from_its_thorsync(dest_root, 1_791_000_000.0)
+    config, day = _rig_config(tmp_path, dest_root), dest_root / "261014_PAM7xCI80"
+    assert _reconcile(config, day).exit_code == 0
+    before = sorted(fly.rglob("*"))
+    (episode,) = fly.rglob("Episode001.h5")
+    episode.write_bytes(b"unreadable")
+    assert _reconcile(config, day).exit_code == 0
+    assert sorted(fly.rglob("*")) == before
+
+
 @pytest.mark.parametrize("stopped_at", range(1, 9))
 def test_a_renumber_stopped_midway_is_finished_by_the_next(
     tmp_path, monkeypatch, stopped_at
