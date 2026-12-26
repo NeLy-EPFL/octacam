@@ -750,6 +750,44 @@ def test_the_data_of_a_take_that_waits_is_known_by_the_other_clock(rig):
     assert rig.pairs()[MORNING + 1400] == {"SyncData002", "Fly1_002"}
 
 
+@pytest.mark.parametrize("thorsync", [True, False])
+def test_takes_after_the_clock_was_set_right_get_their_data(rig, thorsync):
+    # The pair from before says that it is a minute ahead, which octacam asked to
+    # change. Take 3's data was held for nobody, and filed without it.
+    rig.set_clock(60.0)
+    first = rig.take("001", MORNING)
+    rig.sync("SyncData001", MORNING + 59)
+    rig.images("Fly1_001", MORNING + 60)
+    assert rig.process(first).exit_code == 0
+    rig.set_clock(0.0)
+    starts = {k: MORNING + 1000 + k * 200 for k in (2, 3)}
+    takes = {k: rig.take(f"00{k}", start) for k, start in starts.items()}
+    for k, start in starts.items():
+        if thorsync:
+            rig.sync(f"SyncData00{k}", start - 1)
+        rig.images(f"Fly1_00{k}", start)
+    for k, start in starts.items():
+        assert rig.process(takes[k]).exit_code == 0
+        episode = {f"SyncData00{k}"} if thorsync else set()
+        assert rig.pairs()[start] == {f"Fly1_00{k}"} | episode
+    assert rig.on_share() == set()
+
+
+def test_a_folder_of_no_take_whose_delete_failed_goes_with_the_next_run(
+    rig, monkeypatch
+):
+    from octacam.plugins.twophoton import sweep
+
+    rig.images("Fly1_Zstack", MORNING)
+    with monkeypatch.context() as patch:  # a file of it is open on the 2P PC
+        patch.setattr(sweep, "remove_sources", lambda *args: None)
+        assert rig.command("sweep").exit_code == 0
+    assert rig.on_share() == {"Fly1_Zstack"}
+    assert rig.command("sweep").exit_code == 0
+    assert rig.on_share() == set()
+    rig.assert_nothing_lost()
+
+
 def test_a_take_without_thorsync_gets_its_images_by_the_other_clock(rig):
     # 11 s is too far for the start times alone (5 s).
     rig.set_clock(-11.0)

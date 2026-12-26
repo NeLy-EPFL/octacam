@@ -122,11 +122,14 @@ and metadata are transferred:
    count when there is a `SyncData` folder, else the start times decide. Keep
    the clocks of the two computers together (set both from the network). Each run
    measures how far they are apart (it makes the empty file `.octacam_clock` on the
-   share for a moment) and allows for it; more than 30 s is warned about. When no
-   2P data started with a take even so, because a clock was set since, octacam
-   pairs by the offset two takes agree on. A single take is then not paired: the
-   log names the folder, which stays on the share until a second take shows the
-   same offset, or until you delete the recording here. The copies go into the take as `2P/<name>`, ThorImage's frames as
+   share for a moment) and allows for it; more than 30 s is warned about. After you
+   set a clock right, takes from before and after it are both paired. When no 2P
+   data started with a take even so, octacam pairs by the offset two takes agree
+   on. A single take is then not paired: the log names the folder, which stays on
+   the share until a second take shows the same offset, or until you delete the
+   recording here.
+
+   The copies go into the take as `2P/<name>`, ThorImage's frames as
    one stack per channel (every page compared with its frame when copies are
    verified; a capture stopped early is stacked with the frames it recorded,
    and FastZ as one stack per plane). A take whose 2P data is

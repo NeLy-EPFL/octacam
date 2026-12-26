@@ -119,7 +119,7 @@ def verify(
 ) -> VerifyReport:
     """Report, folder by folder, which of *folders* are safe to delete."""
     report = VerifyReport()
-    ahead_s = index.clock_offset_s(time.time())
+    ahead_s = index.clock_offsets_s(time.time())[0]
     for folder in sorted(folders, key=lambda f: f.path.name):
         files: Listing = {}
         problems: list[str] = []

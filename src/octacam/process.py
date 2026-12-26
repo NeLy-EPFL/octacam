@@ -234,13 +234,16 @@ class Batch:
         folder = job.input_path.parent
         if job.cut_short:
             return  # its folder stays anyway, and how many there are is not known
-        if job.input_path.name in _damaged_captures(folder):
-            # A conversion by hand repeats frames for those it cannot read.
-            self.keep.setdefault(
-                folder,
-                f"{job.input_path.name} is damaged (check {video.name}, then delete "
-                "it by hand)",
-            )
+        capture = job.input_path
+        if capture.name in _damaged_captures(folder):
+            # A conversion by hand repeats frames for those it cannot read. Without
+            # the capture, whoever deleted it was content with the video.
+            if capture.exists():
+                self.keep.setdefault(
+                    folder,
+                    f"{capture.name} is damaged (check {video.name}, then delete "
+                    f"{capture.name} by hand)",
+                )
             return
         if not keeps_frame_count(self.configs[folder].transcode.ffmpeg_params):
             self.whole.add(job.input_path)

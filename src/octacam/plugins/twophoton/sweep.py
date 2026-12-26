@@ -221,7 +221,9 @@ def held_for(
     """The share folders among *folders* that may be a *waiting* take's data, by
     their time (`matching.started_with`) on the 2P PC's clock, and whose.
     """
-    takes = [(t, t.shifted(index.clock_offset_s(t.start_time))) for t in waiting]
+    takes = [
+        (t, t.shifted(s)) for t in waiting for s in index.clock_offsets_s(t.start_time)
+    ]
     return {f.path: t for f in folders for t, moved in takes if started_with(moved, f)}
 
 
@@ -378,12 +380,15 @@ def sweep(
     ) - retrying
     unclaimed: list[TwoPhotonFolder] = []
     unfinished: dict[Path, Path] = {}  # share folder -> where its copy was begun
+    stored: list[TwoPhotonFolder] = []  # copied before, but still on the share
     for f in folders:
         if f.path.resolve() in claimed:
+            stored.append(f)
             continue
         if f.path.resolve() not in retrying:
             copy = _copy_of(f, index)
             if copy is not None and is_complete_copy(copy, f.path):
+                stored.append(f)
                 continue
             if copy is not None:
                 unfinished[f.path] = copy
@@ -417,11 +422,11 @@ def sweep(
             ", ".join(p.name for p, t in held.items() if t.folder == take.folder),
             take.folder,
         )
-    ahead_s = index.clock_offset_s(time.time())
+    ahead_s = index.clock_offsets_s(time.time())[0]
     if delete_sources and not mode.dry_run:
-        paired = [f for f in folders if f.path.resolve() in claimed]
+        stored = [f for f in stored if f.path.resolve() not in unsure]
         waits = [*waiting, *(p.take for p in pending_takes(source_root))]
-        remove_sources(_released(paired, index, waits, settings, mode), source_root)
+        remove_sources(_released(stored, index, waits, settings, mode), source_root)
     todo = [
         f
         for f in unclaimed
@@ -484,20 +489,20 @@ def sweep(
 
 
 def _released(
-    paired: Iterable[TwoPhotonFolder],
+    stored: Iterable[TwoPhotonFolder],
     index: NasIndex,
     waiting: Sequence[TakeInfo],
     settings: TwoPhotonSettings,
     mode: CopyMode,
 ) -> Verified:
-    """Those of the *paired* share folders that no take waits for any more: each was
-    kept when its take was processed, for one that has its data by now or was deleted.
-    Every copy of it must have been compared by content then.
+    """Those of the *stored* share folders (copied by an earlier run) that no take
+    waits for: each was kept for one that has its data by now or was deleted, or its
+    delete failed or was never reached. Every copy of it must be the same by content.
     """
-    held = held_for(waiting, paired, index)
-    ahead_s = index.clock_offset_s(time.time())
+    held = held_for(waiting, stored, index)
+    ahead_s = index.clock_offsets_s(time.time())[0]
     released: Verified = {}
-    for folder in paired:
+    for folder in stored:
         try:
             if folder.path in held or not is_settled(
                 folder, settings.settle_s, ahead_s=ahead_s
@@ -592,7 +597,7 @@ def _pair_pending(
         settings.verify_window_s,
         settings.verify_with_signals,
         [*waiting, *index.known_takes(without=set(dests.values()))],
-        index.clock_offset_s(pending[0].take.start_time),
+        index.clock_offsets_s(pending[0].take.start_time),
         paired=lambda: index.matched_sources(source_root),
         unsure=unsure,
     )

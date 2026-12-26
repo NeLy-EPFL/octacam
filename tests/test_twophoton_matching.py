@@ -523,7 +523,7 @@ def test_one_take_alone_does_not_tell_that_the_clocks_disagree(tmp_path, caplog)
     assert {p.name for p in unsure} == {"SyncData2", "Fly2"}  # left where they are
     assert "once a second take shows the same" in caplog.text
     # The clocks are known to be that far apart.
-    known = _pairs(takes[:1], alone, known_offset_s=299.0)["take1"]
+    known = _pairs(takes[:1], alone, known_offsets_s=[299.0])["take1"]
     assert set(known) == {"SyncData2", "Fly2"}
     assert known["SyncData2"].clock_offset_s == 299.0
 
@@ -533,7 +533,7 @@ def test_a_paired_take_s_capture_is_not_given_to_the_next_take(tmp_path):
     takes, folders = _series(tmp_path, 2, clock_s=60.0)
     lost = [dataclasses.replace(takes[1], camera_frame_counts=[490])]
     first = {f.path.resolve() for f in folders if f.path.name.endswith("1")}
-    pairs = _pairs(lost, folders, known_offset_s=59.0, paired=lambda: first)
+    pairs = _pairs(lost, folders, known_offsets_s=[59.0], paired=lambda: first)
     assert set(pairs["take2"]) == {"SyncData2", "Fly2"}
 
 
@@ -553,6 +553,19 @@ def test_a_capture_right_with_the_next_take_is_not_this_one_s(tmp_path):
     assert set(_pairs(takes, folders)["take1"]) == {"Fly1"}
     alone = _pairs(takes[:1], folders, other_takes=takes[1:])
     assert set(alone["take1"]) == {"Fly1"}
+
+
+def test_takes_around_a_clock_change_get_the_data_of_their_own_clock(tmp_path):
+    # Takes 1 and 2 are from before the clock was set right, 5 from after it. By the
+    # clock as it is now, take 2 started with the data of take 1.
+    takes, folders = _series(tmp_path, 2, spacing_s=60.0, clock_s=60.0)
+    late_takes, late_folders = _series(tmp_path / "later", 5, spacing_s=60.0)
+    takes += late_takes[4:]
+    folders += [f for f in late_folders if f.path.name.endswith("5")]
+    for offsets in ([0.0, 60.0], [60.0, 0.0]):
+        pairs = _pairs(takes, folders, known_offsets_s=offsets)
+        for k in (1, 2, 5):
+            assert set(pairs[f"take{k}"]) == {f"SyncData{k}", f"Fly{k}"}
 
 
 def test_images_that_began_with_the_capture_are_the_take_s(tmp_path):

@@ -354,7 +354,7 @@ class TwoPhotonSteps(ProcessSteps):
                 *waiting,
                 *index.known_takes(without={d for f in takes if (d := ctx.dests[f])}),
             ],
-            index.clock_offset_s(min(take.start_time for take in takes.values())),
+            index.clock_offsets_s(min(take.start_time for take in takes.values())),
             paired=lambda: (
                 index.matched_sources(target.source_root)
                 | locally_matched(target.source_root)

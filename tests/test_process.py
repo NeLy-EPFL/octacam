@@ -290,13 +290,19 @@ def test_a_damaged_capture_converted_by_hand_is_kept(tmp_path, monkeypatch, capl
     # many as the take. The guide promises that the capture stays.
     toml = _transfer(tmp_path, delete=True)
     folder = _recording(tmp_path / "rec", toml=toml)
+    deleted = _recording(tmp_path / "deleted", toml=toml)
 
     def damaged(src, *args, **kwargs):
         raise DamagedCapture(f"ffmpeg could not read all of {src}")
 
     with monkeypatch.context() as patch:
         patch.setattr(process_mod, "transcode_file", damaged)
-        assert _run(folder) == "1 file(s) failed to transcode"
+        assert _run(folder, deleted) == "2 file(s) failed to transcode"
+    for take in (folder, deleted):
+        (take / "cam0.mp4").write_bytes(b"short")
+    (deleted / "cam0.mkv").unlink()  # as the message says
+    assert _run(deleted) is None
+    assert not deleted.exists()
     (folder / "cam0.mp4").write_bytes(b"whole")
     assert _run(folder) is None
     assert (folder / "cam0.mkv").exists()

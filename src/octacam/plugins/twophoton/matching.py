@@ -37,6 +37,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import itertools
 import logging
 import os
 import re
@@ -44,7 +45,7 @@ import stat
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -816,7 +817,7 @@ def match_takes_to_twophoton_batch(
     verify_window_s: float,
     verify_with_signals: bool,
     other_takes: Sequence[TakeInfo] = (),
-    known_offset_s: float = 0.0,
+    known_offsets_s: Sequence[float] = (0.0,),
     paired: Callable[[], Collection[Path]] = tuple,
     unsure: set[Path] | None = None,
 ) -> dict[Path, list[TwoPhotonMatch]]:
@@ -841,15 +842,17 @@ def match_takes_to_twophoton_batch(
     *verify_with_signals* off (or `h5py` unavailable, or no `SyncData` folder)
     leaves tier 2 alone.
 
-    The takes are matched as if they had started *known_offset_s* later: how far the
-    2P PC's clock is known to be ahead (`NasIndex.clock_offset_s`). When not one of
-    them has 2P data that started with it, the clocks may have been apart by something
-    else then: they are matched at the offset (up to *verify_window_s*) at which most
-    of them have a capture of their length (`_clock_offset`), with a warning, if two
-    of them agree. One take alone does not tell, as many captures have one length:
-    *unsure* gets the folders that may be its data. A capture that started with one of
-    *other_takes* (known, but not in this batch), or in a folder of *paired* (asked
-    only then), is another take's, and says nothing about the clocks.
+    The takes are matched as if they had started later by how far the 2P PC's clock
+    was ahead. When that is one of several *known_offsets_s*
+    (`NasIndex.clock_offsets_s`), each take found nothing for at one is matched at the
+    next, in the order that finds most. When not one of them has 2P data that started
+    with it, the clocks may have been apart by something else then: they are matched
+    at the offset (up to *verify_window_s*) at which most of them have a capture of
+    their length (`_clock_offset`), with a warning, if two of them agree. One take
+    alone does not tell, as many captures have one length: *unsure* gets the folders
+    that may be its data. A capture that started with one of *other_takes* (known, but
+    not in this batch), or in a folder of *paired* (asked only then), is another
+    take's, and says nothing about the clocks.
     """
     start_gap_s = max(START_GAP_S, match_window_s)
 
@@ -857,10 +860,13 @@ def match_takes_to_twophoton_batch(
     def segments_of(sync: Path) -> list[CaptureSegment]:
         return (read_capture_segments(sync) or []) if verify_with_signals else []
 
-    def match(offset_s: float) -> dict[Path, list[TwoPhotonMatch]]:
+    def match(
+        offset_s: float, takes: list[TakeInfo], candidates: list[TwoPhotonFolder]
+    ) -> dict[Path, list[TwoPhotonMatch]]:
+        offsets = known_offsets_s if offset_s in known_offsets_s else (offset_s,)
         found = _match_batch(
             [t.shifted(offset_s) for t in takes],
-            [t.shifted(offset_s) for t in other_takes],
+            [t.shifted(s) for t in others for s in offsets],
             candidates,
             match_window_s,
             start_gap_s,
@@ -873,7 +879,23 @@ def match_takes_to_twophoton_batch(
             for folder, matches in found.items()
         }
 
-    found = match(known_offset_s)
+    def match_in_turn(offsets: Iterable[float]) -> dict[Path, list[TwoPhotonMatch]]:
+        found: dict[Path, list[TwoPhotonMatch]] = {}
+        left, free = takes, candidates
+        for known_s in offsets:
+            found |= match(known_s, left, free)
+            left = [t for t in left if not found[t.folder]]
+            used = {m.folder.path for matches in found.values() for m in matches}
+            free = [c for c in free if c.path not in used]
+        return found
+
+    others = list(other_takes)
+    if len(known_offsets_s) > 1:
+        others += takes  # each by the other clock too
+    found = max(
+        map(match_in_turn, itertools.permutations(known_offsets_s)),
+        key=lambda found: sum(map(len, found.values())),
+    )
     if any(found.values()):
         return found
     offset_s = _clock_offset(
@@ -881,7 +903,7 @@ def match_takes_to_twophoton_batch(
         candidates,
         start_gap_s,
         verify_window_s,
-        [t.shifted(known_offset_s) for t in other_takes],
+        [t.shifted(s) for t in other_takes for s in known_offsets_s],
         segments_of,
         frozenset(paired()),
         unsure if unsure is not None else set(),
@@ -896,7 +918,7 @@ def match_takes_to_twophoton_batch(
         abs(offset_s),
         "later" if offset_s > 0 else "earlier",
     )
-    return match(offset_s)
+    return match(offset_s, takes, candidates)
 
 
 def _fitting_segments(

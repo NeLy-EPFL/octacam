@@ -13,7 +13,6 @@ import logging
 import math
 import os
 import re
-import time
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -284,10 +283,11 @@ class NasIndex:
                 "ahead of" if ahead_s > 0 else "behind",
             )
 
-    def clock_offset_s(self, start_time: float) -> float:
-        """How far the 2P PC's clock was ahead (s) at *start_time*: what it is now,
-        unless a pair of takes nearer to *start_time* than now (and within a day)
-        says otherwise. 0 when nothing tells.
+    def clock_offsets_s(self, start_time: float) -> tuple[float, ...]:
+        """How far the 2P PC's clock may have been ahead (s) at *start_time*, the
+        likelier first: what it is now, and what the nearest pair within a day says
+        when that is something else, as nobody knows when the clock was set in
+        between. 0 when nothing tells.
         """
         pairs = [
             (abs(start - start_time), entry.get("clock_offset_s", 0.0))
@@ -299,10 +299,10 @@ class NasIndex:
         gap, offset_s = min(pairs, default=(math.inf, 0.0))
         now_s = self.share_clock_s
         if now_s is None:
-            return offset_s if gap <= 86400 else 0.0
-        same = abs(offset_s - now_s) <= START_GAP_S  # the finer one, then
-        closer = gap <= min(86400, abs(time.time() - start_time))
-        return offset_s if closer and not same else now_s
+            return (offset_s if gap <= 86400 else 0.0,)
+        if gap > 86400 or abs(offset_s - now_s) <= START_GAP_S:
+            return (now_s,)
+        return now_s, offset_s
 
     def twophoton_dirs_named(self, name: str) -> list[Path]:
         return [p for p in self.twophoton_dirs if p.name == name]
