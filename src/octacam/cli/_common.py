@@ -182,6 +182,7 @@ EnabledPlugins = Annotated[
     list[str] | None,
     typer.Option(
         "--plugin",
+        metavar="<name>",
         callback=_known_plugins,
         help="Enable a plugin (repeatable); adds to the config's `plugins` "
         "(e.g. --plugin flywheel). See `octacam doctor`.",

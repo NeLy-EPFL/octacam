@@ -19,7 +19,7 @@ log = logging.getLogger("octacam")
 _JobArg = Annotated[
     str | None,
     typer.Argument(
-        metavar="[JOB]",
+        metavar="JOB",
         help="Job id (from `octacam jobs list`). Omit for the most recent job.",
     ),
 ]

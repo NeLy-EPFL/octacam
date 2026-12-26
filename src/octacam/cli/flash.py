@@ -230,6 +230,7 @@ def flash(
         str | None,
         typer.Option(
             "--plugin",
+            metavar="<name>",
             help="Serial plugin whose firmware to manage (e.g. triggerbox); enables "
             "it even if not in the config.",
         ),

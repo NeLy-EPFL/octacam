@@ -102,12 +102,12 @@ def test_dumps_serializes_date_and_datetime():
         "record": {
             "directory": datetime.date(2026, 7, 9),
             # A TOML local date-time.
-            "stamp": datetime.datetime(2026, 7, 9, 13, 30, 5),  # noqa: DTZ001
+            "stamp": datetime.datetime(2026, 7, 9, 13, 30, 5),
         }
     }
     reparsed = tomllib.loads(cw._dumps(doc))["record"]
     assert reparsed["directory"] == datetime.date(2026, 7, 9)
-    assert reparsed["stamp"] == datetime.datetime(2026, 7, 9, 13, 30, 5)  # noqa: DTZ001
+    assert reparsed["stamp"] == datetime.datetime(2026, 7, 9, 13, 30, 5)
 
 
 def test_plugin_options_roundtrip():

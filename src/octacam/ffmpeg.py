@@ -332,8 +332,8 @@ def pix_fmt_of(ffmpeg_params: str) -> str | None:
 
 def nvenc_encoder(ffmpeg_params: str) -> str | None:
     """The `*_nvenc` encoder *ffmpeg_params* names, or None. Only these need
-    `find_ffmpeg`'s capability search: the bundled ffmpeg lacks them and a
-    stale driver can fail to run them.
+    `find_ffmpeg`'s capability search: an ffmpeg can lack them, and the driver
+    can be too old for the ones it has.
     """
     encoder = encoder_of(ffmpeg_params)
     return encoder if encoder and encoder.endswith("_nvenc") else None

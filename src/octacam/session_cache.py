@@ -56,7 +56,7 @@ def _cache_file() -> Path:
 def new_session_id() -> str:
     """A unique id grouping all recordings made by one octacam process."""
     # Local time, as the rig's folder names use.
-    stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")  # noqa: DTZ005
+    stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
     return f"{stamp}-{os.getpid()}"
 
 

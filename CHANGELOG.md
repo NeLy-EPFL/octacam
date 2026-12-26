@@ -213,6 +213,9 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 
 ### Changed
 
+- The ffmpeg that comes with octacam is 9.0 instead of 7.0 (`imageio-ffmpeg` 0.8).
+  Recordings keep the same pixel values. Its NVENC needs NVIDIA driver 610; with an older
+  driver octacam goes on using a system ffmpeg for `save_method = "nvenc"`.
 - 2-photon: sessions keep their `RecordingN` number. After you delete one, the others
   keep their names. Only a session that started earlier and comes in later renumbers its
   fly.

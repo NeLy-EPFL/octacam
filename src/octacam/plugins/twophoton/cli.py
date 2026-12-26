@@ -543,6 +543,7 @@ def board_sync(
         typer.Option(
             "--reference",
             "-r",
+            metavar="<dir>",
             exists=True,
             file_okay=False,
             help="More takes (or folders above them) to measure this rig's scan "

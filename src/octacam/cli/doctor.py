@@ -547,10 +547,11 @@ def _doctor_gpu_encoding(report: _Report, cfg) -> None:
             "warn",
             "no ffmpeg with a working h264_nvenc encoder found \N{EM DASH} GPU "
             "encoding "
-            "unavailable (the bundled imageio-ffmpeg has no NVENC, and a system "
-            "ffmpeg's NVENC needs an API version the driver supports). Install a "
-            'system ffmpeg built with NVENC; until then save_method="nvenc" '
-            "falls back to CPU (libx264).",
+            "unavailable (an ffmpeg's NVENC needs a driver new enough for it: the "
+            "one bundled by imageio-ffmpeg 0.8 needs driver 610, older ones have no "
+            "NVENC). Update the driver, or install a system ffmpeg built with NVENC "
+            'for the one you have; until then save_method="nvenc" falls back to CPU '
+            "(libx264).",
         )
         return
     report.add(

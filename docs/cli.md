@@ -42,14 +42,14 @@ $ octacam gui [OPTIONS] [config_dir]
 
 **Arguments**:
 
-* `config_dir`: The rig's config directory (`octacam_config.toml` and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]
+* `config_dir <dir>`: The rig's config directory (`octacam_config.toml` and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]
 
 **Options**:
 
 * `--host <str>`: Interface to bind. Keep the loopback default and reach the GUI remotely with `ssh -L 8765:127.0.0.1:8765 <rig-hostname>`.  [default: 127.0.0.1]
 * `--port <int>`: Port to serve on. Default: 8765, or the next free port.
 * `--no-browser`: Don't open the web GUI in a browser automatically. Auto-open is also skipped over SSH and on headless sessions.
-* `--plugin <str>`: Enable a plugin (repeatable); adds to the config's `plugins` (e.g. --plugin flywheel). See `octacam doctor`.
+* `--plugin <name>`: Enable a plugin (repeatable); adds to the config's `plugins` (e.g. --plugin flywheel). See `octacam doctor`.
 * `--no-plugins`: Disable all plugins for this launch, ignoring the config.
 * `--set KEY=VALUE`: Override one config key for this launch by its dotted path, `table.key=value`; repeatable. The value is read as TOML (a list may drop its brackets), and `none` restores the default.
 * `-u, --user <str>`: Who records: initials from the rig config's [users] (their transfer destination and plugin folders). Default: the last user on this machine. See `octacam users list`.
@@ -72,7 +72,7 @@ $ octacam doctor [OPTIONS] [config_dir]
 
 **Arguments**:
 
-* `config_dir`: Optional rig config dir. When given, doctor also validates that rig's config, resolves its save/transfer paths, cross-checks declared vs detected cameras, and reports the plugin selection.
+* `config_dir <dir>`: Optional rig config dir. When given, doctor also validates that rig's config, resolves its save/transfer paths, cross-checks declared vs detected cameras, and reports the plugin selection.
 
 **Options**:
 
@@ -100,7 +100,7 @@ $ octacam config [OPTIONS] [config_dir]
 
 **Arguments**:
 
-* `config_dir`: Directory to create the config in. Omit to be prompted for one.
+* `config_dir <dir>`: Directory to create the config in. Omit to be prompted for one.
 
 **Options**:
 
@@ -124,7 +124,7 @@ $ octacam record [OPTIONS] [config_dir]
 
 **Arguments**:
 
-* `config_dir`: The rig's config directory (`octacam_config.toml` and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]
+* `config_dir <dir>`: The rig's config directory (`octacam_config.toml` and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]
 
 **Options**:
 
@@ -133,7 +133,7 @@ $ octacam record [OPTIONS] [config_dir]
 * `-o, --out <path>`: Save directory, overriding the config's templated `record.directory` and `record.relative_directory`.
 * `-y, --yes`: Before recording, reflash without asking a serial plugin's board that runs another build of its firmware, or one with an older protocol (a newer protocol, a blank or a foreign board is only warned about).
 * `-F, --force`: Overwrite a take in the save directory, and record with cameras missing, without asking. Without a terminal to ask on, both are refused.
-* `--plugin <str>`: Enable a plugin (repeatable); adds to the config's `plugins` (e.g. --plugin flywheel). See `octacam doctor`.
+* `--plugin <name>`: Enable a plugin (repeatable); adds to the config's `plugins` (e.g. --plugin flywheel). See `octacam doctor`.
 * `--no-plugins`: Disable all plugins for this launch, ignoring the config.
 * `--set KEY=VALUE`: Override one config key for this launch by its dotted path, `table.key=value`; repeatable. The value is read as TOML (a list may drop its brackets), and `none` restores the default.
 * `-u, --user <str>`: Who records: initials from the rig config's [users] (their transfer destination and plugin folders). Default: the last user on this machine. See `octacam users list`.
@@ -154,11 +154,11 @@ $ octacam flash [OPTIONS] [config_dir]
 
 **Arguments**:
 
-* `config_dir`: Rig config dir whose serial plugins to check. Optional if --plugin is given.
+* `config_dir <dir>`: Rig config dir whose serial plugins to check. Optional if --plugin is given.
 
 **Options**:
 
-* `--plugin <str>`: Serial plugin whose firmware to manage (e.g. triggerbox); enables it even if not in the config.
+* `--plugin <name>`: Serial plugin whose firmware to manage (e.g. triggerbox); enables it even if not in the config.
 * `--device <str>`: Serial device override (e.g. /dev/ttyACM0 or auto).
 * `-y, --yes`: Flash without prompting when out of date.
 * `--check`: Report only; exit nonzero if any board is out of date. Never flashes.
@@ -181,7 +181,7 @@ $ octacam benchmark [OPTIONS] [config_dir]
 
 **Arguments**:
 
-* `config_dir`: The rig's config directory (`octacam_config.toml` and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]
+* `config_dir <dir>`: The rig's config directory (`octacam_config.toml` and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]
 
 **Options**:
 
@@ -211,7 +211,7 @@ $ octacam check [OPTIONS] [paths]...
 
 **Arguments**:
 
-* `paths...`: Recording folders, or directories to search for them (default: the current directory).
+* `paths... <list[Path]>`: Recording folders, or directories to search for them (default: the current directory).
 
 **Options**:
 
@@ -239,7 +239,7 @@ $ octacam process [OPTIONS] [paths]...
 
 **Arguments**:
 
-* `paths...`: Recording folders (or parent directories with -r). Omit when using --last/--session-id/--all.
+* `paths... <list[Path]>`: Recording folders (or parent directories with -r). Omit when using --last/--session-id/--all.
 
 **Options**:
 
@@ -252,7 +252,7 @@ $ octacam process [OPTIONS] [paths]...
 * `--no-transfer`: Skip transferring to the [transfer] destination.
 * `--ignore-capture`: Do not pause while an octacam gui/record holds the cameras on this machine. Processing then competes with capture for CPU/GPU/disk.
 * `--force`: Re-transcode and rebuild grids even when the output already exists. By default existing transcode/grid outputs are skipped (as the transfer step skips files already at the destination).
-* `-c, --config <directory>`: Fallback config dir for recordings that lack an embedded octacam_config.toml (older recordings). Normally not needed.
+* `-c, --config <dir>`: Fallback config dir for recordings that lack an embedded octacam_config.toml (older recordings). Normally not needed.
 * `-d, --delete-source`: Delete each source .mkv/.raw once it transcodes successfully. The recording's summary, timestamps and config snapshot are kept.
 * `--delete-after-transfer`: Remove each local recording once every file in it is accounted for at the [transfer] destination (after its grids are built from it): each copy content-verified, and a .mkv/.raw capture once its transcoded mp4 is there (captures are not copied). A folder with any other file missing there is kept. Default: the config's [transfer].delete_after_transfer.
 * `--no-delete-after-transfer`: Keep the local recordings even when the config's [transfer].delete_after_transfer is set.
@@ -311,7 +311,7 @@ $ octacam jobs attach [OPTIONS] [JOB]
 
 **Arguments**:
 
-* `[JOB]`: Job id (from `octacam jobs list`). Omit for the most recent job.
+* `JOB <str>`: Job id (from `octacam jobs list`). Omit for the most recent job.
 
 **Options**:
 
@@ -330,7 +330,7 @@ $ octacam jobs pause [OPTIONS] [JOB]
 
 **Arguments**:
 
-* `[JOB]`: Job id (from `octacam jobs list`). Omit for the most recent job.
+* `JOB <str>`: Job id (from `octacam jobs list`). Omit for the most recent job.
 
 **Options**:
 
@@ -349,7 +349,7 @@ $ octacam jobs resume [OPTIONS] [JOB]
 
 **Arguments**:
 
-* `[JOB]`: Job id (from `octacam jobs list`). Omit for the most recent job.
+* `JOB <str>`: Job id (from `octacam jobs list`). Omit for the most recent job.
 
 **Options**:
 
@@ -368,7 +368,7 @@ $ octacam jobs cancel [OPTIONS] [JOB]
 
 **Arguments**:
 
-* `[JOB]`: Job id (from `octacam jobs list`). Omit for the most recent job.
+* `JOB <str>`: Job id (from `octacam jobs list`). Omit for the most recent job.
 
 **Options**:
 
@@ -475,7 +475,7 @@ $ octacam users list [OPTIONS] {config_dir}
 
 **Arguments**:
 
-* `config_dir`: The rig's config directory.  [required]
+* `config_dir <dir>`: The rig's config directory.  [required]
 
 **Options**:
 
@@ -494,8 +494,8 @@ $ octacam users add [OPTIONS] {config_dir} {initials}
 
 **Arguments**:
 
-* `config_dir`: The rig's config directory.  [required]
-* `initials`: 2 to 4 capital letters, like MD.  [required]
+* `config_dir <dir>`: The rig's config directory.  [required]
+* `initials <str>`: 2 to 4 capital letters, like MD.  [required]
 
 **Options**:
 
@@ -541,11 +541,11 @@ $ octacam twophoton verify [OPTIONS] [paths]...
 
 **Arguments**:
 
-* `paths...`: Only these experiment (or 2P) folders on the share.
+* `paths... <list[Path]>`: Only these experiment (or 2P) folders on the share.
 
 **Options**:
 
-* `-c, --config <directory>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
+* `-c, --config <dir>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
 * `--delete`: Delete the share folders found identical at the destination (only inside the share folder): those under PATHS, or every one with --all.
 * `--all`: With --delete: the whole share folder.
 * `-u, --user <str>`: A `[users.<initials>]` of the rig: their destination, share folder and 2P options (delete_share_data) instead of the rig's.
@@ -564,7 +564,7 @@ $ octacam twophoton sweep [OPTIONS]
 
 **Options**:
 
-* `-c, --config <directory>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
+* `-c, --config <dir>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
 * `-u, --user <str>`: A `[users.<initials>]` of the rig: their destination, share folder and 2P options (delete_share_data) instead of the rig's.
 * `--dry-run`: List what would be done, change nothing.
 * `-v, --verbose`: Debug messages, and a traceback on errors.
@@ -582,7 +582,7 @@ $ octacam twophoton manifest [OPTIONS]
 
 **Options**:
 
-* `-c, --config <directory>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
+* `-c, --config <dir>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
 * `--dry-run`: List what would be done, change nothing.
 * `-v, --verbose`: Debug messages, and a traceback on errors.
 * `--help`: Show this message and exit.
@@ -599,11 +599,11 @@ $ octacam twophoton reconcile [OPTIONS] [paths]...
 
 **Arguments**:
 
-* `paths...`: Day (experiment) or fly folders on the destination.
+* `paths... <list[Path]>`: Day (experiment) or fly folders on the destination.
 
 **Options**:
 
-* `-c, --config <directory>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
+* `-c, --config <dir>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
 * `--all`: Every fly on the destination (slow over a share), and turn the generic bucket's groups into new flies.
 * `--dry-run`: List what would be done, change nothing.
 * `-v, --verbose`: Debug messages, and a traceback on errors.
@@ -621,11 +621,11 @@ $ octacam twophoton reassemble [OPTIONS] [paths]...
 
 **Arguments**:
 
-* `paths...`: Folders to search on the destination.
+* `paths... <list[Path]>`: Folders to search on the destination.
 
 **Options**:
 
-* `-c, --config <directory>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
+* `-c, --config <dir>`: The rig's config directory: its [transfer].directory and the twophoton plugin's `source` and other options.  [required]
 * `--all`: Search the whole destination (slow over a share; the frames of each stacked folder are deleted).
 * `--dry-run`: List what would be done, change nothing.
 * `-v, --verbose`: Debug messages, and a traceback on errors.
@@ -643,7 +643,7 @@ $ octacam twophoton render [OPTIONS] {paths}...
 
 **Arguments**:
 
-* `paths...`: Transferred takes, or any folder above them (searched).  [required]
+* `paths... <list[Path]>`: Transferred takes, or any folder above them (searched).  [required]
 
 **Options**:
 
@@ -672,12 +672,12 @@ $ octacam twophoton board-sync [OPTIONS] {paths}...
 
 **Arguments**:
 
-* `paths...`: Transferred takes, or any folder above them (searched).  [required]
+* `paths... <list[Path]>`: Transferred takes, or any folder above them (searched).  [required]
 
 **Options**:
 
-* `-r, --reference <directory>`: More takes (or folders above them) to measure this rig's scan timing on, for takes whose board sent no report (before 2026-10-14): ones with ThorSync or a board report, other days too.
-* `--airflow-logs <directory>`: airflow_control's log folder: each take aligned here also gets the air commands logged during it (its missing AirFlow channel).
+* `-r, --reference <dir>`: More takes (or folders above them) to measure this rig's scan timing on, for takes whose board sent no report (before 2026-10-14): ones with ThorSync or a board report, other days too.
+* `--airflow-logs <dir>`: airflow_control's log folder: each take aligned here also gets the air commands logged during it (its missing AirFlow channel).
 * `--dry-run`: List what would be done, change nothing.
 * `-v, --verbose`: Debug messages, and a traceback on errors.
 * `--help`: Show this message and exit.

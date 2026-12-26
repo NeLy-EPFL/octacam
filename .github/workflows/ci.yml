@@ -26,9 +26,9 @@ jobs:
       - uses: astral-sh/setup-uv@v10.2.0
       # The ruff in uv.lock, run without syncing the project and its camera SDKs.
       - name: Ruff lint
-        run: uvx ruff@0.16.10 check
+        run: uvx ruff@0.17.8 check
       - name: Ruff format
-        run: uvx ruff@0.16.10 format --check
+        run: uvx ruff@0.17.8 format --check
       - name: uv.lock is in sync with pyproject.toml
         run: uv lock --check
       # Code, comments and strings are ASCII; Markdown is not held to it.
