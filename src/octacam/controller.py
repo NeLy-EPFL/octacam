@@ -705,7 +705,14 @@ class RecordingController:
             self._dispatch_preview_arm(resume_mode)
             return StartResult(StartResult.ERROR, error)
         self._warn_outdated_date(take.settings)
-        take.start_sequence()
+        if not take.start_sequence():
+            # Its take is long over, and stopping what it armed stopped the preview's
+            # trigger too. (Before "preview" the monitor has yet to arm that.)
+            with self._lock:
+                previewing = self._state == "preview"
+                mode = self._effective_preview_mode()
+            if previewing:
+                self._dispatch_preview_arm(mode)
         return StartResult(StartResult.OK)
 
     def _monitor_loop(self, take: Take) -> None:

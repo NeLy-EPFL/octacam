@@ -390,6 +390,10 @@ Releases are tagged `vX.Y.Z`; install a specific one with
 - **Stop** and **Abort** switch the trigger board and its lights off at once, also when
   the recording folder no longer answers (a network folder that is gone). They used to
   stay on until octacam gave the folder up, after 30 s or more.
+- The trigger board no longer starts after a take that you stopped while the board was
+  still being reset or another plugin was not ready yet. The camera trigger and the
+  lights then ran for up to the take's whole length, without a take. The flywheel no
+  longer starts to turn after such a stop either.
 - A Record-tab field that you edit again right after a change no longer jumps back to
   the first value when the server's answer comes in.
 - 2-photon: a take is paired only with 2P data that started with it. A take ThorSync did

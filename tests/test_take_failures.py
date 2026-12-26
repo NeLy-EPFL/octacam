@@ -552,6 +552,106 @@ def test_a_crash_of_the_monitor_stops_the_plugins_once(
     assert board.calls == ["stop"]
 
 
+class HeldStart(Plugin):
+    """A plugin whose start hook hangs until `answered`, as one does while its board
+    is reset or its folder does not answer.
+    """
+
+    name = "held"
+
+    def __init__(self, calls):
+        self.calls = calls
+        self.answered = threading.Event()
+
+    def on_recording_start(self, params):
+        self.calls.append("held starts")
+        self.answered.wait(30)
+        self.calls.append("held armed")
+
+    def on_first_frame(self, params):
+        self.calls.append("held moves")
+
+    def on_recording_stop(self, aborted):
+        self.calls.append("held stops")
+
+
+def test_a_start_that_outlasts_its_take_leaves_nothing_on(
+    fake_system, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(take_module, "START_HOOKS_TIMEOUT_S", 0.1)
+    calls = []
+
+    class NextBoard(Board):
+        def on_recording_start(self, params):
+            calls.append("board starts")
+
+        def on_recording_stop(self, aborted):
+            calls.append("board stops")
+
+        def on_preview_start(self, params):
+            calls.append("preview")
+
+    held = HeldStart(calls)
+    settings = RecordingSettings(
+        fps=FPS,
+        duration_s=100.0,
+        save_dir=str(tmp_path / "rec" / "001"),
+        save_method="raw",
+        trigger_source="managed",
+    )
+    plugins = PluginManager([held, NextBoard(fake_system, 5000)])
+    controller = RecordingController(fake_system, settings, plugins)
+    start = threading.Thread(
+        target=controller.start_recording, kwargs={"plugin_params": {"board": {}}}
+    )
+    start.start()
+    try:
+        wait_until(lambda: calls, timeout=10)
+        controller.stop_recording()
+        controller.join(20)
+        ended = ["held starts", "held stops", "board stops", "preview"]
+        assert calls == ended
+        # The hook still has the hardware: no other take may start.
+        again = controller.start_recording(confirm_overwrite=True)
+        assert again.status == StartResult.BUSY
+    finally:
+        held.answered.set()
+        start.join(10)
+    # What it armed is stopped again, the next board was not armed at all, and the
+    # preview has its trigger back.
+    assert calls == [*ended, "held armed", "held stops", "board stops", "preview"]
+
+
+def test_nothing_starts_moving_after_a_stop(fake_system, tmp_path):
+    # The first frames were in, and the first-frame hooks (a motor) waited for the
+    # start hooks to end.
+    calls = []
+    held = HeldStart(calls)
+    settings = RecordingSettings(
+        fps=FPS,
+        duration_s=100.0,
+        save_dir=str(tmp_path / "rec" / "001"),
+        save_method="raw",
+        trigger_source="software",
+    )
+    controller = RecordingController(
+        fake_system, settings, PluginManager([held]), auto_preview=False
+    )
+    start = threading.Thread(target=controller.start_recording)
+    start.start()
+    try:
+        wait_until(lambda: calls, timeout=10)
+        takes = [camera.take for camera in fake_system]
+        wait_until(lambda: all(take.started for take in takes), timeout=10)
+        time.sleep(0.3)  # the monitor has seen them
+        controller.stop_recording()
+    finally:
+        held.answered.set()
+        start.join(10)
+        controller.join(20)
+    assert calls == ["held starts", "held armed", "held stops"]
+
+
 # ------------------------------------------------------------ hanging writer
 
 

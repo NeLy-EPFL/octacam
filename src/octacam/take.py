@@ -631,6 +631,7 @@ class Take:
         self.source_pulses: int | None = None
         self.sync: dict | None = None
         self._plugins_stopped = False
+        self._hooks_lock = threading.Lock()  # orders that and `hooks_done`
         self._event = event
         self._config_dir = config_dir
         self._session_id = session_id
@@ -734,10 +735,14 @@ class Take:
             self._summary_lock.close()
             self._summary_lock = None
 
-    def start_sequence(self) -> None:
+    def start_sequence(self) -> bool:
         """Prime, then count, then start the train, and set `hooks_done`. Each
-        step is skipped once a stop came in, so the hardware is never armed after
-        the cameras stopped.
+        step, and each plugin's start hook, is skipped once a stop came in, so the
+        hardware is never armed after the cameras stopped.
+
+        A hook that hangs (a slow board, a folder that does not answer) is not
+        waited for without end, so it can outlast the take. What it armed is then
+        stopped here, and False returned.
         """
         try:
             if self.primed and not self._stop.is_set():
@@ -751,7 +756,7 @@ class Take:
                     self.system.start_software_trigger(
                         self.ceiling[1] if self.ceiling else self.settings.duration_s
                     )
-                self.plugins.on_recording_start(self.plugin_params)
+                self.plugins.on_recording_start(self.plugin_params, self._stop.is_set)
                 # Anchored after the arm returns: it can take seconds (a board's
                 # USB-reset recovery), which an earlier anchor cuts from the take.
                 clock = self.clock
@@ -762,7 +767,12 @@ class Take:
                         + TRAIN_END_MARGIN_S
                     )
         finally:
-            self.hooks_done.set()
+            with self._hooks_lock:
+                self.hooks_done.set()
+                outlasted = self._plugins_stopped
+            if outlasted:
+                self.plugins.on_recording_stop(self.aborted)
+        return not outlasted
 
     def _prime(self) -> None:
         """Send sacrificial triggers until every recording camera has answered
@@ -917,11 +927,11 @@ class Take:
 
     def begin_countdown(self) -> None:
         """Fire the first-frame hooks (flywheel motion), never before the arm, and
-        set the deadline. A train already over gets no hook: nothing may start
-        moving after the take.
+        set the deadline. A take stopped meanwhile, or a train already over, gets no
+        hook: nothing may start moving after the take.
         """
         self.hooks_done.wait(self.hooks_timeout_s)
-        if not self._train_over(time.monotonic()):
+        if not self._stop.is_set() and not self._train_over(time.monotonic()):
             self.plugins.on_first_frame(self.plugin_params)
         # An externally triggered take starts on its first frame, which may come
         # long after Start (octacam armed before the 2P acquisition starts).
@@ -1124,10 +1134,15 @@ class Take:
         return max((take.tracker.next_pulse for take in self.camera_takes), default=0)
 
     def stop_plugins(self) -> None:
-        """Tell the plugins, once, that the take is over."""
-        if not self._plugins_stopped:
+        """Tell the plugins, once, that the take is over. From here on no start hook
+        is called; `start_sequence` stops again what one still running arms.
+        """
+        with self._hooks_lock:
+            if self._plugins_stopped:
+                return
             self._plugins_stopped = True
-            self.plugins.on_recording_stop(self.aborted)
+        self._stop.set()
+        self.plugins.on_recording_stop(self.aborted)
 
     def teardown(self) -> None:
         """Trigger off -> grab loops exit -> plugins stop -> writers drain -> sync

@@ -98,6 +98,8 @@ class Plugin:
         """The cameras have stopped: switch off what the take runs on. The take's
         videos and summary are not written yet, and the folder may not answer, so
         never wait for it here: the plugins after this one still have to stop.
+        Called once, and once more after an `on_recording_start` that outlasted the
+        take.
         """
 
     def default_start_params(
@@ -210,8 +212,15 @@ class PluginManager:
         for plugin in self.plugins:
             self._call(plugin, plugin.on_preview_stop)
 
-    def on_recording_start(self, params: dict | None) -> None:
+    def on_recording_start(
+        self, params: dict | None, stopped: Callable[[], bool] = lambda: False
+    ) -> None:
+        """Start each plugin, but none after `stopped()`: the one before may have
+        hung until the take was over.
+        """
         for plugin in self.plugins:
+            if stopped():
+                return
             self._call(plugin, plugin.on_recording_start, self._slice(plugin, params))
 
     def on_first_frame(self, params: dict | None) -> None:
