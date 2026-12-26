@@ -4,7 +4,8 @@ The caller resolves the destination (`octacam process`: `transfer.directory`
 joined with the summary's `relative_directory`). Each file is copied to a
 unique sibling temp, checked (by digest, or by size) and only then renamed onto
 its name, so an interrupted copy never leaves a complete-looking partial, and a
-rerun skips what is already there (videos by size, metadata by content). The
+rerun skips what is already there (videos by size, metadata by content). A digest
+of the copy is read past this computer's cache (`file_digest`), from the server. The
 recording's metadata always goes along, in the layout it has here (the
 `octacam_recording` subfolder, or flat), so the copy can relaunch the same
 setup.
@@ -12,13 +13,16 @@ setup.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import errno
 import hashlib
 import logging
+import mmap
 import os
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from octacam.files import partial_glob, partial_path
@@ -75,17 +79,81 @@ class TransferResult:
     failed: list[str] = dataclasses.field(default_factory=list)
 
 
-def file_digest(path: Path, on_chunk: Callable[[int], None] | None = None) -> str:
-    """blake2b hex digest of *path*; *on_chunk* gets the bytes read so far."""
+def file_digest(
+    path: Path,
+    on_chunk: Callable[[int], None] | None = None,
+    *,
+    uncached: bool = False,
+) -> str:
+    """blake2b hex digest of *path*; *on_chunk* gets the bytes read so far.
+
+    *uncached* reads what the disk or the file server holds. A file just copied
+    is still in this computer's memory, and an ordinary read returns that, so
+    only an uncached digest checks a copy.
+    """
     h = hashlib.blake2b()
     read = 0
-    with open(path, "rb") as f:
-        while chunk := f.read(_CHUNK_SIZE):
-            h.update(chunk)
-            read += len(chunk)
-            if on_chunk is not None:
-                on_chunk(read)
+    for chunk in _uncached_chunks(path) if uncached else _chunks(path):
+        h.update(chunk)
+        read += len(chunk)
+        if on_chunk is not None:
+            on_chunk(read)
     return h.hexdigest()
+
+
+def _chunks(path: Path, offset: int = 0) -> Iterator[bytes]:
+    with open(path, "rb") as f:
+        f.seek(offset)
+        while chunk := f.read(_CHUNK_SIZE):
+            yield chunk
+
+
+def _uncached_chunks(path: Path) -> Iterator[bytes | memoryview]:
+    """*path* by direct I/O, or on a filesystem that has none (from where it
+    refuses), by ordinary reads after dropping the cached pages.
+    """
+    offset = 0
+    try:
+        for chunk in _direct_chunks(path):
+            yield chunk
+            offset += len(chunk)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+            raise
+        drop_cached(path)
+        yield from _chunks(path, offset)
+
+
+def _direct_chunks(path: Path) -> Iterator[memoryview]:
+    """*path* by direct I/O, each chunk valid until the next. Raises EINVAL where
+    that cannot be done.
+    """
+    if not hasattr(os, "O_DIRECT"):
+        raise OSError(errno.EINVAL, "no direct I/O on this system")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    try:
+        size = os.fstat(fd).st_size
+        # Direct I/O needs an aligned buffer, and an mmap starts on a page.
+        view = memoryview(mmap.mmap(-1, _CHUNK_SIZE))
+        offset = 0
+        while offset < size and (n := os.preadv(fd, [view], offset)):
+            yield view[:n]
+            offset += n
+    finally:
+        os.close(fd)
+
+
+def drop_cached(path: Path) -> None:
+    """Write *path* out and drop its pages from this computer's cache, so the next
+    read comes from the disk or the file server (best effort).
+    """
+    with contextlib.suppress(OSError, AttributeError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)  # a page not written yet cannot be dropped
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
 
 
 def _stream_copy(
@@ -195,7 +263,7 @@ def _copy_one(
                     )
 
                 on_chunk = _emit_verify
-            if file_digest(tmp, on_chunk) != src_digest:
+            if file_digest(tmp, on_chunk, uncached=True) != src_digest:
                 tmp.unlink(missing_ok=True)
                 return False
         elif tmp.stat().st_size != size:
@@ -224,7 +292,7 @@ def _should_skip(src: Path, final: Path, *, by_content: bool) -> bool:
     if final.stat().st_size != src.stat().st_size:
         return False
     if by_content:
-        return file_digest(final) == file_digest(src)
+        return file_digest(final, uncached=True) == file_digest(src)
     return True
 
 
@@ -275,9 +343,10 @@ def transfer_folder(
 
     *dry_run* touches nothing and reports a file already matching at *dest* as
     skipped, any other (even an output not produced yet) as copied. *verify*
-    compares each copy's digest with the source's before the rename, else only
-    its size. *by_content* skips a file already at *dest* only when its digest
-    matches too (before deleting the source). *on_progress* gets a
+    reads each copy back from the destination (`file_digest`, uncached) and
+    compares its digest with the source's before the rename; without it only the
+    size is compared. *by_content* skips a file already at *dest* only when its
+    digest matches too (before deleting the source). *on_progress* gets a
     `TransferProgress` per chunk.
     """
     candidates = list(files_only)
@@ -319,8 +388,15 @@ def transfer_folder(
                 continue
             # The metadata subfolder, when the recording has one.
             target.parent.mkdir(parents=True, exist_ok=True)
+            size, start = f.stat().st_size, time.monotonic()
             if _copy_one(f, target, idx, n, verify=verify, on_progress=on_progress):
-                log.info("Transfer: %s \N{RIGHTWARDS ARROW} %s", label, dest)
+                log.info(
+                    "Transfer: %s \N{RIGHTWARDS ARROW} %s (%.1f MB in %.0f s)",
+                    label,
+                    dest,
+                    size / 1e6,
+                    time.monotonic() - start,
+                )
                 result.copied.append(label)
             else:
                 log.error(
