@@ -36,7 +36,14 @@ def stderr_console() -> Console:
     """
     from rich.console import Console
 
-    return Console(stderr=True)
+    class StderrConsole(Console):
+        def on_broken_pipe(self) -> None:
+            """An error, which the logger ignores. rich exits here instead, in the
+            middle of a take and on whichever thread logged.
+            """
+            raise BrokenPipeError
+
+    return StderrConsole(stderr=True)
 
 
 def log_as_job() -> None:

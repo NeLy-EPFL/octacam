@@ -161,6 +161,34 @@ def test_a_take_that_waits_for_its_trigger_ends_with_the_terminal(record):
     process.wait(timeout=20)
 
 
+def test_a_reader_of_the_log_that_goes_away_does_not_end_the_take(
+    tmp_path, monkeypatch
+):
+    # `octacam record ... 2>&1 | tee log`: with colors forced the log goes through
+    # rich, which exits on a broken pipe.
+    monkeypatch.setenv("OCTACAM_FAKE_CAMERAS", "FAKE-0")
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    rig = RIG.format(data=tmp_path / "data", duration=3)
+    (tmp_path / "octacam_config.toml").write_text(rig)
+    process = subprocess.Popen(
+        [sys.executable, "-m", "octacam", "record", str(tmp_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert process.stderr is not None
+        assert any(b"frames captured" in line for line in process.stderr)
+        process.stderr.close()
+        process.wait(timeout=30)
+    finally:
+        process.kill()
+    summary = _summary(tmp_path)
+    assert summary["completed"] is True
+    assert summary["cameras"][0]["frames"] == 90
+
+
 TEARDOWN = """
 import signal, sys, time
 from octacam.cli._signals import hold_signals, stop_on_signals

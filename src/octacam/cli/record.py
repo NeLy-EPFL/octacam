@@ -349,7 +349,9 @@ def record(
                     else ""
                 )
                 sys.exit(f"Failed to start recording: {result.message}{hint}")
-            _drive_record_progress(controller, settings.duration_s)
+            # A terminal that went away must not end the take.
+            with contextlib.suppress(OSError):
+                _drive_record_progress(controller, settings.duration_s)
             controller.join()
         finally:
             hold_signals()
