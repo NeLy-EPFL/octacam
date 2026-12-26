@@ -107,9 +107,10 @@ Files:
 Hardware:
 - Cameras open through `CameraSystem.for_config` only, and are closed on every way out. A rig with fewer cameras than its config says so everywhere.
 - pylon is entered through `basler.tl_factory()` only: loading the system's GenTL producers crashes the process at exit.
+- Every backend records Mono8, and `Software` is never a saved trigger source: it is what an earlier preview left behind.
 - No GenTL (`.cti`) backend: it was tried and removed.
-- A board is never flashed unasked unless it runs an older build of its own sketch. A change to a sketch changes its build hash, and every rig then has to reflash.
-- One octacam per rig config (`locks.instance_lock`); `doctor` only looks and never opens a camera.
+- A board is never flashed unasked unless it runs another build, or an older protocol, of its own sketch. A change to a sketch changes its build hash, and every rig then has to reflash.
+- One octacam per rig config (`locks.instance_lock`: `gui`, `record`, `benchmark`), and a serial port is opened exclusively; `doctor` only looks and never opens a camera.
 
 Command line:
 - Every command is wrapped in `cli._common.command`: `-v`, one-line errors, exit codes 0, 1, 2 (usage), 130 (Ctrl-C). A command that reads a rig config takes `--set`. An omitted selection never means everything.
