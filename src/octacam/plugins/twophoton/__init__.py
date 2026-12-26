@@ -552,10 +552,6 @@ class TwoPhotonPlugin(SerialPlugin[TwoPhotonLink]):
             report["high_ms"] / 1000,
         )
 
-    def _on_link_broken(self) -> None:
-        # Pushes ready=False: the GUI stops offering to arm a dead link.
-        self._set_state("idle")
-
     def teardown(self) -> None:
         self._watching.set()
         self._link.send_cancel()

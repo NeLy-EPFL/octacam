@@ -48,7 +48,11 @@ class SerialLink:
     def open(self, device: str, baud: int) -> None:
         with self._lifecycle_lock:
             self._close_locked()
-            self._serial = serial.Serial(device, baud, timeout=0.2, write_timeout=1)
+            # Exclusive (an flock): a second octacam on this board would answer for it
+            # and cancel the run of a take.
+            self._serial = serial.Serial(
+                device, baud, timeout=0.2, write_timeout=1, exclusive=True
+            )
             self._buf = bytearray()
             self._reader_stop.clear()
             self._reader = threading.Thread(
@@ -391,12 +395,27 @@ class SerialPlugin[L: SerialLink](Plugin):
             )
 
     def report_error(self, msg: str) -> None:
-        """Log a link or arm failure and show it in the GUI: otherwise the
-        cameras just wait, with no visible cause.
+        """Tell the operator of a link or arm failure, in the event list and the
+        board's tab: otherwise the cameras just wait, with no visible cause.
         """
-        log.error("%s: %s", self.name, msg)
+        message = f"{self.name}: {msg}"
+        if self.controller is not None:
+            self.controller.event("error", message)  # logs it too
+        else:
+            log.error(message)
         self.last_error = msg
         self._push_state()
+
+    def _on_link_broken(self) -> None:
+        """The port died under the reader. A take goes on: a board that kept its
+        power runs its train without the host, and a trigger that stopped is the
+        take's to notice.
+        """
+        self.board_state = "idle"
+        self.report_error(
+            f"the board on {self.device} disconnected: check its USB cable, then "
+            "press Reconnect in its tab"
+        )
 
     # ------------------------------------------------------------ firmware
 

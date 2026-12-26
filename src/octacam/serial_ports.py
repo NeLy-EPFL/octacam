@@ -6,6 +6,7 @@ beside a live session; only `probe_identity` opens one, on request.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import sys
@@ -152,10 +153,12 @@ def list_serial_ports() -> list[SerialPort]:
     return ports
 
 
+_BUSY_ERRNOS = (errno.EBUSY, errno.EAGAIN)  # EAGAIN: the port's lock is taken
+
+
 def _is_busy_error(exc: Exception) -> bool:
     """Whether an open failure means the port is held by something else."""
-    errno = getattr(exc, "errno", None)
-    if errno in (16, 11):  # EBUSY, EAGAIN
+    if getattr(exc, "errno", None) in _BUSY_ERRNOS:
         return True
     text = str(exc).lower()
     return any(
@@ -171,9 +174,8 @@ def probe_identity(
 ) -> SerialIdentity:
     """Send the identify byte to *device* and read one line back. Never raises.
 
-    It writes to the board, so callers make it opt-in. A port another process
-    holds reads as `busy`, except on Linux when the holder opened it without
-    `O_EXCL`: the plugins do, so a port a live session holds is probed.
+    It writes to the board, so callers make it opt-in. A port that a plugin of a
+    live session (or any program that locks it) holds reads as `busy`.
     """
     # Windows ports are always exclusive and do not take the kwarg.
     kwargs: dict[str, Any] = {"exclusive": True} if os.name == "posix" else {}
@@ -351,6 +353,11 @@ def explain_open_failure(device: str, exc: Exception) -> str:
     not among them (unplugged, or the wrong path).
     """
     base = f"failed to open {device}: {exc}"
+    if getattr(exc, "errno", None) in _BUSY_ERRNOS:
+        return (
+            f"{base}\n  Another program has it open, most likely a running octacam "
+            "session. Close that one first."
+        )
     try:
         ports = list_serial_ports()
     except Exception:

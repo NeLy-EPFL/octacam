@@ -1,9 +1,10 @@
-"""The rig instance lock: one octacam owns a rig, on any `--port`.
+"""The instance lock: one octacam per rig config folder, on any `--port`.
 
-An flock on a per-rig file in the temp dir, keyed on the resolved config dir so
-every spelling of one rig shares it. The OS drops it when its holder exits, even
-on SIGKILL, so it never goes stale. The holder writes its pid into the file for
-the messages that name it.
+An flock on a file in the temp dir, keyed on the resolved config dir so every
+spelling of it shares one. Two configs of the same cameras or board have two locks:
+between those, the cameras' and the serial port's own exclusive opens are the guard.
+The OS drops it when its holder exits, even on SIGKILL, so it never goes stale. The
+holder writes its pid into the file for the messages that name it.
 """
 
 from __future__ import annotations

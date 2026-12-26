@@ -298,9 +298,6 @@ class FlywheelPlugin(SerialPlugin[FlywheelLink]):
             )
         return None
 
-    def _on_link_broken(self) -> None:
-        pass  # is_ready() reads the dead link; the tab has no state to push
-
     def teardown(self) -> None:
         with self._jog_lock:
             # A jog started after the stop below would run forever.

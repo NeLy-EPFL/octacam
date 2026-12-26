@@ -429,9 +429,6 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
             self.last_error = None  # an arm took
         self._set_state(state)
 
-    def _on_link_broken(self) -> None:
-        self._set_state("idle")
-
     def teardown(self) -> None:
         self._link.send_cancel()
         self._link.close()
