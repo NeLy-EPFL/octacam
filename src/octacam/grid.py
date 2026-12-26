@@ -30,6 +30,7 @@ from octacam.ffmpeg import (
     find_ffmpeg,
     find_ffprobe,
     is_limited_range_yuv,
+    nvenc_encoder,
     split_opts,
 )
 from octacam.transcode import (
@@ -203,7 +204,8 @@ def _grid_command(
     short: Collection[int],
 ) -> list[str]:
     """The ffmpeg argv composing *cells*, all but the output path."""
-    cmd = [find_ffmpeg(), "-y"]
+    params = ffmpeg_params or DEFAULT_TRANSCODE_FFMPEG_PARAMS
+    cmd = [find_ffmpeg(require_encoder=nvenc_encoder(params)), "-y"]
     for path in cells:
         if path is None:
             # Outlasts any recording: xstack's shortest=1 ends with the longest video.
@@ -213,7 +215,7 @@ def _grid_command(
             cmd += ["-i", str(path)]
     # The grid owns its pixel format and filters; ffmpeg_params picks the encoder.
     encoder, _ = split_opts(
-        shlex.split(ffmpeg_params or DEFAULT_TRANSCODE_FFMPEG_PARAMS),
+        shlex.split(params),
         PIX_FMT_OPTS + VF_OPTS,
     )
     return [
@@ -282,17 +284,21 @@ def build_grid_video(
     # yuv420p needs even dimensions, and some sensors size in 1-px steps.
     width += width & 1
     height += height & 1
-    cmd = _grid_command(
-        cells,
-        len(layout),
-        len(layout[0]),
-        width,
-        height,
-        fps,
-        ffmpeg_params,
-        pix_fmt,
-        short,
-    )
+    try:
+        cmd = _grid_command(
+            cells,
+            len(layout),
+            len(layout[0]),
+            width,
+            height,
+            fps,
+            ffmpeg_params,
+            pix_fmt,
+            short,
+        )
+    except (RuntimeError, ValueError) as e:  # no such encoder here, or bad quoting
+        log.error("Cannot build the grid: %s", e)
+        return None
     if dry_run:
         log.info("[dry-run] grid: %s", " ".join([*cmd, str(output)]))
         return output
@@ -306,6 +312,7 @@ def build_grid_video(
                 folder,
                 on_progress=on_progress,
                 total_frames=round(duration * _fps_value(fps)),
+                lenient=True,
             )
     except RuntimeError as e:
         log.error("Grid generation failed: %s", e)

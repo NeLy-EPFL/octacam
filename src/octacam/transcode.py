@@ -4,8 +4,14 @@ into an atomic partial output, with ffmpeg's progress reported as it runs.
 
 import contextlib
 import fcntl
+import io
+import logging
 import os
+import re
+import shlex
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -15,13 +21,17 @@ from pathlib import Path
 
 from octacam.ffmpeg import (
     DEFAULT_PIX_FMT,
+    VF_OPTS,
     find_ffmpeg,
+    nvenc_encoder,
     output_args,
     quiet_argv,
     rawvideo_input_args,
     split_opts,
 )
 from octacam.files import flock_held, partial_glob, partial_path
+
+log = logging.getLogger("octacam")
 
 # The offline pass re-encodes harder than capture (writer.DEFAULT_FFMPEG_PARAMS).
 # On rig recordings `veryslow` takes 2.3 to 2.8 times the CPU time of `slow` for
@@ -33,6 +43,18 @@ DEFAULT_TRANSCODE_FFMPEG_PARAMS = (
 # Recorded pixel format -> (ffmpeg rawvideo pixel format, bytes per pixel).
 # Every backend records Mono8.
 _RAW_PIXEL_FORMATS = {"Mono8": ("gray", 1)}
+
+# A capture (.mkv) keeps its times in whole milliseconds, so at a higher rate two
+# frames share one and ffmpeg would drop the second.
+_MAX_TIMESTAMPED_FPS = 1000
+
+# Encoder options and filters that change how many frames come out.
+_FRAME_COUNT_OPTS = re.compile(
+    r"-(r|t|to|ss|v?frames|vsync|fps_mode|filter_complex|lavfi)(:.*)?"
+)
+_FRAME_COUNT_FILTERS = re.compile(
+    r"fps|framerate|interpolate|framestep|decimate|select|trim|loop|tpad|setpts|tile"
+)
 
 
 @dataclass(frozen=True)
@@ -62,17 +84,23 @@ def transcode_file(
     fps: float | None = None,
     pixel_format: str = "Mono8",
     frames: int | None = None,
+    cut_short: bool = False,
     on_progress: ProgressCallback | None = None,
     raw_output: bool = False,
 ) -> Path:
     """Re-encode one `.raw`/`.mkv`/`.mp4` to *output* (its extension picks
     the container), never stream-copying: captures use a fast preset, and this
-    offline pass is where a slow one pays off.
+    offline pass is where a slower one pays off.
 
     A `.raw` has no geometry: *width*/*height*/*fps* (from the recording
     summary) are required, and *frames* (else the file size) sizes the bar. An
-    encoded input uses *width*/*height* only to make a gray output 4:2:0, and
-    *frames* only for the bar.
+    encoded input uses *width*/*height* only to make a gray output 4:2:0.
+
+    *output* appears only when it holds the whole capture: exactly *frames*
+    frames (when known, and the encoder args keep the count), no error reported by
+    ffmpeg, and a source that did not change meanwhile (a take still being
+    recorded). Else it raises. A *cut_short* capture (its writer or octacam died)
+    has errors at its end and an unknown count, so those are only warned about.
     """
     src, output = Path(src), Path(output)
     total_frames = frames
@@ -90,18 +118,55 @@ def transcode_file(
         input_args = rawvideo_input_args(width, height, fps, str(src), input_pix_fmt)
     else:
         input_args = ["-i", str(src)]
+        if fps is not None and fps > _MAX_TIMESTAMPED_FPS:
+            input_args = ["-r", f"{fps:g}", *input_args]
     frame_size = (width, height) if width and height else None
     # Built before the temp exists: no ffmpeg or bad quoting leaves the folder alone.
-    cmd = [find_ffmpeg(), *input_args, *output_args(ffmpeg_params, frame_size)]
+    exe = find_ffmpeg(require_encoder=nvenc_encoder(ffmpeg_params))
+    cmd = [exe, *input_args, *output_args(ffmpeg_params, frame_size)]
+    before, start = _stamp(src), time.monotonic()
     with atomic_output(output) as tmp:
-        run_ffmpeg(
+        encoded = run_ffmpeg(
             [*cmd, "-y", str(tmp)],
             src,
             on_progress=on_progress,
             total_frames=total_frames,
+            expect_frames=total_frames if _keeps_frame_count(ffmpeg_params) else None,
+            lenient=cut_short,
             raw_output=raw_output,
         )
+        if _stamp(src) != before:
+            raise RuntimeError(
+                "it changed while it was transcoded (is it still being recorded?)"
+            )
+    took = time.monotonic() - start
+    log.info(
+        "Transcoded %s: %s frames in %s (%.0f fps)",
+        "/".join(src.parts[-2:]),
+        encoded,
+        f"{took / 60:.1f} min" if took >= 60 else f"{took:.1f} s",
+        (encoded or 0) / max(took, 1e-3),
+    )
     return output
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    """*path*'s size and mtime: whether anybody wrote it since."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _keeps_frame_count(ffmpeg_params: str) -> bool:
+    """Whether one frame comes out per frame in: no rate, trim or select."""
+    tokens = shlex.split(ffmpeg_params)
+    filters = split_opts(tokens, VF_OPTS)[1]
+    return not (
+        any(_FRAME_COUNT_OPTS.fullmatch(token) for token in tokens)
+        or any(_FRAME_COUNT_FILTERS.search(f) for f in filters)
+    )
 
 
 # --- atomic partial outputs ------------------------------------------------------
@@ -186,86 +251,106 @@ def atomic_output(output: Path):
 # --- running ffmpeg ----------------------------------------------------------------
 
 
+# The ffmpegs running now, so that a cancel can end those of other threads.
+_running: set[subprocess.Popen] = set()
+
+
+def kill_encodes() -> None:
+    """Kill every ffmpeg `run_ffmpeg` runs: each call then raises."""
+    for proc in list(_running):
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
 def run_ffmpeg(
     args: list[str],
     src: Path,
     *,
     on_progress: ProgressCallback | None = None,
     total_frames: int | None = None,
+    expect_frames: int | None = None,
+    lenient: bool = False,
     raw_output: bool = False,
-) -> None:
-    """Run the ffmpeg argv *args* (executable first) for *src*, raising
-    RuntimeError on failure. With *raw_output* ffmpeg paints the terminal
-    itself; otherwise its progress feeds *on_progress* and its stderr is shown
-    only on failure.
+) -> int:
+    """Run the ffmpeg argv *args* (executable first) for *src*, at the lowest CPU
+    priority (a recording may start meanwhile); return the frames it encoded.
+    Raises RuntimeError on failure. With *raw_output* ffmpeg's own output goes to
+    the terminal; otherwise its progress feeds *on_progress* and its messages are
+    shown only when something is wrong.
+
+    ffmpeg exits 0 after a read error (it stops there) and after a damaged
+    stretch (it repeats frames), so an error message, or another count than
+    *expect_frames*, is a failure too; *lenient* only warns of those.
 
     It owns the reporting flags (-nostdin, -hide_banner, -loglevel, -progress,
     -stats, -nostats) and drops any in *args*: pass only inputs and outputs.
     """
-    args = _reporting_args(args, raw_output)
-    if raw_output:
-        returncode = subprocess.run(
-            args, stdin=subprocess.DEVNULL, check=False
-        ).returncode
-        if returncode != 0:
-            raise RuntimeError(f"ffmpeg failed for {src} (exit code {returncode})")
-        return
-
+    nice = shutil.which("nice")
     proc = subprocess.Popen(
-        args,
+        [*([nice, "-n", "19"] if nice else []), *_reporting_args(args, raw_output)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
     )
+    _running.add(proc)
     assert proc.stdout is not None and proc.stderr is not None  # PIPE => set
-    stderr_tail: deque[str] = deque(maxlen=40)
+    tail: deque[str] = deque(maxlen=40)
+    errors: list[str] = []
     # Drained on its own thread, so a chatty ffmpeg never stalls on a full pipe.
     stderr_thread = threading.Thread(
-        target=_drain_into, args=(proc.stderr, stderr_tail), daemon=True
+        target=_read_messages,
+        args=(proc.stderr, tail, errors, raw_output),
+        daemon=True,
     )
     stderr_thread.start()
     try:
-        if on_progress is not None:
-            _parse_progress(proc.stdout, on_progress, total_frames)
-        else:
-            for _ in proc.stdout:  # drain so a full pipe never stalls ffmpeg
-                pass
+        with io.TextIOWrapper(proc.stdout, errors="replace") as progress:
+            encoded = _parse_progress(progress, on_progress, total_frames)
     except BaseException:
         # A Ctrl-C or a raising callback takes ffmpeg down too.
         proc.kill()
         raise
     finally:
-        proc.stdout.close()
         returncode = proc.wait()
+        _running.discard(proc)
         stderr_thread.join(timeout=2)
     if returncode != 0:
-        tail = "\n".join(stderr_tail).strip()
-        raise RuntimeError(f"ffmpeg failed for {src}: {tail}")
+        if raw_output:  # its messages are on the terminal already
+            raise RuntimeError(f"ffmpeg failed for {src} (exit code {returncode})")
+        raise RuntimeError(f"ffmpeg failed for {src}: " + "\n".join(tail).strip())
+    problems = []
+    if expect_frames is not None and encoded != expect_frames:
+        problems.append(f"it encoded {encoded} of {expect_frames} frames")
+    if errors:
+        more = f" (+{len(errors) - 3} more)" if len(errors) > 3 else ""
+        problems.append("it reported: " + "; ".join(errors[:3]) + more)
+    if problems:
+        message = f"ffmpeg could not read all of {src}: " + ", and ".join(problems)
+        if not lenient:
+            raise RuntimeError(message)
+        log.warning("%s", message)
+    return encoded
 
 
 def _reporting_args(args: list[str], raw_output: bool) -> list[str]:
     """*args* with its reporting flags replaced by the output mode's: a quiet
-    ffmpeg writing `-progress` for octacam's bar, or with *raw_output*
-    ffmpeg's own `-stats` at info level. Both run off the tty (raw mode only
-    loses ffmpeg's 'q' key).
+    ffmpeg, or with *raw_output* ffmpeg's own `-stats` at info level. Both write
+    `-progress` for octacam, name each message's level (`_read_messages`), and
+    run off the tty (raw mode only loses ffmpeg's 'q' key).
     """
     cleaned, _ = split_opts(
         args[1:],
         ("-loglevel", "-progress"),
         flags=("-nostdin", "-hide_banner", "-stats", "-nostats"),
     )
-    if raw_output:
-        flags = ["-hide_banner", "-loglevel", "info", "-stats"]
-    else:
-        flags = [
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-nostats",
-            "-progress",
-            "pipe:1",
-        ]
+    flags = [
+        "-hide_banner",
+        "-loglevel",
+        "level+info" if raw_output else "level+warning",
+        "-stats" if raw_output else "-nostats",
+        "-progress",
+        "pipe:1",
+    ]
     return quiet_argv(args[0], *flags, *cleaned)
 
 
@@ -284,10 +369,11 @@ def _to_float(value: str, default: float) -> float:
 
 
 def _parse_progress(
-    stream, on_progress: ProgressCallback, total_frames: int | None
-) -> None:
+    stream, on_progress: ProgressCallback | None, total_frames: int | None
+) -> int:
     """Emit one TranscodeProgress per `-progress` block (closed by a
-    `progress=` line); a field ffmpeg reports as `N/A` keeps its value.
+    `progress=` line); a field ffmpeg reports as `N/A` keeps its value. Returns
+    the last frame count.
     """
     frame = 0
     fps = 0.0
@@ -306,17 +392,42 @@ def _parse_progress(
             out_time_s = _to_float(value, out_time_s * 1e6) / 1e6
         elif key == "speed":
             speed = _to_float(value.rstrip("x"), speed)
-        elif key == "progress":
+        elif key == "progress" and on_progress is not None:
             on_progress(
                 TranscodeProgress(
                     frame, fps, out_time_s, speed, total_frames, value == "end"
                 )
             )
+    return frame
 
 
-def _drain_into(stream, sink: deque[str]) -> None:
+# How `-loglevel level+...` tags each message.
+_ERROR_LEVEL = re.compile(r"\[(?:error|fatal|panic)\] ")
+_ANY_LEVEL = re.compile(rb"\[(?:info|warning|error|fatal|panic)\] ")
+
+
+def _read_messages(
+    stream: io.BufferedReader, tail: deque[str], errors: list[str], echo: bool
+) -> None:
+    """Keep ffmpeg's last messages in *tail* and its errors in *errors*; *echo*
+    passes the output on as it comes (its status line ends in a carriage return),
+    without the level tags.
+    """
+
+    def keep(line: bytes) -> None:
+        text = line.decode(errors="replace").rstrip()
+        if text:
+            tail.append(text)
+        if _ERROR_LEVEL.search(text):
+            errors.append(text)
+
+    pending = b""
     with stream:
-        for line in stream:
-            text = line.rstrip()
-            if text:
-                sink.append(text)
+        while data := stream.read1(65536):
+            if echo:
+                sys.stderr.buffer.write(_ANY_LEVEL.sub(b"", data))
+                sys.stderr.buffer.flush()
+            *lines, pending = re.split(rb"[\r\n]+", pending + data)
+            for line in lines:
+                keep(line)
+        keep(pending)
