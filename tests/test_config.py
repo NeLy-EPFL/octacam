@@ -1,4 +1,5 @@
 import dataclasses
+import datetime
 import logging
 import os
 import time
@@ -21,6 +22,7 @@ from octacam.config import (
     increment_take_number,
     load_config_dir,
     normalize_dir,
+    outdated_date,
     parse_config,
     resolve_save_path,
     safe_segment,
@@ -140,6 +142,16 @@ def test_next_take_of_a_name_without_a_number():
     assert second.save_dir == "/data/261110/Fly1/anti-reflectionV1_002"
     third = second.next_take()
     assert third.relative_directory == "261110/Fly1/anti-reflectionV1_003"
+
+
+def test_outdated_date_is_only_a_date_since_the_launch():
+    launched, today = datetime.date(2026, 12, 10), datetime.date(2026, 12, 11)
+    assert outdated_date("261210_CsChrimson/004", launched, today) == "261210"
+    assert outdated_date("20261210/Fly1/001", launched, today) == "20261210"
+    assert outdated_date("261210/Fly1/001", launched, launched) == ""
+    assert outdated_date("261211/Fly1/001", launched, today) == ""
+    # An older date was typed on purpose.
+    assert outdated_date("261103_redo/Fly1/001", launched, today) == ""
 
 
 def test_duplicate_serial_skipped(tmp_path):

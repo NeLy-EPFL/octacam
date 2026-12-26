@@ -77,6 +77,19 @@ def is_recording_dir(folder: str | Path) -> bool:
     return recording_summary_path(folder).is_file()
 
 
+def holds_take(folder: str | Path) -> bool:
+    """True when recording into `folder` would overwrite something: a take's summary or
+    any video.
+    """
+    folder = Path(folder)
+    if is_recording_dir(folder):
+        return True
+    try:
+        return any(p.suffix in (".mkv", ".raw", ".mp4") for p in folder.iterdir())
+    except OSError:
+        return False
+
+
 def recording_folder(path: str | Path) -> Path:
     """The recording folder *path* names: a summary file or an
     `octacam_recording` subfolder stands for the folder around it, anything

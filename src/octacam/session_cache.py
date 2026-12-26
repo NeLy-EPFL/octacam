@@ -173,6 +173,14 @@ def _latest_session_id(entries: list[dict]) -> str | None:
     return None
 
 
+def was_recorded(folder: Path) -> bool:
+    """Whether a take was recorded into `folder` here, even one that `process` has
+    since moved away, so that its number is not given out twice.
+    """
+    known = str(folder.resolve())
+    return any(entry["folder"] == known for entry in _read_entries())
+
+
 def last_folder() -> Path | None:
     """The most recent recording folder that still exists, or None."""
     for entry in reversed(_read_entries()):

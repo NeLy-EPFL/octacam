@@ -18,6 +18,7 @@ GUI's status and its Stop button.
 
 import contextlib
 import dataclasses
+import datetime
 import logging
 import os
 import threading
@@ -27,10 +28,15 @@ from pathlib import Path
 
 from octacam import session_cache
 from octacam.cameras import CameraSystem
-from octacam.config import RecordingSettings, normalize_dir, safe_segment
+from octacam.config import (
+    RecordingSettings,
+    normalize_dir,
+    outdated_date,
+    safe_segment,
+)
 from octacam.disk_space import FreeSpace, free_bytes, nearest_existing
 from octacam.plugins.base import PluginManager
-from octacam.recording_format import RECORDING_INFO_DIRNAME
+from octacam.recording_format import RECORDING_INFO_DIRNAME, holds_take
 from octacam.take import (
     DeliveryProfile,
     Take,
@@ -41,6 +47,10 @@ from octacam.transform import DisplayTransform
 from octacam.writer import resolve_capture_formats
 
 log = logging.getLogger("octacam")
+
+
+def _today() -> datetime.date:
+    return datetime.datetime.now().astimezone().date()
 
 
 class StartResult:
@@ -107,6 +117,7 @@ class RecordingController:
         self._session_id = session_id or session_cache.new_session_id()
         self._record_kind = record_kind
         self._recordings_made = 0
+        self._launched = _today()
         self._lock = threading.RLock()
         self._state = "idle"
         # Gates that refuse a recording or a benchmark while set (see _busy_reason):
@@ -657,6 +668,7 @@ class RecordingController:
         if error is not None:
             self._dispatch_preview_arm(resume_mode)
             return StartResult(StartResult.ERROR, error)
+        self._warn_outdated_date(take.settings)
         take.start_sequence()
         return StartResult(StartResult.OK)
 
@@ -731,6 +743,29 @@ class RecordingController:
             self._event("error", f"Preview could not resume {when}")
             self._set_state("idle")
             return None
+
+    def start_at_free_take(self) -> None:
+        """At launch: move on to the first take number that is not recorded yet (the
+        config's template always starts at its own, usually 001).
+        """
+        with self._lock:
+            first = self._settings
+            self._settings = first.first_free_take(
+                lambda folder: holds_take(folder) or session_cache.was_recorded(folder)
+            )
+            if self._settings.save_dir != first.save_dir:
+                log.info("Next take: %s", self._settings.save_dir)
+
+    def _warn_outdated_date(self, settings: RecordingSettings) -> None:
+        """A GUI left open overnight still names its takes after yesterday."""
+        today = _today()
+        folder = settings.relative_directory or settings.save_dir
+        if code := outdated_date(folder, self._launched, today):
+            self._event(
+                "warning",
+                f"The recording folder is still named {code}, but today is "
+                f"{today.strftime('%y%m%d')}: {folder}",
+            )
 
     def stop_recording(self, abort: bool = False) -> None:
         """Finish (or abort) the current recording early."""

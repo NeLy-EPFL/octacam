@@ -238,10 +238,10 @@ def _report_free_space(report: _Report, path: Path, label: str) -> None:
     """Report free space on the filesystem holding `path` (or its nearest parent)."""
     probe = nearest_existing(path)
     if probe is None:
-        report.add("fail", f"{label}: {path} is on no mounted disk")
+        report.add("error", f"{label}: {path} is on no mounted disk")
         return
     if not os.access(probe, os.W_OK):
-        report.add("fail", f"{label}: {probe} is not writable")
+        report.add("error", f"{label}: {probe} is not writable")
         return
     try:
         usage = shutil.disk_usage(probe)

@@ -25,6 +25,7 @@ from octacam.cli._common import (
     warn_if_transcoding,
     with_sets,
 )
+from octacam.cli._signals import stop_on_terminate, survive_hangup
 from octacam.cli.flash import preflight_firmware
 
 log = logging.getLogger("octacam")
@@ -62,9 +63,9 @@ def _say_who_records(
         )
 
 
-def _confirm_gate(question: str, *, force: bool, forced: str, headless: str) -> None:
-    """Ask *question* on a terminal and exit 1 unless it is confirmed; under
-    --force, or with no terminal to ask on, warn (*forced* / *headless*) and go on.
+def _confirm_gate(question: str, *, force: bool, forced: str, refused: str) -> None:
+    """Ask *question* on a terminal and exit 1 unless it is confirmed. --force goes on
+    with a warning (*forced*); without a terminal to ask on, exit 1 saying *refused*.
     """
     if force:
         log.warning(forced)
@@ -72,7 +73,7 @@ def _confirm_gate(question: str, *, force: bool, forced: str, headless: str) -> 
         if not typer.confirm(question):
             raise typer.Exit(1)
     else:
-        log.warning(headless)
+        sys.exit(refused)
 
 
 def _drive_record_progress(controller, duration_s: float) -> None:
@@ -198,8 +199,8 @@ def record(
         typer.Option(
             "--force",
             "-F",
-            help="Overwrite an existing save directory without the interactive "
-            "confirmation prompt.",
+            help="Overwrite a take in the save directory, and record with cameras "
+            "missing, without asking. Without a terminal to ask on, both are refused.",
         ),
     ] = False,
     enabled_plugins: EnabledPlugins = None,
@@ -219,6 +220,7 @@ def record(
     from octacam.config import RecordingSettings, load_config_dir, override_keys
     from octacam.controller import RecordingController
     from octacam.plugins import build_plugins
+    from octacam.recording_format import holds_take
     from octacam.users import recording_user, settings_for_user
 
     config_dir = resolve_config_arg(config_dir)
@@ -237,6 +239,12 @@ def record(
         # Bypasses the template; the summary's relative_directory falls back to
         # the folder name.
         settings = settings.with_save_dir(str(out))
+    pinned = override_keys(sets) & {"record.directory", "record.relative_directory"}
+    if out is None and not pinned:
+        settings = settings.first_free_take(
+            lambda folder: holds_take(folder) or session_cache.was_recorded(folder)
+        )
+
     if initials:
         _say_who_records(
             config.users[initials].name,
@@ -248,6 +256,8 @@ def record(
 
     warn_if_transcoding()
 
+    stop_on_terminate()
+    survive_hangup()
     system = open_rig(config, config_dir)
     # Until the controller owns the cameras, every exit closes them.
     try:
@@ -265,18 +275,19 @@ def record(
                 "configured cameras opened. Record anyway?",
                 force=force,
                 forced="Recording with an incomplete rig (--force).",
-                headless=(
-                    "Recording with an incomplete rig (pass --force to silence this)."
+                refused=(
+                    f"Only {len(system)} of {len(system.requested_serial_numbers)} "
+                    "configured cameras opened; not recording (--force records anyway)"
                 ),
             )
-        if Path(settings.save_dir).exists():
+        if holds_take(settings.save_dir):
             _confirm_gate(
-                f"Save directory already exists and will be overwritten:\n"
+                f"The save directory already holds a take, which will be overwritten:\n"
                 f"  {settings.save_dir}\nContinue?",
                 force=force,
-                forced=f"Save directory exists; overwriting: {settings.save_dir}",
-                headless=f"Save directory exists, data may be overwritten: "
-                f"{settings.save_dir} (pass --force to silence this)",
+                forced=f"Overwriting the take in {settings.save_dir}",
+                refused=f"{settings.save_dir} already holds a take; not recording "
+                "(--force overwrites it)",
             )
 
         plugins = build_plugins(config, resolve_enabled(enabled_plugins, no_plugins))

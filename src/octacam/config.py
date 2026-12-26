@@ -20,7 +20,7 @@ import time
 import tomllib
 import types
 import typing
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple
@@ -267,6 +267,9 @@ _TAKE_NUMBER_RES = (
     re.compile(r"^(?:take|trial|run|rec)?[ _-]?(\d{1,4})$", re.IGNORECASE),
 )
 
+# How many recorded takes a launch counts past before it gives up on a free one.
+MAX_TAKES_SKIPPED = 10_000
+
 
 def duration_to_seconds(duration: float, unit: str, fps: float) -> float:
     """A record `duration` in its `unit` (`"frames"` at `fps`) as seconds."""
@@ -310,6 +313,18 @@ def increment_take_number(path: str) -> str:
             number = str(int(match[1]) + 1).zfill(end - start)
             return f"{head}{sep}{take[:start]}{number}{take[end:]}"
     return path
+
+
+def outdated_date(path: str, launched: datetime.date, today: datetime.date) -> str:
+    """The date code (260131 or 20260131) in `path` that was right when octacam was
+    launched but is over by `today`; "" for none, or for an older date, which was
+    chosen on purpose.
+    """
+    for code in re.findall(r"(?<!\d)(?:\d{6}|\d{8})(?!\d)", path):
+        form = "%y%m%d" if len(code) == 6 else "%Y%m%d"
+        if launched.strftime(form) <= code < today.strftime(form):
+            return code
+    return ""
 
 
 def resolve_dir_template(template: str) -> str:
@@ -486,6 +501,20 @@ class RecordingSettings:
         new = dataclasses.replace(self, relative_directory=following)
         new.save_dir = new._composed_save_dir()
         return new
+
+    def first_free_take(self, taken: Callable[[Path], bool]) -> RecordingSettings:
+        """These settings, moved on to the first take whose folder is not `taken`;
+        unchanged when the folder has no number to count up.
+        """
+        settings = self
+        for _ in range(MAX_TAKES_SKIPPED):
+            if not taken(Path(settings.save_dir)):
+                return settings
+            following = settings.next_take()
+            if following.save_dir == settings.save_dir:
+                break
+            settings = following
+        return self
 
     def _composed_save_dir(self) -> str:
         # A live edit and the next take join the relative part stripped; the

@@ -31,6 +31,7 @@ from octacam.cli._common import (
     warn_if_transcoding,
     with_sets,
 )
+from octacam.cli._signals import stop_after_hangup, stop_on_terminate
 
 log = logging.getLogger("octacam")
 
@@ -299,7 +300,10 @@ def gui(
     app = None
     init_thread: threading.Thread | None = None
     try:
-        app = create_app(controller, config, user=user, pinned=override_keys(sets))
+        pinned = override_keys(sets)
+        app = create_app(controller, config, user=user, pinned=pinned)
+        if not pinned & {"record.directory", "record.relative_directory"}:
+            controller.start_at_free_take()
         init_thread = threading.Thread(
             target=_initialize_rig,
             args=(app.state.app_state,),
@@ -328,6 +332,8 @@ def gui(
                 args=(browser_url, host, port),
                 daemon=True,
             ).start()
+        stop_on_terminate()
+        stop_after_hangup(lambda: controller.recording_active)
         # ws_ping_timeout: the keepalive socket also carries the preview, and over a
         # slow `ssh -L` tunnel congestion outlasts the default 20 s pong wait and
         # kills a live GUI (1011); the default ping interval still reaps dead
