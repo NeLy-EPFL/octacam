@@ -306,8 +306,10 @@ def reassemble(
 ) -> None:
     """Stack ThorImage folders still holding per-frame TIFFs (copied by hand,
     or before stacking existed): one stack per channel, every page compared
-    with its frame, then the frames deleted.
+    with its frame, then the frames deleted. A stack already there is replaced
+    only when it holds fewer frames than are left beside it.
     """
+    from octacam.plugins.twophoton.copying import stack_pages, verify_stack
     from octacam.plugins.twophoton.matching import EXPERIMENT_XML_FILENAME
     from octacam.plugins.twophoton.tiff import (
         assemble_channel_stack,
@@ -341,6 +343,21 @@ def reassemble(
             )
         for ch in plan.ready:
             stack = folder / ch.dest_name
+            pages = stack_pages(stack)
+            stacked = stack.is_file() and not (
+                pages is not None and pages < len(ch.source_files)
+            )
+            if stacked and (problem := verify_stack(stack, ch.source_files)):
+                problems += 1
+                log.warning(
+                    "reassemble: %s %s: %s \N{EM DASH} the stack and the %d frame(s) "
+                    "beside it left as they are",
+                    folder,
+                    ch.channel,
+                    problem,
+                    len(ch.source_files),
+                )
+                continue
             if dry_run:
                 log.info(
                     "[dry-run] reassemble: %s %s: %d frame(s) -> %s, then delete them",
@@ -350,24 +367,25 @@ def reassemble(
                     stack,
                 )
                 continue
-            result = assemble_channel_stack(
-                ch.source_files,
-                stack,
-                axis=ch.axis or "T",
-                experiment_xml=xml,
-                full_verify=True,
-                on_progress=make_progress_logger(folder, ch.channel),
-                declared_count=ch.declared_count,
-            )
-            if not result.ok:
-                problems += 1
-                log.error(
-                    "reassemble: %s %s: %s \N{EM DASH} frames left untouched",
-                    folder,
-                    ch.channel,
-                    result.error,
+            if not stacked:
+                result = assemble_channel_stack(
+                    ch.source_files,
+                    stack,
+                    axis=ch.axis or "T",
+                    experiment_xml=xml,
+                    full_verify=True,
+                    on_progress=make_progress_logger(folder, ch.channel),
+                    declared_count=ch.declared_count,
                 )
-                continue
+                if not result.ok:
+                    problems += 1
+                    log.error(
+                        "reassemble: %s %s: %s \N{EM DASH} frames left untouched",
+                        folder,
+                        ch.channel,
+                        result.error,
+                    )
+                    continue
             assembled += 1
             removed = 0
             for src in ch.source_files:
@@ -380,7 +398,7 @@ def reassemble(
                 "reassemble: %s %s: %d frame(s) -> %s (verified); %d removed",
                 folder,
                 ch.channel,
-                result.frame_count,
+                len(ch.source_files),
                 stack,
                 removed,
             )

@@ -963,6 +963,59 @@ def test_reassemble_tiffs_assembles_and_deletes_originals(tmp_path):
     assert result.exit_code == 0, result.output
 
 
+def _frames_in(folder):
+    """The value of every frame *folder* holds (`_make_image_folder_2p_flat`'s
+    frame i is filled with i), stacked or not.
+    """
+    import tifffile
+
+    values = []
+    for path in sorted(folder.glob("*.tif")):
+        with tifffile.TiffFile(path) as tf:
+            values += [int(page.asarray()[0, 0]) for page in tf.pages]
+    return values
+
+
+@pytest.mark.parametrize("left", [5, 30])
+def test_reassemble_never_replaces_a_stack_by_fewer_frames(tmp_path, left):
+    # A few frames beside a finished stack passed for a capture stopped early: a
+    # 30-page stack became these 5, and the frames were deleted.
+    dest_root = tmp_path / "dest"
+    folder = _make_image_folder_2p_flat(dest_root / "Fly1", n_frames=30)
+    frames = {p: p.read_bytes() for p in sorted(folder.glob("ChanA_*.tif"))[:left]}
+    config_dir = _rig_config(tmp_path, dest_root)
+    args = ["twophoton", "reassemble", "--config", str(config_dir), "--all"]
+    assert runner.invoke(app, args).exit_code == 0
+    for path, data in frames.items():
+        path.write_bytes(data)
+    result = runner.invoke(app, args)
+    stacked = list(range(1, 31))
+    if left == 30:  # all of them are in the stack: nothing keeps them
+        assert result.exit_code == 0, result.output
+        assert _frames_in(folder) == stacked
+    else:
+        assert result.exit_code == 1
+        assert sorted(_frames_in(folder)) == sorted(stacked + stacked[:left])
+
+
+def test_reassemble_leaves_the_frames_of_a_volume_cut_short(tmp_path):
+    # FastZ stopped mid-volume: the last planes stay as frames beside the plane
+    # stacks. Together they passed for a time series of one more plane.
+    folder = _make_fastz_folder_2p(
+        tmp_path / "dest", "exp", "Fly1", u_time=1000, zsteps=4, timepoints=5
+    )
+    last = sorted(folder.glob("ChanA_*_005.tif"))
+    last[3].unlink()  # the fifth volume has three of its four planes
+    before = sorted(_frames_in(folder))
+    config_dir = _rig_config(tmp_path, tmp_path / "dest")
+    args = ["twophoton", "reassemble", "--config", str(config_dir), "--all"]
+    for _again in range(2):
+        runner.invoke(app, args)
+        assert sorted(_frames_in(folder)) == before
+        assert not (folder / "ChanA.tif").exists()
+    assert len(list(folder.glob("ChanA_Z*.tif"))) == 4
+
+
 def test_reassemble_tiffs_dry_run_touches_nothing(tmp_path):
     pytest.importorskip("tifffile")
     dest_root = tmp_path / "dest"
