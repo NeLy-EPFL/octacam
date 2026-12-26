@@ -298,10 +298,9 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
                 ", ".join(shared),
             )
         # A preview wants the board running, at this fps: a tab edit and every
-        # (re)open arm it again. False during a recording, whose train they must not
-        # touch.
-        self._preview_armed = False
+        # (re)open arm it again. Not during a recording: they must not touch its train.
         self._preview_fps: int | None = None
+        self._preview_armed = False
 
     @classmethod
     def from_options(cls, options: dict) -> TriggerboxPlugin:
@@ -469,14 +468,13 @@ class TriggerboxPlugin(SerialPlugin[TriggerboxLink]):
         }
 
     def link_status(self) -> dict:
-        """The base fields plus the dim levels and whether a flash is refused: every
-        status, state push and reconnect reply carries them, so each tab shows what
-        the board outputs.
+        """The base fields plus the dim levels: every status, state push and
+        reconnect reply carries them, so each tab shows what the board outputs.
         """
         return {
             **super().link_status(),
+            "busy": self.busy_reason() is not None,  # a flash would be refused
             "dim": self._dim_list(),
-            "busy": self.busy_reason() is not None,
         }
 
     # -------------------------------------------------- dim outputs
