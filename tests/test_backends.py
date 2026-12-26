@@ -7,6 +7,7 @@ contract rather than any particular camera being present.
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -1010,29 +1011,42 @@ def test_roi_reorder_is_a_no_op_for_dump_config_order():
     assert _roi_offsets_last(pairs) == pairs
 
 
-def test_rejected_geometry_write_is_reported_loudly(caplog):
-    """A refused Width/Height must not vanish into a debug log.
-
-    The applier is deliberately best-effort (an unknown node on another model is
-    skipped), but geometry decides what the camera actually records: a silent skip
-    means the take comes out at the previous session's ROI with nothing visible to
-    the operator, and the default CLI log level is info.
-    """
+def test_a_setting_the_camera_refuses_is_reported_with_the_value_it_keeps(
+    monkeypatch, caplog
+):
     from octacam.cameras.base import BackendError
-    from octacam.cameras.genicam import apply_config
+    from octacam.cameras.fake import FakeBackend
 
-    class Backend:
-        serial_number = "17475185"
+    accept = FakeBackend.set_node
+    refused = {"ExposureTime": 1e8, "Gain": 60, "TriggerSource": "Line9", "Height": 9}
 
-        def set_node(self, name, kind, value):
-            if name == "Height":
-                raise BackendError("Height = 2048 must be equal or smaller than Max")
+    def set_node(self, name, kind, value):
+        if refused.get(name) == value:
+            raise BackendError("out of range")
+        accept(self, name, kind, value)
 
-        def _try_set(self, name, kind, value):
-            pass
-
-    with caplog.at_level(logging.WARNING, logger="octacam"):
-        apply_config(Backend(), "Width\t2048\nHeight\t2048\n")
-    assert any("Height" in m and "geometry" in m for m in caplog.messages), (
-        caplog.messages
+    monkeypatch.setattr(FakeBackend, "set_node", set_node)
+    backend = FakeBackend("FAKE-0")
+    backend.open()
+    params = (
+        "ExposureTime\t100000000\nGain\t60\nTriggerSource\tLine9\nHeight\t9\n"
+        "NotANode\t7\nWidth\t640\n"
     )
+    backend.load_params(params)
+    assert backend.width() == 640
+    kept = re.findall(
+        r"Camera FAKE-0 refused (\S+) = (\S+) from its parameter file and keeps (\S+): "
+        "out of range",
+        caplog.text,
+    )
+    assert kept == [
+        ("ExposureTime", "100000000", "5000"),
+        ("Gain", "60", "0"),
+        ("TriggerSource", "Line9", "Line1"),
+        ("Height", "9", str(backend.height())),
+    ]
+
+    # An automatic exposure refuses the value that goes with it, on every start.
+    caplog.clear()
+    backend.load_params("ExposureAuto\tContinuous\n" + params.split("\n")[0])
+    assert not caplog.messages

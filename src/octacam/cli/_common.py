@@ -286,8 +286,9 @@ def camera_open_error(e: Exception) -> str:
     BackendError or BackendUnavailable).
     """
     from octacam.cameras import BackendUnavailable
+    from octacam.cameras.base import ParameterFileError
 
-    if isinstance(e, BackendUnavailable):
+    if isinstance(e, (BackendUnavailable, ParameterFileError)):
         return str(e)
     return (
         f"Could not open the cameras: {e}. They may already be in use by another "

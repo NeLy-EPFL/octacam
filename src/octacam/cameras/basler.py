@@ -165,7 +165,8 @@ _GENAPI = _PylonGenApi()
 def _normalize_pfs_triggers(content: str, original_source: str | None) -> str:
     """Undo a live preview's FrameStart trigger overrides in a saved .pfs:
     TriggerMode back to Off (the shipped convention), TriggerSource to the one
-    load_params captured. Other selectors are left alone. The TSV counterpart is
+    load_params captured (a Software one is left out if there is none). Other
+    selectors are left alone. The TSV counterpart is
     `octacam.cameras.genicam.normalize_trigger_source`.
     """
     out = []
@@ -186,6 +187,8 @@ def _normalize_pfs_triggers(content: str, original_source: str | None) -> str:
                 elif key == "TriggerSource" and original_source is not None:
                     fields[-1] = original_source
                     line = "\t".join(fields)
+                elif key == "TriggerSource" and fields[-1] == "Software":
+                    continue
         out.append(line)
     return "\n".join(out) + "\n"
 
@@ -304,7 +307,7 @@ class BaslerBackend(NodeMapBackend[_PylonGenApi]):
                     asked,
                 )
                 self._set_mono8()
-        self._original_trigger_source = self.get_node("TriggerSource", "enum")
+        self._note_trigger_source()
 
     def save_params(self) -> str:
         """The `.pfs` text. pylon leaves a locked node out, so one saved during the

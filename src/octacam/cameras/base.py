@@ -75,6 +75,10 @@ class BackendError(Exception):
     """An SDK-level failure surfaced by a camera backend (vendor-neutral)."""
 
 
+class ParameterFileError(BackendError):
+    """A camera refused its parameter file; the message names both."""
+
+
 @dataclass
 class FeatureInfo:
     """One node of the device node map, for the Camera tab's browser.
