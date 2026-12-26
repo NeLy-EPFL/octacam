@@ -55,6 +55,13 @@ def test_latest_stable_none_when_only_prereleases(monkeypatch):
     assert updates.latest_stable() is None
 
 
+def test_latest_stable_ignores_the_placeholder(monkeypatch):
+    # 0.0.0 only holds the name on PyPI: "0.3.3 is the latest release" would be a guess.
+    body = _simple_payload(["0.0.0"])
+    monkeypatch.setattr(updates.urllib.request, "urlopen", _fake_urlopen(body))
+    assert updates.latest_stable() is None
+
+
 def test_latest_stable_none_on_http_error(monkeypatch):
     def _raise(req, timeout=None):
         raise urllib.error.HTTPError(

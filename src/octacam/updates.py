@@ -3,8 +3,8 @@ how octacam was installed (pip / uv tool / pipx / conda).
 
 Read-only: octacam never updates itself (it may be a project dependency or live
 in a conda env, whose lockfile or bookkeeping a self-update would corrupt).
-Nothing here raises, so an offline rig is unaffected; until octacam is on PyPI
-the Simple API 404s and every surface stays silent.
+Nothing here raises, so an offline rig is unaffected. Until octacam is on PyPI every
+surface stays silent: 0.0.0, which only holds the name there, is no release.
 """
 
 from __future__ import annotations
@@ -86,7 +86,8 @@ def latest_stable(timeout: float = _DEFAULT_TIMEOUT) -> str | None:
             v = Version(raw)
         except InvalidVersion, TypeError:
             continue
-        if not v.is_prerelease:  # dev releases count as prereleases
+        # Dev releases count as prereleases; 0.0.0 is the placeholder.
+        if not v.is_prerelease and v > Version("0.0.0"):
             stable.append(v)
     return str(max(stable)) if stable else None
 
