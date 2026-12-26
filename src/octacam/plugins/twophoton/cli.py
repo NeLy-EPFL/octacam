@@ -139,10 +139,12 @@ def verify(
     if not folders:
         log.info("2P verify: nothing found")
         return
-    report = run(folders, NasIndex.build(dest_root), settings.settle_s)
-    if delete and report.safe_paths:
-        from octacam.plugins.twophoton.copying import remove_sources
+    index = NasIndex.build(dest_root, skip=settings.skip_folders)
+    report = run(folders, index, settings.settle_s)
+    if delete and settings.source_root is not None:
+        from octacam.plugins.twophoton.copying import finish_deletes, remove_sources
 
+        finish_deletes(settings.source_root)
         remove_sources(report.safe_paths, settings.source_root)
     if report.mismatched:
         sys.exit(f"{report.mismatched} folder(s) failed verification")
@@ -164,6 +166,7 @@ def sweep(
     from octacam.plugins.twophoton.copying import CopyMode
     from octacam.plugins.twophoton.nas import NasIndex
     from octacam.plugins.twophoton.sweep import sweep as run
+    from octacam.plugins.twophoton.sweep import waiting_takes
 
     dest_root, settings = _rig(config_dir, user)
     source, folders = _scan(settings)
@@ -176,7 +179,7 @@ def sweep(
     result = run(
         source,
         folders,
-        NasIndex.build(dest_root),
+        NasIndex.build(dest_root, skip=settings.skip_folders),
         settings,
         CopyMode(
             verify=checksum or deleting,
@@ -184,6 +187,7 @@ def sweep(
             dry_run=dry_run,
             assemble=settings.assemble_tiff_stacks,
         ),
+        waiting=waiting_takes(source),
         delete_sources=delete_share,
     )
     if result.failed:
@@ -207,7 +211,7 @@ def manifest(
     source = settings.source_root
     assert source is not None
     folders = discover_twophoton_folders(source) if source.is_dir() else None
-    index = NasIndex.build(dest_root)
+    index = NasIndex.build(dest_root, skip=settings.skip_folders)
     names = fly_names(index) if settings.attribute_unclaimed_to_fly else {}
     written = rebuild_manifests(index, source, folders, names, dry_run=dry_run)
     log.info(
@@ -252,13 +256,13 @@ def reconcile(
     from octacam.plugins.twophoton.reconcile import reconcile as run
     from octacam.plugins.twophoton.sweep import fly_names
 
-    dest_root, _settings = _rig(config_dir)
+    dest_root, settings = _rig(config_dir)
     if not paths and not all_:
         sys.exit(
             "name day or fly folders, or pass --all (walks the whole destination "
             f"{dest_root})"
         )
-    index = NasIndex.build(dest_root)
+    index = NasIndex.build(dest_root, skip=settings.skip_folders)
     if not all_:
         flies = fly_dirs_under(dest_root, list(paths or []))
         if not flies:

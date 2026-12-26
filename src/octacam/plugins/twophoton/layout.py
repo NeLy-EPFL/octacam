@@ -28,6 +28,9 @@ MANIFEST_FILENAME = "2p_reconciliation.md"
 TWOPHOTON_DIRNAME = "2P"
 # A fly's 2P-only acquisitions before the RecordingN renumber.
 TWOPHOTON_ONLY_DIRNAME = "2P_only"
+# A renumber's name for a session of a fly while it frees that session's own: the
+# prefix and `<k>-`. A run stopped in between leaves it to the next one.
+PARKED_PREFIX = ".reconcile-tmp-"
 # The behavior + 2P quick-look video, beside the take's grid.
 SYNCED_VIDEO_FILENAME = "synced_2p.mp4"
 # Older takes (the rig's first NAS layout) kept videos and renders in these

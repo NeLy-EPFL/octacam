@@ -1,21 +1,28 @@
 """2P data no take claimed: settled share folders are copied under the fly they
 belong to (`<fly>/2P_only/<name>`, by ThorImage's own names), else into
 `2p_only/<experiment>/<date>/<name>`; and a take transferred before its 2P data
-settled is paired once it has.
+settled is paired once it has. What may belong to a take recorded here and not
+processed yet stays on the share for it (`waiting_takes`).
 """
 
 from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from octacam import session_cache
 from octacam.plugins.twophoton.copying import (
     CopyMode,
+    Listing,
+    SharedSources,
     copy_twophoton_folder,
+    finish_deletes,
     finish_pairing,
+    holds_another,
+    is_complete_copy,
     remove_sources,
     write_source_marker,
 )
@@ -28,12 +35,20 @@ from octacam.plugins.twophoton.matching import (
     correlate_sync_folder_to_image,
     is_settled,
     match_takes_to_twophoton_batch,
+    started_with,
     twophoton_identity,
 )
-from octacam.plugins.twophoton.nas import GENERIC_DIRNAME, NasIndex
-from octacam.plugins.twophoton.settings import TwoPhotonSettings
+from octacam.plugins.twophoton.nas import (
+    GENERIC_DIRNAME,
+    NasIndex,
+    fly_of_leaf,
+    is_2p_only_leaf,
+)
+from octacam.plugins.twophoton.settings import TwoPhotonSettings, settings_for
 from octacam.plugins.twophoton.takes import (
     current_take_dest,
+    is_armed,
+    match_record,
     match_start_s,
     pending_record,
     read_json,
@@ -43,6 +58,7 @@ from octacam.plugins.twophoton.takes import (
     stopped_early,
     summary_of,
 )
+from octacam.recording_format import CONFIG_SNAPSHOT_FILENAME, recording_info_dir
 
 log = logging.getLogger("octacam")
 
@@ -74,11 +90,9 @@ def fly_names(index: NasIndex) -> FlyNames:
                 p = Path(entry["path"])
                 _add_fly_name(names, p.parent.name, p.name, fly_dir)
     for leaf, experiment in index.source_markers.items():
-        parts = leaf.relative_to(index.root).parts
-        if len(parts) >= 2:
-            _add_fly_name(
-                names, experiment, leaf.name, index.root / parts[0] / parts[1]
-            )
+        fly_dir = fly_of_leaf(leaf, index.root)
+        if fly_dir is not None:
+            _add_fly_name(names, experiment, leaf.name, fly_dir)
     return names
 
 
@@ -127,15 +141,82 @@ def attribute(
 
 def locally_matched(source_root: Path) -> set[Path]:
     """Share folders a cached local take is paired with (it may not be on the
-    destination yet: a dry run, or a copy still pending).
+    destination yet: a dry run, or a copy still pending). A folder that holds
+    another acquisition than the record's by now is not: the share reuses names. A
+    record from before it said which one claims its folders by name.
     """
     matched: set[Path] = set()
     for folder in session_cache.all_folders():
-        record = read_json(sidecar(folder, MATCH_FILENAME)) or {}
-        for entry in record.get("matched", []):
-            if entry.get("path"):
-                matched.add((source_root / entry["path"]).resolve())
+        for entry in match_record(folder).get("matched", []):
+            if not entry.get("path"):
+                continue
+            share = source_root / entry["path"]
+            identity = entry.get("identity")
+            if identity and twophoton_identity(share)[1] not in (identity, ""):
+                continue
+            matched.add(share.resolve())
     return matched
+
+
+def as_take(folder: Path, summary: dict) -> TakeInfo | None:
+    """*folder* as the matcher needs it, None without a start time or duration."""
+    start = match_start_s(folder, summary)
+    duration_s = summary.get("duration_s")
+    if start is None or duration_s is None:
+        return None
+    return TakeInfo(
+        folder=folder,
+        start_time=start,
+        duration_s=duration_s,
+        camera_frame_counts=[
+            c["frames"]
+            for c in summary.get("cameras", [])
+            if isinstance(c.get("frames"), int)
+        ],
+        stopped_early=stopped_early(summary),
+        stop_idle_s=stop_idle_s(folder, summary),
+    )
+
+
+def waiting_takes(
+    source_root: Path, *, processing: Collection[Path] = (), more: Iterable[Path] = ()
+) -> list[TakeInfo]:
+    """The armed takes with 2P data under *source_root* that no run has paired or
+    noted as pending: recorded here (the session cache) or among *more*, but not
+    those the caller is *processing*. A take leaves the list once it is processed,
+    its folder is deleted, or the cache forgets it.
+    """
+    from octacam.process import config_for_recording
+
+    mine = {f.resolve() for f in processing}
+    resolved = source_root.resolve()
+    waiting: list[TakeInfo] = []
+    for folder in dict.fromkeys(
+        f.resolve() for f in (*session_cache.all_folders(), *more)
+    ):
+        if folder in mine or match_record(folder).get("matched"):
+            continue
+        summary = summary_of(folder)
+        if pending_record(folder) is not None or not is_armed(folder, summary):
+            continue
+        settings = settings_for(
+            config_for_recording(folder, None),
+            recording_info_dir(folder) / CONFIG_SNAPSHOT_FILENAME,
+        )
+        root = settings.source_root if settings is not None else None
+        take = as_take(folder, summary)
+        if take is not None and root is not None and root.resolve() == resolved:
+            waiting.append(take)
+    return waiting
+
+
+def held_for(
+    waiting: Sequence[TakeInfo], folders: Iterable[TwoPhotonFolder]
+) -> dict[Path, TakeInfo]:
+    """The share folders among *folders* that may be a *waiting* take's data, by
+    their time (`matching.started_with`), and whose.
+    """
+    return {f.path: take for f in folders for take in waiting if started_with(take, f)}
 
 
 @dataclass
@@ -162,32 +243,28 @@ def pending_takes(source_root: Path) -> list[PendingTake]:
         except KeyError, OSError:
             continue
         summary = summary_of(folder)
-        take = TakeInfo(
+        take = as_take(folder, summary) or TakeInfo(
             folder=folder,
-            start_time=match_start_s(folder, summary) or record["start_time"],
+            start_time=record["start_time"],
             duration_s=record["duration_s"],
             camera_frame_counts=record.get("camera_frame_counts", []),
-            stopped_early=stopped_early(summary),
-            stop_idle_s=stop_idle_s(folder, summary),
         )
         pending.append(PendingTake(folder, take, record))
     return pending
 
 
-def _partial_pairings(source_root: Path) -> set[Path]:
-    """Share folders of the pending takes whose earlier copy failed (their
-    match record says `complete: false`).
+def _partial_pairing(take: Path, source_root: Path) -> set[Path]:
+    """The share folders a pending *take* was paired with, when copying them
+    failed (its match record says `complete: false`); else none.
     """
-    held: set[Path] = set()
-    for p in pending_takes(source_root):
-        record = read_json(sidecar(p.folder, MATCH_FILENAME)) or {}
-        if record.get("complete") is False:
-            held.update(
-                (source_root / e["path"]).resolve()
-                for e in record.get("matched", [])
-                if e.get("path")
-            )
-    return held
+    record = read_json(sidecar(take, MATCH_FILENAME)) or {}
+    if record.get("complete") is not False:
+        return set()
+    return {
+        (source_root / e["path"]).resolve()
+        for e in record.get("matched", [])
+        if e.get("path")
+    }
 
 
 @dataclass
@@ -206,53 +283,91 @@ def sweep(
     mode: CopyMode,
     *,
     claimed_this_run: frozenset[Path] = frozenset(),
+    waiting: Sequence[TakeInfo] = (),
     delete_sources: bool = False,
 ) -> SweepResult:
     """Pair pending takes with share folders that have settled since, then copy
     every settled folder nobody claims: not paired with a take (this run's,
-    cached local ones', or any on the destination) and not on the destination
-    already (by acquisition identity, as names repeat across experiments).
+    cached local ones', or any on the destination), not one a *waiting* take may
+    need, and not completely on the destination already (by acquisition identity,
+    as names repeat across experiments). A copy cut short is finished where it is.
     *folders* is this run's scan of *source_root*. With *delete_sources* (the
     rig deletes after transfer), each share folder whose copy was verified by
     content is deleted, as a paired take's are.
     """
     result = SweepResult()
+    if delete_sources and not mode.dry_run:
+        finish_deletes(source_root)
     # A pending take's partial copy: its folders go back to that take, whatever
     # the destination already holds of them, and are never filed elsewhere.
-    retrying = _partial_pairings(source_root) - claimed_this_run
+    pending = pending_takes(source_root)
+    retrying: set[Path] = set()
+    for p in pending:
+        retrying |= _partial_pairing(p.folder, source_root)
     claimed = (
         index.matched_sources(source_root)
         | locally_matched(source_root)
         | claimed_this_run
     ) - retrying
-    unclaimed = [
-        f
-        for f in folders
-        if f.path.resolve() in retrying
-        or (f.path.resolve() not in claimed and not _on_destination(f, index))
+    unclaimed: list[TwoPhotonFolder] = []
+    unfinished: dict[Path, Path] = {}  # share folder -> where its copy was begun
+    for f in folders:
+        if f.path.resolve() in claimed:
+            continue
+        if f.path.resolve() not in retrying:
+            copy = _copy_of(f, index)
+            if copy is not None and is_complete_copy(copy):
+                continue
+            if copy is not None:
+                unfinished[f.path] = copy
+        unclaimed.append(f)
+    # An episode can span several takes: one that a transferred take is paired with
+    # may hold a pending take's capture too.
+    candidates = [
+        f for f in folders if f in unclaimed or (f.kind == "sync" and unclaimed)
     ]
-    held = retrying | _pair_pending(
-        source_root, unclaimed, settings, mode, result, index, delete_sources
-    )
-    unclaimed = [f for f in unclaimed if f.path.resolve() not in held]
-    todo = [f for f in unclaimed if is_settled(f, settings.settle_s)]
+    taken = set(retrying)
+    if pending and candidates:
+        taken |= _pair_pending(
+            source_root,
+            pending,
+            candidates,
+            settings,
+            mode,
+            result,
+            index,
+            waiting,
+            delete_sources,
+        )
+    unclaimed = [f for f in unclaimed if f.path.resolve() not in taken]
+    held = held_for(waiting, unclaimed)
+    for take in {t.folder: t for t in held.values()}.values():
+        log.warning(
+            "2P sweep: leaving %s on the share for %s, which is not processed yet. "
+            "Process that recording, or delete it if it is not needed",
+            ", ".join(p.name for p, t in held.items() if t.folder == take.folder),
+            take.folder,
+        )
+    todo = [
+        f for f in unclaimed if f.path not in held and is_settled(f, settings.settle_s)
+    ]
     if not todo:
         log.info("2P sweep: nothing new and settled under %s", source_root)
         return result
 
     names = fly_names(index) if settings.attribute_unclaimed_to_fly else {}
-    deletable: list[Path] = []
+    deletable: dict[Path, Listing] = {}
     for folder in todo:
         experiment = folder.path.parent.name
         images = [
             c for c in folders if c.kind == "image" and c.path.parent.name == experiment
         ]
-        fly_dir = attribute(folder, experiment, names, images) if names else None
-        if fly_dir is not None:
-            dest = fly_dir / TWOPHOTON_ONLY_DIRNAME / folder.path.name
+        dest = unfinished.get(folder.path)
+        if dest is None:
+            fly_dir = attribute(folder, experiment, names, images) if names else None
+            dest = _new_dest(folder, experiment, fly_dir, index.root)
         else:
-            day = time.strftime("%y%m%d", time.localtime(folder.start_time))
-            dest = index.root / GENERIC_DIRNAME / experiment / day / folder.path.name
+            fly_dir = fly_of_leaf(dest, index.root)
         if folder.kind == "sync":
             from octacam.plugins.twophoton.signals import (
                 describe_cut_off,
@@ -267,11 +382,12 @@ def sweep(
         result.failed += len(copied.failed)
         if not mode.dry_run and not copied.failed:
             log.info("2P sweep: %s -> %s", folder.path, dest)
-            if fly_dir is not None:
+            flys = fly_dir is not None and is_2p_only_leaf(dest)
+            if flys:
                 write_source_marker(dest, experiment)
-            index.note_copy(dest, experiment if fly_dir is not None else None)
-            if delete_sources and mode.verify and mode.by_content:
-                deletable.append(folder.path)
+            index.note_copy(dest, experiment if flys else None)
+            if delete_sources and copied.verified:
+                deletable[folder.path] = copied.verified
     if deletable:
         remove_sources(deletable, source_root)
     elif delete_sources and mode.dry_run and todo:
@@ -290,42 +406,82 @@ def sweep(
     return result
 
 
-def _on_destination(folder: TwoPhotonFolder, index: NasIndex) -> bool:
-    """Whether *folder* is anywhere on the destination already: a same-named
-    folder there is the same acquisition (its identity: ThorImage's start time,
-    ThorSync's episode size).
+def _new_dest(
+    folder: TwoPhotonFolder, experiment: str, fly_dir: Path | None, root: Path
+) -> Path:
+    """Where the sweep files *folder*: under *fly_dir*, else in the generic
+    bucket's day. When another acquisition of that name is there already (the
+    share was cleared and the name used again the same day), in the generic bucket
+    under the day and its start time.
+    """
+    name = folder.path.name
+    start = time.localtime(folder.start_time)
+    generic = root / GENERIC_DIRNAME / experiment
+    dest = (
+        fly_dir / TWOPHOTON_ONLY_DIRNAME / name
+        if fly_dir is not None
+        else generic / time.strftime("%y%m%d", start) / name
+    )
+    try:
+        occupied = holds_another(folder.path, dest)
+    except OSError:
+        occupied = False  # the copy finds out, and fails
+    if occupied:
+        other = generic / time.strftime("%y%m%d_%H%M%S", start) / name
+        log.warning(
+            "2P sweep: %s holds another acquisition of that name; %s goes to %s",
+            dest,
+            folder.path,
+            other,
+        )
+        return other
+    return dest
+
+
+def _copy_of(folder: TwoPhotonFolder, index: NasIndex) -> Path | None:
+    """Where *folder* is on the destination already, whole or in part: a same-named
+    folder that is the same acquisition (`twophoton_identity`). A finished one
+    first.
     """
     same_name = index.twophoton_dirs_named(folder.path.name)
     if not same_name:
-        return False
+        return None
     want = twophoton_identity(folder.path)
-    return any(twophoton_identity(p) == want for p in same_name)
+    copies = [p for p in same_name if twophoton_identity(p) == want]
+    return next((p for p in copies if is_complete_copy(p)), next(iter(copies), None))
 
 
 def _pair_pending(
     source_root: Path,
-    unclaimed: list[TwoPhotonFolder],
+    pending: list[PendingTake],
+    candidates: list[TwoPhotonFolder],
     settings: TwoPhotonSettings,
     mode: CopyMode,
     result: SweepResult,
     index: NasIndex,
-    delete_sources: bool = False,
+    waiting: Sequence[TakeInfo],
+    delete_sources: bool,
 ) -> set[Path]:
-    """Pair each pending take with the unclaimed folders that match it now,
+    """Pair each *pending* take with those of *candidates* that match it now,
     copying them into its destination. Returns the folders taken out of the
     sweep: paired, or matched but still being written (the take waits).
     """
-    pending = pending_takes(source_root) if unclaimed else []
-    if not pending:
-        return set()
     by_folder = {p.folder: p for p in pending}
+    dests = {
+        p.folder: current_take_dest(
+            Path(p.record["dest"]), start_s(summary_of(p.folder))
+        )
+        for p in pending
+    }
     batch = match_takes_to_twophoton_batch(
         [p.take for p in pending],
-        unclaimed,
+        candidates,
         settings.match_window_s,
         settings.verify_window_s,
         settings.verify_with_signals,
+        [*waiting, *index.known_takes(without=set(dests.values()))],
     )
+    shared = SharedSources(batch.values(), held_for(waiting, candidates))
     taken: set[Path] = set()
     for take_folder, matches in batch.items():
         if not matches:
@@ -338,11 +494,10 @@ def _pair_pending(
                 ", ".join(m.folder.path.name for m in writing),
                 take_folder,
             )
+            shared.finish(matches, None)
             continue
         item = by_folder[take_folder]
-        dest = current_take_dest(
-            Path(item.record["dest"]), start_s(summary_of(item.folder))
-        )
+        dest = dests[take_folder]
         take_mode = CopyMode(
             verify=item.record.get("verify", mode.verify),
             by_content=item.record.get("by_content", mode.by_content),
@@ -351,7 +506,7 @@ def _pair_pending(
         )
         paired = finish_pairing(take_folder, dest, matches, source_root, take_mode)
         result.failed += paired.failed
-        result.copied += len(paired.copied_ok)
+        result.copied += paired.copied
         log.info(
             "2P sweep: paired %s with the earlier take %s",
             ", ".join(str(m.folder.path) for m in matches),
@@ -360,8 +515,10 @@ def _pair_pending(
         index.refresh_take(dest)
         if paired.complete:
             result.renders.append((dest, start_s(summary_of(item.folder))))
-            # The take's own choice, made when it was transferred, and the
-            # user's to delete their share data.
-            if item.record.get("by_content") and delete_sources and not mode.dry_run:
-                remove_sources(paired.copied_ok, source_root)
+        # The take's own choice, made when it was transferred (its copies are
+        # compared by content then), and the user's to delete their share data.
+        deleting = delete_sources and not mode.dry_run
+        done = shared.finish(matches, paired if deleting else None)
+        if done:
+            remove_sources(done, source_root)
     return taken

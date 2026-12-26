@@ -33,18 +33,16 @@ from octacam.plugins.twophoton.takes import (
     current_take_dest,
     is_armed,
     match_record,
-    match_start_s,
     pending_record,
     start_s,
-    stop_idle_s,
-    stopped_early,
     summary_of,
 )
 from octacam.process import ProcessContext, ProcessSteps, deletes_local
 from octacam.recording_format import CONFIG_SNAPSHOT_FILENAME, recording_info_dir
 
 if TYPE_CHECKING:
-    from octacam.plugins.twophoton.matching import TwoPhotonFolder
+    from octacam.plugins.twophoton.matching import TakeInfo, TwoPhotonFolder
+    from octacam.plugins.twophoton.nas import NasIndex
 
 # The pairing, copying and destination-walk modules (and numpy) load when a
 # step runs, not with the plugin: registering `octacam twophoton` imports this
@@ -92,6 +90,14 @@ class TwoPhotonSteps(ProcessSteps):
         for target in targets:
             try:
                 failed += self._run_target(target, ctx)
+            except OSError as e:
+                log.error(
+                    "2P: stopped at %s: %s. The takes left keep their 2P data on the "
+                    "share for a later run",
+                    target.source_root,
+                    e,
+                )
+                failed += 1
             except Exception:  # a step must never take down the run
                 log.exception("2P processing of %s failed", target.source_root)
                 failed += 1
@@ -120,6 +126,7 @@ class TwoPhotonSteps(ProcessSteps):
         from octacam.plugins.twophoton.copying import CopyMode
         from octacam.plugins.twophoton.matching import discover_twophoton_folders
         from octacam.plugins.twophoton.nas import NasIndex
+        from octacam.plugins.twophoton.sweep import fly_names, sweep, waiting_takes
 
         settings = target.settings
         options = ctx.options
@@ -137,18 +144,22 @@ class TwoPhotonSteps(ProcessSteps):
                 "copied this run",
                 target.source_root,
             )
-        failed, claimed = self._pair(target, ctx, scan or [], deleting, checksum)
-
-        index = NasIndex.build(target.dest_root)
+        index = NasIndex.build(target.dest_root, skip=settings.skip_folders)
+        # A take this run does not look at (another session's, or one with other
+        # settings) finds its 2P data where it was.
+        waiting = waiting_takes(
+            target.source_root, processing=target.folders, more=ctx.folders
+        )
+        failed, claimed = self._pair(
+            target, ctx, scan or [], index, waiting, deleting, checksum
+        )
         mode = CopyMode(
             verify=checksum or any(deleting.values()),
             by_content=any(deleting.values()),
             dry_run=options.dry_run,
             assemble=settings.assemble_tiff_stacks,
         )
-        from octacam.plugins.twophoton.sweep import fly_names, sweep
-
-        if scan:
+        if scan is not None:
             swept = sweep(
                 target.source_root,
                 scan,
@@ -156,6 +167,7 @@ class TwoPhotonSteps(ProcessSteps):
                 settings,
                 mode,
                 claimed_this_run=frozenset(claimed),
+                waiting=waiting,
                 delete_sources=any(deleting.values()) and settings.delete_share_data,
             )
             failed += swept.failed
@@ -225,23 +237,29 @@ class TwoPhotonSteps(ProcessSteps):
         target: _Target,
         ctx: ProcessContext,
         scan: list[TwoPhotonFolder],
+        index: NasIndex,
+        waiting: list[TakeInfo],
         deleting: dict[Path, bool],
         checksum: bool,
     ) -> tuple[int, set[Path]]:
-        """Pair and copy each armed take's 2P data. Returns the failures and
-        the share folders this run claimed (a dry run writes no record).
+        """Pair and copy each armed take's 2P data, noted in *index*. Returns the
+        failures and the share folders this run claimed (a dry run writes no
+        record). A share folder that a *waiting* or pending take may need is not
+        deleted.
         """
         from octacam.plugins.twophoton.copying import (
             CopyMode,
+            Paired,
+            SharedSources,
             finish_pairing,
             remove_sources,
             write_pending,
         )
         from octacam.plugins.twophoton.matching import (
-            TakeInfo,
             is_settled,
             match_takes_to_twophoton_batch,
         )
+        from octacam.plugins.twophoton.sweep import as_take, held_for, pending_takes
 
         settings = target.settings
         takes: dict[Path, TakeInfo] = {}
@@ -257,23 +275,11 @@ class TwoPhotonSteps(ProcessSteps):
                 if dest is not None:
                     self._renders.append(_Render(dest, start_s(summary), settings))
                 continue
-            start = match_start_s(folder, summary)
-            duration_s = summary.get("duration_s")
-            if start is None or duration_s is None:
+            take = as_take(folder, summary)
+            if take is None:
                 log.warning("2P: %s has no start time or duration; not paired", folder)
                 continue
-            takes[folder] = TakeInfo(
-                folder=folder,
-                start_time=start,
-                duration_s=duration_s,
-                camera_frame_counts=[
-                    c["frames"]
-                    for c in summary.get("cameras", [])
-                    if isinstance(c.get("frames"), int)
-                ],
-                stopped_early=stopped_early(summary),
-                stop_idle_s=stop_idle_s(folder, summary),
-            )
+            takes[folder] = take
         if not takes:
             return 0, set()
         batch = match_takes_to_twophoton_batch(
@@ -282,9 +288,26 @@ class TwoPhotonSteps(ProcessSteps):
             settings.match_window_s,
             settings.verify_window_s,
             settings.verify_with_signals,
+            [
+                *waiting,
+                *index.known_takes(without={d for f in takes if (d := ctx.dests[f])}),
+            ],
         )
         failed = 0
         claimed: set[Path] = set()
+        pending = [p.take for p in pending_takes(target.source_root)]
+        others = [*waiting, *(t for t in pending if t.folder not in takes)]
+        shared = SharedSources(batch.values(), held_for(others, scan))
+
+        def finish(folder: Path, matches: list, paired: Paired | None) -> None:
+            """*folder* is done with the share: delete what no take needs any more."""
+            wanted = deleting[folder] and settings.delete_share_data
+            done = shared.finish(
+                matches, paired if wanted and not ctx.options.dry_run else None
+            )
+            if done:
+                remove_sources(done, target.source_root)
+
         for folder, matches in batch.items():
             dest = ctx.dests[folder]
             assert dest is not None
@@ -322,6 +345,7 @@ class TwoPhotonSteps(ProcessSteps):
                     log.info("2P: no 2P data found for %s (yet)", folder)
                 if not ctx.options.dry_run:
                     write_pending(folder, takes[folder], dest, target.source_root, mode)
+                finish(folder, matches, None)
                 continue
             if not any(m.folder.kind == "sync" for m in matches):
                 log.warning(
@@ -338,16 +362,12 @@ class TwoPhotonSteps(ProcessSteps):
                 # after transfer keeps the local folder (its note is not at the
                 # destination) until then.
                 write_pending(folder, takes[folder], dest, target.source_root, mode)
+            index.refresh_take(dest)
             if paired.complete:
                 self._renders.append(
                     _Render(dest, start_s(summary_of(folder)), settings)
                 )
-                if (
-                    deleting[folder]
-                    and settings.delete_share_data
-                    and not ctx.options.dry_run
-                ):
-                    remove_sources(paired.copied_ok, target.source_root)
+            finish(folder, matches, paired)
         return failed, claimed
 
     # ------------------------------------------------------------ renders

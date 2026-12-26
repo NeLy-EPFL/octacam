@@ -2,22 +2,24 @@
 transferred takes (with their summaries and pairing records) and every 2P
 folder already there.
 
-Built once per run and destination: the rig's first version walked the whole
-tree (years of recordings, every TIFF) once per question. The walk never
-enters a 2P folder, a take's metadata or a take's subfolders other than `2P/`,
-nor goes deeper than the layout needs (`MAX_DEPTH`).
+Built once per run and destination. The walk never enters a 2P folder, a take's
+metadata or a take's subfolders other than `2P/`, the folders the settings leave
+out (`skip_folders`), nor goes deeper than the layout needs (`MAX_DEPTH`).
 """
 
 from __future__ import annotations
 
 import os
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from octacam.plugins.twophoton.layout import (
     LEGACY_BEHAVIOR_DIRNAME,
     LEGACY_RENDERINGS_DIRNAME,
+    PARKED_PREFIX,
     TWOPHOTON_2P_ONLY_SOURCE_FILENAME,
     TWOPHOTON_DIRNAME,
     TWOPHOTON_ONLY_DIRNAME,
@@ -30,17 +32,48 @@ from octacam.plugins.twophoton.takes import (
 )
 from octacam.recording_format import RECORDING_INFO_DIRNAME, is_recording_dir
 
+if TYPE_CHECKING:
+    from octacam.plugins.twophoton.matching import TakeInfo
+
 # The generic bucket for 2P data no fly claims: 2p_only/<experiment>/<date>/<name>.
 GENERIC_DIRNAME = "2p_only"
 # A fly's renumbered 2P-only session: RecordingN_2P[_<detail>]/2P/<name>.
-RECONCILED_2P_DIR_RE = re.compile(r"^Recording\d+_2P(_.+)?$")
+RECONCILED_2P_DIR_RE = re.compile(
+    rf"^(?:{re.escape(PARKED_PREFIX)}\d+-)*Recording\d+_2P(_.+)?$"
+)
 # Files only a ThorImage/ThorSync folder holds: never walked into.
 _ACQUISITION_MARKERS = ("Experiment.xml", "ThorRealTimeDataSettings.xml")
 # How deep the walk goes: a take is <day>/<fly>/<take> and a renumbered 2P-only
 # session's folder <day>/<fly>/RecordingN_2P/2P (4); one more level allows a
-# deeper relative_directory. Anything else under the root (analysis outputs,
-# years of other folders) is not walked over the share.
+# deeper relative_directory. Every folder down to here is listed over the share,
+# recordings in it or not, unless `skip_folders` names its top one.
 MAX_DEPTH = 5
+
+
+def is_2p_only_leaf(leaf: Path) -> bool:
+    """Whether the 2P folder *leaf* sits in a fly's `2P_only/` or a
+    `RecordingN_2P*/2P/`: 2P data without a behavior take.
+    """
+    parent = leaf.parent
+    return parent.name == TWOPHOTON_ONLY_DIRNAME or (
+        parent.name == TWOPHOTON_DIRNAME
+        and bool(RECONCILED_2P_DIR_RE.match(parent.parent.name))
+    )
+
+
+def fly_of_leaf(leaf: Path, root: Path) -> Path | None:
+    """The fly folder, `<root>/<day>/<fly>`, whose 2P-only folder *leaf* is; None
+    when it is none.
+    """
+    if not is_2p_only_leaf(leaf):
+        return None
+    wrapped = leaf.parent.name == TWOPHOTON_DIRNAME
+    fly_dir = leaf.parents[2] if wrapped else leaf.parents[1]
+    return fly_dir if _is_fly_dir(fly_dir, root) else None
+
+
+def _is_fly_dir(folder: Path, root: Path) -> bool:
+    return folder.is_relative_to(root) and len(folder.relative_to(root).parts) == 2
 
 
 @dataclass
@@ -53,9 +86,10 @@ class NasTake:
     info: dict
 
     def fly_dir(self, root: Path) -> Path | None:
-        """`<root>/<day>/<fly>` the take sits in; None above that depth."""
-        parts = self.path.relative_to(root).parts
-        return root / parts[0] / parts[1] if len(parts) >= 3 else None
+        """`<root>/<day>/<fly>` the take sits in; None at any other depth, where
+        the folders above it may be several flies.
+        """
+        return self.path.parent if _is_fly_dir(self.path.parent, root) else None
 
 
 @dataclass
@@ -69,14 +103,24 @@ class NasIndex:
     source_markers: dict[Path, str] = field(default_factory=dict)
 
     @classmethod
-    def build(cls, root: Path, max_depth: int = MAX_DEPTH) -> NasIndex:
+    def build(
+        cls, root: Path, *, skip: Collection[str] = (), max_depth: int = MAX_DEPTH
+    ) -> NasIndex:
+        """Walk *root*, but not its folders named in *skip*. Raises OSError when
+        the destination goes away meanwhile: a take that is not seen has its 2P
+        data taken for nobody's.
+        """
         index = cls(root)
         if root.is_dir():
-            index._walk(max_depth)
+            index._walk(max_depth, skip)
         return index
 
-    def _walk(self, max_depth: int) -> None:
-        for directory, subdirs, files in os.walk(self.root):
+    def _walk(self, max_depth: int, skip: Collection[str]) -> None:
+        def on_error(e: OSError) -> None:
+            if not isinstance(e, PermissionError | FileNotFoundError):
+                raise e
+
+        for directory, subdirs, files in os.walk(self.root, onerror=on_error):
             here = Path(directory)
             rel = here.relative_to(self.root).parts
             if is_recording_dir(here):
@@ -104,6 +148,7 @@ class NasIndex:
                         LEGACY_BEHAVIOR_DIRNAME,
                         LEGACY_RENDERINGS_DIRNAME,
                     )
+                    and (rel or d not in skip)
                 )
 
     def _leaves(self, parent: Path) -> None:
@@ -188,6 +233,22 @@ class NasIndex:
                         continue  # another acquisition under the same name
                 claimed.add(share)
         return claimed
+
+    def known_takes(self, without: Collection[Path] = ()) -> list[TakeInfo]:
+        """The takes here, but not those at *without*, by when they started: what
+        tells the matcher that a capture is another take's.
+        """
+        from octacam.plugins.twophoton.matching import TakeInfo
+
+        known: list[TakeInfo] = []
+        for take in self.takes:
+            start_ns = take.summary.get("first_frame_time_ns") or take.summary.get(
+                "start_time_ns"
+            )
+            if take.path not in without and isinstance(start_ns, int | float):
+                duration_s = take.summary.get("duration_s") or 0.0
+                known.append(TakeInfo(take.path, start_ns / 1e9, duration_s, []))
+        return known
 
     def twophoton_dirs_named(self, name: str) -> list[Path]:
         return [p for p in self.twophoton_dirs if p.name == name]

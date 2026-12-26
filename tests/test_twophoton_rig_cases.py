@@ -713,15 +713,21 @@ def test_denied_2p_source_deletes_become_one_explicit_warning(
 ):
     # The rig's share has no delete right: one error per folder buried every
     # real warning. Now: one line saying what to do instead.
-    from octacam.plugins.twophoton.copying import remove_sources
+    from octacam.plugins.twophoton.copying import listing, remove_sources
 
     def deny(path, *a, **kw):
         raise PermissionError(13, "Permission denied", str(path))
 
-    monkeypatch.setattr(shutil, "rmtree", deny)
-    srcs = [tmp_path / "PAM7xCI80" / n for n in ("SyncData167", "Fly1_Streaming_001")]
+    monkeypatch.setattr(Path, "rename", deny)
+    srcs = {}
+    for name in ("SyncData167", "Fly1_Streaming_001"):
+        path = tmp_path / "PAM7xCI80" / name
+        path.mkdir(parents=True)
+        (path / "data").write_text("x")
+        srcs[path] = listing(path)
     with caplog.at_level(logging.INFO, logger="octacam"):
         remove_sources(srcs, tmp_path)
+    assert all(p.is_dir() for p in srcs)
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert errors == []
@@ -1106,6 +1112,8 @@ def test_current_take_dest_finds_a_renamed_take(tmp_path):
     assert current_take_dest(fly / "003", 1500.0) == renamed
     assert current_take_dest(fly / "004", 1600.0) == fly / "004"
     assert current_take_dest(fly / "003", None) == fly / "003"
+    # A later renumber gave the take's name to another one.
+    assert current_take_dest(other, 1500.0) == renamed
     (fly / "003").mkdir()
     assert current_take_dest(fly / "003", 1500.0) == fly / "003"
 
@@ -1282,16 +1290,17 @@ def test_a_user_s_own_table_decides_for_their_share_data(tmp_path):
 
 
 def test_a_share_delete_never_leaves_the_user_s_folder(tmp_path, caplog):
-    from octacam.plugins.twophoton.copying import remove_sources
+    from octacam.plugins.twophoton.copying import listing, remove_sources
 
     root = tmp_path / "windows_share" / "MD"
     inside = root / "Exp" / "SyncData001"
     outside = tmp_path / "windows_share" / "XY" / "Exp" / "SyncData002"
     for d in (inside, outside):
         d.mkdir(parents=True)
+        (d / "Episode001.h5").write_bytes(b"x")
     with caplog.at_level(logging.INFO, logger="octacam"):
-        remove_sources([inside, outside, root], root)
-        remove_sources([outside], None)
+        remove_sources({p: listing(p) for p in (outside, root, inside)}, root)
+        remove_sources({outside: listing(outside)}, None)
     assert not inside.exists()
     assert outside.exists() and root.exists()
     refused = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
@@ -1424,8 +1433,7 @@ def test_sweep_skips_folder_already_present_in_generic_bucket_by_name(tmp_path):
     folder = _make_sync_folder_2p(source_root, "expA", "SyncData102", mtime=two_p_mtime)
     date_str = time.strftime("%y%m%d", time.localtime(two_p_mtime))
     already_there = dest_root / "2p_only" / "expA" / date_str / folder.name
-    already_there.mkdir(parents=True)
-    shutil.copy(folder / "Episode001.h5", already_there / "Episode001.h5")
+    shutil.copytree(folder, already_there)
 
     result = _sweep(source_root, dest_root)
     assert (result.copied, result.failed) == (0, 0)
@@ -2506,7 +2514,7 @@ def test_reconcile_recordings_promotes_generic_bucket_to_new_fly(tmp_path):
         matched_paths=["PAM7xCI63/Fly1_001"],
     )
     # Under a different prefix ("Fly9"): nothing claims it.
-    orphan = dest_root / "2p_only" / "PAM7xCI63" / "260904" / "Fly9_Zstack"
+    orphan = dest_root / "2p_only" / "PAM7xCI63" / "260903" / "Fly9_Zstack"
     orphan.mkdir(parents=True)
     (orphan / "Experiment.xml").write_text(
         '<?xml version="1.0"?><ThorImageExperiment><Date date="x" uTime="2000" />'
