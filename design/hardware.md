@@ -1,0 +1,22 @@
+# Measured hardware behavior
+
+What was measured on the test rig in September and October 2026, unless a date says otherwise. Numbers hold for these cameras and boards only. The benchmark's free-run and transfer numbers have not been checked against real hardware yet.
+
+## Frame-rate ceilings
+
+FLIR **GS3-U3-41C6NIR** (CMV4000 CMOS, 2048², Mono8):
+- Software-triggered frame time = USB transfer (~11 ms) + exposure, **serial** — this camera does not overlap them for software FrameStart triggers. So delivered fps ≈ 1/(11 ms + exposure): 4 ms→~65, 1 ms→~81, 100 µs→~90. **This is a hard camera limit, not a bug.**
+- **`TriggerOverlap=ReadOut` is mandatory** — with the default `Off`, a trigger fired during the previous frame's readout is silently ignored (~half rate + a 200 ms stall). Set best-effort by the shared GenICam trigger chain (`GenICamBackend._arm_frame_trigger`) on every backend, Basler included.
+- To exceed 80 fps: external/hardware trigger (overlaps exposure+transfer → ~90), or shorten exposure ≲1 ms. `DeviceLinkThroughputLimit` is maxed at open.
+- **One USB3 bus is ~384 MB/s shared** → at 2048² Mono8 (4.19 MB/frame) ~90 frames/s total per bus. Distribute cameras across host controllers; the benchmark flags this as the TRANSFER/HOST bottleneck.
+
+## Quirks and pinouts
+
+- Nano ESP32 **D13 = GPIO48 = 3.3 V LVTTL** (not a classic AVR's 5 V). The common-trigger-circuit board does **not** buffer the camera trigger: D13 routes raw to screw terminal J7-4 (GND on J5-1). Only the 3 CCS light channels have transistors.
+- **A GS3 trigger pulse must end before its exposure does.** With `TriggerOverlap=ReadOut` an input still asserted at exposure end re-triggers the camera at once, so a pulse ≥ the exposure makes it free-run at its readout limit (7.697 ms at 2048×1408, i.e. 129.9 fps) and ignore the trigger clock — measured with a 2.4 ms pulse against a 2.0 ms exposure; 480–640 µs pulses are clean. The default `pulse_us` = 500 is fine; don't size camera pulses like strobes.
+- **A GS3 ignores its first hardware triggers after an acquisition start**, how many depending on its state: three 13-pulse trains in one acquisition give 11, 13, 13 frames (two ignored); waiting 25–327 ms after `BeginAcquisition` changes nothing, and `AcquisitionStatus[FrameTriggerWait]` reports ready after 0.2 ms (no readiness signal). On the **first acquisition after a power-up** it ignores more: both GS3s, replugged 1–2 min earlier, answered none of four priming pulses and delivered 149999 of a 150000-pulse train (likely 5 ignored each; the fake reproduces the signature). After a preview's pulses it ignored none. Recordings prime until every camera answers (above); an `external` source can't be primed, so its first pulses produce no frame on a GS3.
+- **A GS3 that misses a trigger's rising edge may fire on its falling edge**, one pulse width late (+503 µs at 500 µs pulses, +1003 µs at 1000 µs), then catch up at its readout limit (7.697 → ~7.8 → 8.0 ms intervals); missing both, it skips the pulse (a 16 ms interval). The camera never exposes a skipped pulse — its FrameCounter chunk and the SDK FrameID show no gap and `TransmitFrameCount` rises by exactly what arrived — so it is the trigger input, not transport. On the rig **17475187 ("top") does this ~20–35× more often than 17475185** on the same D13 line (per pulse: ~2e-5 misses, ~1e-4 late), independent of fps (100 vs 125), pulse width, strobe current and host load: its trigger path (cable, connector, opto ground, the unbuffered 3.3 V D13 driving two opto inputs) is marginal. octacam fills and reports the misses.
+- **GS3 timestamps can jump by exactly +128 s**: the 64-bit ns timestamp is extended from a counter whose seconds wrap every 128 s, and a frame ~60 µs before a wrap came out 128 s ahead (hexaview 260916/Fly9). Not a lost frame — the pulse tracker folds it.
+- Camera trigger inputs are opto-isolated, each needs its own ground return: **Basler acA1920-150um** (Hirose HR10A-7R-6PB) Pin2=Line1 in / **Pin5=opto-gnd**; **FLIR GS3-U3-41C6NIR** (Hirose HR25-7TR-8SA) Pin1=Line0 in / **Pin6=opto-gnd**.
+- DFU flashing the Nano ESP32 needs a udev rule for VID 2341/303a (else `LIBUSB_ERROR_ACCESS`).
+- **Test rig:** 2× FLIR GS3-U3-41C6NIR (SN 17475185/17475187, 2048², CMV4000 CMOS) + up to 4× Basler acA1920-150um (SN 40018619/40018631/40018632/40022761, and 40023151; 1920×1200); external trigger via the common-trigger-circuit Nano ESP32. SDKs at `/opt/spinnaker` (Spinnaker) and `/opt/pylon` (Basler pylon).
