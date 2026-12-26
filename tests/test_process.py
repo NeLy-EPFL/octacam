@@ -12,6 +12,7 @@ import pytest
 from helpers import wait_until
 
 from octacam import process as process_mod
+from octacam import transfer as transfer_mod
 from octacam.process import ProcessOptions
 from octacam.process_jobs import JobReporter, JobStatus, NullReporter
 from octacam.recording_format import (
@@ -182,6 +183,46 @@ def test_a_file_that_changes_after_its_copy_is_not_deleted(tmp_path, monkeypatch
 
 
 # ------------------------------------------------------------- finished work
+
+
+@pytest.mark.parametrize("damage", ["during the copy", "before"])
+def test_only_a_copy_with_the_same_content_replaces_the_local_one(
+    tmp_path, monkeypatch, damage
+):
+    # Also when the config asks for no checksum: the size alone is no proof.
+    toml = _transfer(tmp_path, delete=True) + "checksum = false\n"
+    folder = _recording(tmp_path / "rec", toml=toml)
+    copy = tmp_path / "dest" / "rec" / "cam0.mp4"
+    if damage == "before":
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(b"mp4:????")
+        assert _run(folder) is None
+        assert copy.read_bytes() == b"mp4:cam0" and not folder.exists()
+    else:
+        stream_copy = transfer_mod._stream_copy
+
+        def damaging(source, part, *args, **kwargs):
+            digest = stream_copy(source, part, *args, **kwargs)
+            part.write_bytes(b"?" * part.stat().st_size)
+            return digest
+
+        monkeypatch.setattr(transfer_mod, "_stream_copy", damaging)
+        assert "failed to transfer" in (_run(folder) or "")
+        assert (folder / "cam0.mp4").read_bytes() == b"mp4:cam0"
+
+
+def test_a_failed_plugin_step_keeps_the_local_recording(tmp_path, monkeypatch):
+    class Failing(process_mod.ProcessSteps):
+        def after_transfer(self, ctx):
+            return 1
+
+    folder = _recording(tmp_path / "rec", toml=_transfer(tmp_path, delete=True))
+    monkeypatch.setattr(
+        process_mod, "_plugin_steps", lambda configs: [(Failing(), list(configs))]
+    )
+    assert _run(folder) == "1 file(s) failed to transfer"
+    assert (tmp_path / "dest" / "rec" / "cam0.mp4").exists()
+    assert (folder / "cam0.mkv").exists()
 
 
 def test_no_transcode_refuses_a_video_of_an_earlier_take(tmp_path, caplog):

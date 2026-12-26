@@ -186,7 +186,7 @@ def _render(image_dir: Path, opts: MipOptions, force: bool) -> Path | None:
     try:
         import tifffile
     except ImportError:
-        log.warning("zstack MIP: needs the 'twophoton' extra (tifffile) -- skipping")
+        log.warning("zstack MIP: tifffile did not load -- skipping")
         return None
     stacks = {c: ps[0] for c, ps in channel_stacks(image_dir).items() if len(ps) == 1}
     if not stacks:

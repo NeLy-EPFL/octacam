@@ -52,8 +52,7 @@ the Record tab's **+ Add yourself…**, which suggests it from the other users'.
 Picking the user points the ThorSync check and `octacam process` at it (the
 recording's snapshot keeps it).
 
-Install the extra for the signal pairing and the stacks:
-`pip install 'octacam[twophoton]'`. A recording made with the older
+A recording made with the older
 `[transfer.twophoton]` table is still processed with it; `octacam doctor`
 says when a rig config still has one.
 

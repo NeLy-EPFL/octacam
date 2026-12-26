@@ -390,6 +390,8 @@ Releases are tagged `vX.Y.Z`; install a specific one with
   short; five of them quit at once.
 - **Ctrl-C during `octacam benchmark` left it running** with the cameras in use.
 - The update check took the placeholder on PyPI for a release.
+- `--set` options of a launch are kept after a save in the GUI; choosing another user
+  starts at that user's first free take number.
 - Log lines are no longer cut at 80 columns when they go to a file.
 - **A camera or trigger board that dies during a take is reported at once, and its
   video is no longer padded to full length.** The operator gets an error after 1 s

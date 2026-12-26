@@ -11,7 +11,7 @@ import logging
 import os
 import signal
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -91,14 +91,14 @@ def create_app(
     config: OctacamConfig,
     shutdown_callback: Callable[[], None] = _default_shutdown,
     user: str | None = None,
-    pinned: frozenset[str] = frozenset(),
+    sets: Sequence[str] = (),
     loopback: bool = False,
 ) -> FastAPI:
     """The GUI's app for `controller`, serving the plugins it was built with
     and saving to its config dir. *user* (`--user`) is chosen at start, else
-    the last user of this rig on this machine. *pinned*: the config keys the
-    launch's `--set` gave, which choosing a user keeps. *loopback*: the server
-    listens on this machine alone (see `_OwnPagesOnly`).
+    the last user of this rig on this machine. *sets*: the launch's `--set`
+    overrides, already in *config*, which a save and choosing a user keep.
+    *loopback*: the server listens on this machine alone (see `_OwnPagesOnly`).
     """
     config_dir = str(controller.config_dir or "")
     hub = Hub()
@@ -122,7 +122,7 @@ def create_app(
         config_dir,
         raw_config=config_writer.load_raw_config(config_dir) if config_dir else {},
         plugin_web=plugin_web,
-        pinned=pinned,
+        sets=tuple(sets),
     )
     users.choose_initial_user(state, user)
 

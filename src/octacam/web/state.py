@@ -12,7 +12,14 @@ from pydantic import BaseModel, ConfigDict
 
 import octacam
 from octacam import process_jobs, updates
-from octacam.config import ConfigError, OctacamConfig, find_config_file, parse_config
+from octacam.config import (
+    ConfigError,
+    OctacamConfig,
+    apply_overrides,
+    find_config_file,
+    override_keys,
+    parse_config,
+)
 from octacam.controller import RecordingController
 from octacam.transform import DisplayTransform
 from octacam.users import load_memory, save_memory
@@ -79,8 +86,8 @@ class AppState:
     config_dir: str
     raw_config: dict
     plugin_web: dict[str, Path]
-    # The config keys the launch's --set gave: choosing a user keeps them.
-    pinned: frozenset[str] = frozenset()
+    # The launch's --set overrides: a save and choosing a user keep them.
+    sets: tuple[str, ...] = ()
     # Names this server run: a page left open from another one, whose cameras and
     # rig may differ, sees it change and reloads.
     session: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
@@ -97,14 +104,20 @@ class AppState:
     memory_lock: threading.RLock = dataclasses.field(default_factory=threading.RLock)
     _folder_seen: tuple[str, str] | None = None
 
+    @property
+    def pinned(self) -> frozenset[str]:
+        """The config keys `sets` gives."""
+        return override_keys(self.sets)
+
     def adopt_config(self, raw: dict) -> None:
-        """Make the active config just saved from `raw` live: the next save
-        patches it, and the cameras get its display transforms (which recordings
-        bake in) and its ROI centering.
+        """Make the active config just saved from `raw` live, under the launch's
+        overrides: the next save patches it, and the cameras get its display
+        transforms (which recordings bake in) and its ROI centering.
         """
         self.raw_config = raw
         try:
-            self.config = parse_config(find_config_file(self.config_dir))
+            saved = parse_config(find_config_file(self.config_dir))
+            self.config = apply_overrides(saved, self.sets)
         except ConfigError as e:
             # Unexpected (written from a validated document); the save succeeded.
             log.error("Saved config did not parse back; keeping the live one: %s", e)

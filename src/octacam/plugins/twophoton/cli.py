@@ -313,7 +313,7 @@ def reassemble(
     )
 
     if not tifffile_available():
-        sys.exit("stacking needs tifffile: install octacam[twophoton]")
+        sys.exit("stacking needs tifffile, which did not load: reinstall octacam")
     dest_root, _settings = _rig(config_dir)
     if not paths and not all_:
         sys.exit(

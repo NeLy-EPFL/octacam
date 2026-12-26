@@ -201,7 +201,7 @@ def gui(
 
     from octacam import locks, session_cache
     from octacam.cameras import BackendError, BackendUnavailable, CameraSystem
-    from octacam.config import RecordingSettings, load_config_dir, override_keys
+    from octacam.config import RecordingSettings, load_config_dir
     from octacam.controller import RecordingController
     from octacam.plugins import build_plugins
     from octacam.web.app import LOOPBACK_HOSTS, create_app
@@ -307,7 +307,7 @@ def gui(
             controller,
             config,
             user=user,
-            pinned=override_keys(sets),
+            sets=sets or (),
             loopback=host in LOOPBACK_HOSTS,
         )
         app.state.app_state.start_at_free_take()

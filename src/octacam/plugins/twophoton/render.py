@@ -400,7 +400,7 @@ def _render(take_dir: Path, opts: SyncedRenderOptions, force: bool) -> Path | No
     try:
         import tifffile  # noqa: F401
     except ImportError:
-        log.warning("synced render: needs the 'twophoton' extra (tifffile) -- skipping")
+        log.warning("synced render: tifffile did not load -- skipping")
         return None
 
     try:

@@ -20,7 +20,6 @@ from octacam.config import (
     RecordingSettings,
     apply_overrides,
     find_config_file,
-    override_keys,
     parse_config,
 )
 from octacam.controller import RecordingController
@@ -370,7 +369,7 @@ def test_the_gui_keeps_an_explicit_transfer_directory(rig, tmp_path):
         RecordingSettings.from_config(config),
         config_dir=config_dir,
     )
-    application = create_app(controller, config, user="MD", pinned=override_keys(sets))
+    application = create_app(controller, config, user="MD", sets=sets)
     with TestClient(application) as test_client:
         assert controller.get_settings().user == "MD"
         assert controller.get_settings().transfer_directory == test_dest
@@ -565,13 +564,13 @@ def test_choosing_a_user_keeps_an_explicit_folder(rig, tmp_path):
         RecordingSettings.from_config(pinned),
         config_dir=config_dir,
     )
-    application = create_app(controller, pinned, pinned=override_keys(sets))
+    application = create_app(controller, pinned, sets=sets)
     with TestClient(application) as client:
         client.put("/api/settings", json={"relative_directory": "pilot/002"})
         client.post("/api/users/select", json={"initials": "MD"})
         assert controller.get_settings().relative_directory == "pilot/002"
         client.put("/api/settings", json={"save_dir": str(tmp_path / "mine")})
-        client.app.state.app_state.pinned = frozenset()
+        client.app.state.app_state.sets = ()
         client.post("/api/users/select", json={"initials": ""})
         assert controller.get_settings().save_dir == str(tmp_path / "mine")
     controller.close()
@@ -592,3 +591,16 @@ def test_another_user_starts_at_the_first_free_take(rig, tmp_path):
         picked = client.post("/api/users/select", json={"initials": "MD"}).json()
     controller.close()
     assert picked["settings"]["save_dir"] == f"{data}/Fly1/002"
+
+
+def test_a_save_keeps_the_sessions_set_overrides(rig):
+    config_file = find_config_file(rig[0])
+    sets = ["gui.display_refresh_interval_ms=200"]
+    config = apply_overrides(parse_config(config_file), sets)
+    controller = RecordingController(
+        CameraSystem.pending(), RecordingSettings.from_config(config), config_dir=rig[0]
+    )
+    state = create_app(controller, config, sets=sets).state.app_state
+    state.adopt_config(state.raw_config)
+    controller.close()
+    assert state.config.gui.display_refresh_interval_ms == 200
