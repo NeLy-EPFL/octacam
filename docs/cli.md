@@ -611,7 +611,7 @@ $ octacam twophoton reconcile [OPTIONS] [paths]...
 
 ### `octacam twophoton reassemble`
 
-Stack ThorImage folders still holding per-frame TIFFs (copied by hand, or before stacking existed): one stack per channel, every page compared with its frame, then the frames deleted.
+Stack ThorImage folders still holding per-frame TIFFs (copied by hand, or before stacking existed): one stack per channel, every page compared with its frame, then the frames deleted. A stack already there is replaced only when it holds fewer frames than are left beside it.
 
 **Usage**:
 

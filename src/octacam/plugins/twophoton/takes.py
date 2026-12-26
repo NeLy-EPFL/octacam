@@ -9,8 +9,10 @@ import json
 import logging
 from pathlib import Path
 
+from octacam.files import atomic_write_text
 from octacam.plugins.twophoton.layout import (
     MATCH_FILENAME,
+    PARKED_PREFIX,
     PENDING_FILENAME,
     TAKE_INFO_FILENAME,
     info_file,
@@ -38,8 +40,7 @@ def read_json(path: Path) -> dict | None:
 def write_json(path: Path, data: dict) -> bool:
     """Write *data* to *path* (its folder created); False when that failed."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2) + "\n")
+        atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     except OSError as e:
         log.warning("twophoton: could not write %s: %s", path, e)
         return False
@@ -132,14 +133,21 @@ def stopped_early(summary: dict) -> bool:
 def current_take_dest(dest: Path, start_time_s: float | None) -> Path:
     """Where the take transferred to *dest* is now: *dest*, or the renumbered
     `RecordingN_*` sibling with the same start, so a re-run copies into it
-    rather than re-creating *dest*.
+    rather than re-creating *dest* (whose name another take may have by now).
     """
-    if dest.is_dir() or start_time_s is None or not dest.parent.is_dir():
+
+    def start_of(folder: Path) -> float | None:
+        if not recording_summary_path(folder).is_file():
+            return None  # a 2P-only session, or no take yet
+        return start_s(summary_of(folder))
+
+    if start_time_s is None or not dest.parent.is_dir():
         return dest
-    for candidate in sorted(dest.parent.glob("Recording*")):
-        if not recording_summary_path(candidate).is_file():  # a 2P-only session
-            continue
-        start = start_s(summary_of(candidate))
+    if dest.is_dir() and start_of(dest) in (None, start_time_s):
+        return dest
+    renamed = [*dest.parent.glob("Recording*"), *dest.parent.glob(f"{PARKED_PREFIX}*")]
+    for candidate in sorted(renamed):
+        start = start_of(candidate)
         if start is not None and abs(start - start_time_s) < 1e-3:
             return candidate
     return dest

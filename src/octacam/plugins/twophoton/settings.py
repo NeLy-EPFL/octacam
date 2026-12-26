@@ -37,11 +37,13 @@ class TwoPhotonSettings(BaseModel):
     """`source`: the share's root, whose experiment folders hold the ThorSync
     (`SyncData*`) and ThorImage folders; empty disables the 2P processing.
 
-    Pairing: a take's 2P folders are found by the ThorSync signals (`DI/Cameras`
-    edges = the take's frames) when `verify_with_signals`, among folders within
-    `verify_window_s` of it; else by start time within `match_window_s` (the
-    take starts on ThorImage's trigger). A folder is copied once quiet for
-    `settle_s`.
+    Pairing: a take starts on ThorImage's trigger, so its 2P folders are those
+    that started with it, within `match_window_s`. With `verify_with_signals` the
+    ThorSync signals (`DI/Cameras` edges = the take's frames) decide among those
+    within 30 s (`matching.START_GAP_S`), or `match_window_s` if that is longer.
+    When none did, `verify_window_s` is how far apart the two computers' clocks
+    may be: one offset must then explain the takes (`matching._clock_offset`). A
+    folder is copied once quiet for `settle_s`.
 
     Copying: `assemble_tiff_stacks` turns ThorImage's per-frame TIFFs into one
     stack per channel (and FastZ plane); `attribute_unclaimed_to_fly` files 2P
@@ -53,6 +55,9 @@ class TwoPhotonSettings(BaseModel):
     Renders (last): `render_synced_video` (behavior + 2P side by side, with the
     two channels' colors and FastZ projection below) and `render_zstack_mip`
     (each anatomical Z-stack's max projections).
+
+    `skip_folders`: folders at the top of the destination that hold no recordings
+    (analysis outputs): every run lists the others.
 
     `delete_share_data`: with `[transfer].delete_after_transfer`, also delete
     each share folder once its copy is verified at the destination (paired or
@@ -82,6 +87,7 @@ class TwoPhotonSettings(BaseModel):
     synced_fastz_projection: Literal["mean", "max"] = "mean"
     render_zstack_mip: bool = True
     airflow_logs: str = ""
+    skip_folders: list[str] = ["analysis"]
     delete_share_data: bool = False
 
     @property

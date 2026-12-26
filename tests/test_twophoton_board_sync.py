@@ -3,6 +3,7 @@ model, its fallbacks for a stopped-early capture, the sidecar and the render.
 """
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,37 @@ def test_a_stopped_early_capture_borrows_the_session_s_period(tmp_path):
     assert alone is not None
     assert alone["twop_period_ms"] == pytest.approx(1000 / 15.312)
     assert "nominal" in alone["twop_period_from"]
+
+
+def test_a_take_processed_on_its_own_borrows_its_day_s_period(tmp_path):
+    # Processed again without the day's others, a stopped take fell back on the
+    # nominal rate, over a better model: 0.3 s off by 2P frame 4000.
+    dest, share, day = tmp_path / "dest", tmp_path / "share", "261014_exp"
+    share.mkdir()
+    stopped = {"reason": "thorimage", "edges": 1142, "high_ms": 75148, "run_ms": 78005}
+    _take(dest / day, "Recording1_Synced", stop=STOP)
+    take = _take(tmp_path / "rec" / day, "002", stop=stopped, frames=7800)
+    (take / "camera_RF.mp4").write_bytes(b"video")
+    info = take / "octacam_recording"
+    summary = json.loads((info / "recording_summary.json").read_text())
+    summary |= {
+        "relative_directory": f"{day}/Fly3/002",
+        "start_time_ns": 1_791_000_000_000_000_000,
+        "duration_s": 78.0,
+    }
+    (info / "recording_summary.json").write_text(json.dumps(summary))
+    (info / "octacam_config.toml").write_text(
+        f'[transfer]\ndirectory = "{dest.as_posix()}"\n[[plugins]]\n'
+        f'name = "twophoton"\n[plugins.options]\nsource = "{share.as_posix()}"\n'
+        "write_manifest = false\nreconcile_recordings = false\n"
+    )
+    shutil.copytree(take, dest / day / "Fly3" / "002")
+    args = ["process", str(take), "--no-transcode", "--no-grid"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    model = read_board_sync(dest / day / "Fly3" / "002")
+    assert model is not None
+    assert model["twop_period_from"].startswith("median of 1 completed take")
 
 
 def test_only_takes_without_thorsync_get_the_sidecar(tmp_path):

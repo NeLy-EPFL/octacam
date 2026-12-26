@@ -32,18 +32,19 @@ checksum = true
 | `airflow_logs` | `""` | airflow_control's log folder (e.g. `~/airflow_control_logs`): a take without ThorSync gets the air commands logged during it. |
 | `stop_idle_ms` | `2000` | The ThorSync input quiet this long means ThorImage stopped (at least 200). |
 | `max_duration_s` | `3600` | A synced take's safety limit. |
-| `match_window_s` | `5` | Pairing by start time: a take and a 2P folder starting this close. |
-| `verify_window_s` | `3600` | ThorSync folders this close to a take are checked by their signals. |
+| `match_window_s` | `5` | Pairing by start time alone: a take and its 2P folder start this close. Pairing by signals allows 30 s, or this when it is longer. |
+| `verify_window_s` | `3600` | How far apart the clocks of the two computers may be. Used only when no 2P data started with the takes; a warning says so. |
 | `settle_s` | `300` | A 2P folder is copied once nothing in it changed for this long. |
 | `verify_with_signals` | `true` | Pair by ThorSync's recorded camera pulses (needs `h5py`). |
 | `assemble_tiff_stacks` | `true` | ThorImage's per-frame TIFFs become one stack per channel (needs `tifffile`). |
 | `attribute_unclaimed_to_fly` | `true` | 2P data no take claims goes under its fly, by ThorImage's names. |
-| `reconcile_recordings` | `true` | Renumber the touched flies' sessions `RecordingN_<Beh/2P/Synced>`. |
+| `reconcile_recordings` | `true` | Number the touched flies' sessions `RecordingN_<Beh/2P/Synced>`. |
 | `write_manifest` | `true` | Rewrite each touched day's `2p_reconciliation.md`. |
 | `render_synced_video` | `true` | Render each paired take's behavior + 2P video. |
 | `synced_green_channel`, `synced_red_channel` | `ChanA`, `ChanB` | The ThorImage channels shown green and red. |
 | `synced_fastz_projection` | `mean` | How a FastZ timepoint's planes are combined (`mean` or `max`). |
 | `render_zstack_mip` | `true` | Render each anatomical Z-stack's max projections. |
+| `skip_folders` | `["analysis"]` | Folders at the top of the destination without recordings. Every run lists all the others: more than a minute for one large folder of analysis outputs. |
 | `delete_share_data` | `false` | With `delete_after_transfer`, delete your share folders once verified at the destination. Set it in your own `[users.<initials>.twophoton]`. |
 
 Each person keeps their own share folder as a user (see
@@ -116,13 +117,16 @@ the generic bucket (below).
 For the recordings of a run that enable the plugin, after their own videos
 and metadata are transferred:
 
-1. **Pair** each armed take with its ThorSync and ThorImage folders: by
-   ThorSync's recorded camera pulses (the take's frame count) when there is a
-   `SyncData` folder, else by start time; copy them into the take as
-   `2P/<name>`, ThorImage's frames as one stack per channel (every page
-   compared with its frame when copies are verified; a capture stopped early
-   is stacked with the frames it recorded, and FastZ as one stack per
-   plane). A take whose 2P data is
+1. **Pair** each armed take with the ThorSync and ThorImage folders that
+   started with it: ThorSync's recorded camera pulses must be the take's frame
+   count when there is a `SyncData` folder, else the start times decide. Keep
+   the clocks of the two computers together (set both from the network): when
+   they are more than 30 s apart, octacam pairs by the one offset that fits the
+   takes and warns, and a single take of a common length can then be paired
+   wrongly. The copies go into the take as `2P/<name>`, ThorImage's frames as
+   one stack per channel (every page compared with its frame when copies are
+   verified; a capture stopped early is stacked with the frames it recorded,
+   and FastZ as one stack per plane). A take whose 2P data is
    still being written waits (`twophoton_pending.json`) and is paired by a
    later run.
 
@@ -135,18 +139,24 @@ and metadata are transferred:
    lands within one camera frame of
    where ThorSync would put it (checked against ThorSync on real takes); a
    capture stopped early in ThorImage borrows the 2P frame period of the
-   day's completed captures. The synced video and scapepp use it in place of
-   ThorSync. The other ThorSync channels are lost; AirFlow is stood in for
-   when `airflow_logs` names airflow_control's log folder: the air commands it
+   day's completed captures, those already at the destination included. The
+   synced video and scapepp use it in place of ThorSync. The other ThorSync
+   channels are lost; AirFlow is stood in for when `airflow_logs` names
+   airflow_control's log folder: the air commands it
    logged during the take go beside it (`octacam_recording/airflow_commands.jsonl`;
    they give the AirFlow sensor's on/off on 99.9 % of camera frames, checked
    against ThorSync). airflow_control logs only changes, so a session counts
    from its first line to its shutdown, a constant flow included.
 2. **Sweep** the share for settled 2P data no take claims, filed under its
-   fly when ThorImage's name tells which, else in the generic bucket.
+   fly when ThorImage's name tells which, else in the generic bucket. Data that
+   started with a take you have not processed yet stays on the share for it: the
+   log names the take. Process that take, or delete its recording, and the next
+   run takes the data.
 3. **Rewrite** the touched days' `2p_reconciliation.md`.
-4. **Renumber** the touched flies' sessions into one sequence. From here the
-   data is at its final place.
+4. **Number** the touched flies' new sessions. A session keeps its number:
+   after you delete one, the others stay as they are. Only a session that
+   started before numbered ones and comes in later renumbers its fly. From here
+   the data is at its final place.
 5. After the grids: render the synced behavior + 2P videos and the Z-stack
    projections.
 
@@ -161,9 +171,17 @@ verified: a paired take's, and 2P-only data the sweep files (a Z-stack, a
 test). Each person decides for their own data: set it in your
 `[users.<initials>.twophoton]` table (the recording's snapshot keeps it); a
 user who does not keeps their 2P data on the imaging PC, copied but not
-deleted. Nothing outside the user's `source` folder is ever deleted. The share's account needs delete rights on the 2P PC for that (on a
-`noperm` CIFS mount the Windows server alone decides); without them octacam
-says so once and keeps going. `octacam twophoton verify` tells which folders
+deleted. Nothing outside the user's `source` folder is ever deleted, and a
+folder stays when any file of it is missing from the copy, changed since or
+cannot be read (the log says which). A ThorSync folder shared by several takes
+goes only once every one of them has its copy.
+
+A folder being deleted is first renamed `<name>.octacam-deleting`. One left with
+that name is safe at the destination; the next run deletes the rest of it.
+
+The share's account needs delete rights on the 2P PC for that (on a `noperm`
+CIFS mount the Windows server alone decides); without them octacam says so once
+and keeps going. `octacam twophoton verify` tells which folders
 are safe to delete, and `octacam twophoton verify --delete --all` (or naming
 the folders) deletes exactly those, for a backlog.
 
@@ -184,6 +202,10 @@ the folders) deletes exactly those, for a backlog.
 
 - `RecordingN_Beh`: behavior only. `RecordingN_2P_<detail>`: 2P only.
   `RecordingN_Synced_<detail>`: both.
+- 2P-only data whose folder name was used before on the same day (the share was
+  cleared in between) never lands in the first one's folder. It goes to
+  `<transfer.directory>/2p_only/<experiment>/<date>_<time>/<name>/`, and the log
+  says so.
 - 2P data octacam cannot attribute to one fly goes to
   `<transfer.directory>/2p_only/<experiment>/<date>/<name>/`: safe, just not
   filed. Rename it by hand, or let
@@ -201,8 +223,8 @@ are read the same way.
 | `octacam twophoton verify [SHARE_FOLDERS] -c <rig>` | Which share folders are verifiably at the destination (read-only; a stacked channel is compared page by page). `--delete` deletes the ones verified under the given folders (or, with `--all`, the whole share folder), inside it only. `--user` uses a user's share folder and destination (also for `sweep`). |
 | `octacam twophoton sweep -c <rig>` | File the share's unclaimed 2P data, pair waiting takes. |
 | `octacam twophoton manifest -c <rig>` | Rewrite every day's `2p_reconciliation.md`. |
-| `octacam twophoton reconcile DAYS_OR_FLIES -c <rig>` | Renumber flies (`--all`: every fly, and group the generic bucket into new flies). |
-| `octacam twophoton reassemble -c <rig> FOLDERS` | Stack ThorImage folders still holding per-frame TIFFs, then delete the frames (`--all`: the whole destination). |
+| `octacam twophoton reconcile DAYS_OR_FLIES -c <rig>` | Number flies' sessions (`--all`: every fly, and group the generic bucket into new flies). |
+| `octacam twophoton reassemble -c <rig> FOLDERS` | Stack ThorImage folders still holding per-frame TIFFs, then delete the frames (`--all`: the whole destination). A stack already there is replaced only when it holds fewer frames than are left beside it. |
 | `octacam twophoton render PATHS` | Render (or re-render with `--force`) synced videos and Z-stack MIPs. |
 | `octacam twophoton board-sync PATHS` | Align takes transferred without ThorSync on the trigger board's clock (give a whole day: its completed captures time the stopped-early ones). A take from before the board's report (2026-10-14) needs `--reference` takes with ThorSync or a report (any day) to measure the rig's scan timing; `--airflow-logs` also attaches airflow_control's air commands. |
 

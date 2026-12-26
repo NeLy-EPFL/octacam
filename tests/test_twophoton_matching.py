@@ -462,6 +462,99 @@ def test_batch_same_sync_folder_verifies_two_different_segments(tmp_path):
     assert match_a.folder is sync and match_b.folder is sync
 
 
+def _series(tmp_path, n, *, spacing_s=300.0, without_thorsync=(), clock_s=0.0):
+    """*n* equally long takes and their 2P data, take k's episode and images
+    named k; no episode for *without_thorsync*, the 2P clock *clock_s* ahead.
+    """
+    takes, folders = [], []
+    for k in range(1, n + 1):
+        start = 1_000_000.0 + k * spacing_s
+        takes.append(TakeInfo(tmp_path / f"take{k}", start, 10.0, [500]))
+        if k not in without_thorsync:
+            folders.append(
+                _make_verifiable_sync_folder(
+                    tmp_path,
+                    "exp",
+                    f"SyncData{k}",
+                    mtime=start + clock_s - 1,
+                    capture_ranges=[(100, 4900)],
+                    cameras_per_segment=[500],
+                    frameout_per_segment=[30],
+                )
+            )
+        folders.append(
+            _make_image_folder_with_timepoints(
+                tmp_path, "exp", f"Fly{k}", u_time=start + clock_s, timepoints=30
+            )
+        )
+    return takes, folders
+
+
+def _pairs(takes, folders, **kwargs):
+    results = match_takes_to_twophoton_batch(
+        takes,
+        folders,
+        match_window_s=5.0,
+        verify_window_s=3600.0,
+        verify_with_signals=True,
+        **kwargs,
+    )
+    return {
+        take.folder.name: {m.folder.path.name: m for m in results[take.folder]}
+        for take in takes
+    }
+
+
+def test_a_take_without_thorsync_never_gets_the_next_take_s_data(tmp_path):
+    # Takes of a day are mostly equally long, so the pulse count alone fits them
+    # all: with ThorSync off for the first take, every later one shifted by one,
+    # "verified".
+    takes, folders = _series(tmp_path, 4, without_thorsync={1})
+    pairs = _pairs(takes, folders)
+    assert set(pairs["take1"]) == {"Fly1"}
+    assert pairs["take1"]["Fly1"].confidence == "timestamp"
+    for k in (2, 3, 4):
+        assert set(pairs[f"take{k}"]) == {f"SyncData{k}", f"Fly{k}"}
+        assert all(m.confidence == "verified" for m in pairs[f"take{k}"].values())
+
+
+@pytest.mark.parametrize("clock_s", [90.0, 200.0])
+def test_clocks_that_disagree_are_matched_by_the_offset_the_takes_share(
+    tmp_path, caplog, clock_s
+):
+    # Two PCs' clocks apart: no capture starts with its take. The offset is the
+    # one most takes agree on, so a missing episode still shifts nothing, even
+    # with another take's capture closer (200 s apart, takes every 300 s).
+    takes, folders = _series(tmp_path, 4, without_thorsync={1}, clock_s=clock_s)
+    pairs = _pairs(takes, folders)
+    assert set(pairs["take1"]) == {"Fly1"}
+    for k in (2, 3, 4):
+        assert set(pairs[f"take{k}"]) == {f"SyncData{k}", f"Fly{k}"}
+    match = pairs["take3"]["SyncData3"]
+    assert match.clock_offset_s == pytest.approx(clock_s - 1, abs=0.1)
+    assert match.gap_s < 1
+    assert "Compare the clocks" in caplog.text
+
+
+def test_a_known_take_s_capture_says_nothing_about_the_clocks(tmp_path):
+    # A take with no 2P data at all, processed alone: the capture 5 min later
+    # belongs to a take waiting to be processed.
+    takes, folders = _series(tmp_path, 2)
+    alone = [f for f in folders if f.path.name.endswith("2")]
+    assert _pairs(takes[:1], alone, other_takes=takes[1:]) == {"take1": {}}
+    assert set(_pairs(takes[:1], alone)["take1"]) == {"SyncData2", "Fly2"}
+
+
+def test_a_spent_episode_is_not_given_to_a_second_take(tmp_path):
+    # Its one capture is take 1's: take 2, started within the match window, must
+    # not get the same folder by time.
+    (take, _), folders = _series(tmp_path, 2)
+    second = TakeInfo(tmp_path / "second", take.start_time + 3, 5.0, [250])
+    pairs = _pairs([take, second], [f for f in folders if f.path.name == "SyncData1"])
+    assert set(pairs["take1"]) == {"SyncData1"}
+    assert pairs["second"] == {}
+
+
 def _make_fastz_image_folder(
     root: Path,
     experiment: str,

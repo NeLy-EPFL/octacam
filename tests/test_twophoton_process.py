@@ -2,6 +2,7 @@
 share: pairing, the sweep, renumbering, and both recording layouts.
 """
 
+import errno
 import json
 import os
 import time
@@ -356,3 +357,27 @@ def test_the_destination_walk_stops_at_the_layout_s_depth(tmp_path, monkeypatch)
     assert [t.path for t in index.takes] == [take]
     assert index.twophoton_dirs == [take / "2P" / "Fly1_Streaming"]
     assert max(len(d.relative_to(tmp_path).parts) for d in walked) <= nas.MAX_DEPTH
+
+    # A folder of analysis outputs (thousands of folders, 80 s over the share)
+    # stays out of it altogether.
+    walked.clear()
+    assert [t.path for t in nas.NasIndex.build(tmp_path, skip=["analysis"]).takes]
+    assert tmp_path / "261020_Exp" in walked and tmp_path / "analysis" not in walked
+
+
+def test_a_share_that_drops_during_the_walk_is_no_empty_day(tmp_path, monkeypatch):
+    # A take the walk could not see has its 2P data swept as nobody's.
+    from octacam.plugins.twophoton import nas
+
+    day = tmp_path / "261020_Exp"
+    day.mkdir()
+    real_scandir = os.scandir
+
+    def scandir(path):
+        if Path(path) == day:
+            raise OSError(errno.EHOSTDOWN, "Host is down", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(OSError, match="Host is down"):
+        nas.NasIndex.build(tmp_path)

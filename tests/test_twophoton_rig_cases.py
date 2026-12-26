@@ -713,15 +713,21 @@ def test_denied_2p_source_deletes_become_one_explicit_warning(
 ):
     # The rig's share has no delete right: one error per folder buried every
     # real warning. Now: one line saying what to do instead.
-    from octacam.plugins.twophoton.copying import remove_sources
+    from octacam.plugins.twophoton.copying import listing, remove_sources
 
     def deny(path, *a, **kw):
         raise PermissionError(13, "Permission denied", str(path))
 
-    monkeypatch.setattr(shutil, "rmtree", deny)
-    srcs = [tmp_path / "PAM7xCI80" / n for n in ("SyncData167", "Fly1_Streaming_001")]
+    monkeypatch.setattr(Path, "rename", deny)
+    srcs = {}
+    for name in ("SyncData167", "Fly1_Streaming_001"):
+        path = tmp_path / "PAM7xCI80" / name
+        path.mkdir(parents=True)
+        (path / "data").write_text("x")
+        srcs[path] = listing(path)
     with caplog.at_level(logging.INFO, logger="octacam"):
         remove_sources(srcs, tmp_path)
+    assert all(p.is_dir() for p in srcs)
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert errors == []
@@ -957,6 +963,59 @@ def test_reassemble_tiffs_assembles_and_deletes_originals(tmp_path):
     assert result.exit_code == 0, result.output
 
 
+def _frames_in(folder):
+    """The value of every frame *folder* holds (`_make_image_folder_2p_flat`'s
+    frame i is filled with i), stacked or not.
+    """
+    import tifffile
+
+    values = []
+    for path in sorted(folder.glob("*.tif")):
+        with tifffile.TiffFile(path) as tf:
+            values += [int(page.asarray()[0, 0]) for page in tf.pages]
+    return values
+
+
+@pytest.mark.parametrize("left", [5, 30])
+def test_reassemble_never_replaces_a_stack_by_fewer_frames(tmp_path, left):
+    # A few frames beside a finished stack passed for a capture stopped early: a
+    # 30-page stack became these 5, and the frames were deleted.
+    dest_root = tmp_path / "dest"
+    folder = _make_image_folder_2p_flat(dest_root / "Fly1", n_frames=30)
+    frames = {p: p.read_bytes() for p in sorted(folder.glob("ChanA_*.tif"))[:left]}
+    config_dir = _rig_config(tmp_path, dest_root)
+    args = ["twophoton", "reassemble", "--config", str(config_dir), "--all"]
+    assert runner.invoke(app, args).exit_code == 0
+    for path, data in frames.items():
+        path.write_bytes(data)
+    result = runner.invoke(app, args)
+    stacked = list(range(1, 31))
+    if left == 30:  # all of them are in the stack: nothing keeps them
+        assert result.exit_code == 0, result.output
+        assert _frames_in(folder) == stacked
+    else:
+        assert result.exit_code == 1
+        assert sorted(_frames_in(folder)) == sorted(stacked + stacked[:left])
+
+
+def test_reassemble_leaves_the_frames_of_a_volume_cut_short(tmp_path):
+    # FastZ stopped mid-volume: the last planes stay as frames beside the plane
+    # stacks. Together they passed for a time series of one more plane.
+    folder = _make_fastz_folder_2p(
+        tmp_path / "dest", "exp", "Fly1", u_time=1000, zsteps=4, timepoints=5
+    )
+    last = sorted(folder.glob("ChanA_*_005.tif"))
+    last[3].unlink()  # the fifth volume has three of its four planes
+    before = sorted(_frames_in(folder))
+    config_dir = _rig_config(tmp_path, tmp_path / "dest")
+    args = ["twophoton", "reassemble", "--config", str(config_dir), "--all"]
+    for _again in range(2):
+        runner.invoke(app, args)
+        assert sorted(_frames_in(folder)) == before
+        assert not (folder / "ChanA.tif").exists()
+    assert len(list(folder.glob("ChanA_Z*.tif"))) == 4
+
+
 def test_reassemble_tiffs_dry_run_touches_nothing(tmp_path):
     pytest.importorskip("tifffile")
     dest_root = tmp_path / "dest"
@@ -1106,6 +1165,8 @@ def test_current_take_dest_finds_a_renamed_take(tmp_path):
     assert current_take_dest(fly / "003", 1500.0) == renamed
     assert current_take_dest(fly / "004", 1600.0) == fly / "004"
     assert current_take_dest(fly / "003", None) == fly / "003"
+    # A later renumber gave the take's name to another one.
+    assert current_take_dest(other, 1500.0) == renamed
     (fly / "003").mkdir()
     assert current_take_dest(fly / "003", 1500.0) == fly / "003"
 
@@ -1282,16 +1343,17 @@ def test_a_user_s_own_table_decides_for_their_share_data(tmp_path):
 
 
 def test_a_share_delete_never_leaves_the_user_s_folder(tmp_path, caplog):
-    from octacam.plugins.twophoton.copying import remove_sources
+    from octacam.plugins.twophoton.copying import listing, remove_sources
 
     root = tmp_path / "windows_share" / "MD"
     inside = root / "Exp" / "SyncData001"
     outside = tmp_path / "windows_share" / "XY" / "Exp" / "SyncData002"
     for d in (inside, outside):
         d.mkdir(parents=True)
+        (d / "Episode001.h5").write_bytes(b"x")
     with caplog.at_level(logging.INFO, logger="octacam"):
-        remove_sources([inside, outside, root], root)
-        remove_sources([outside], None)
+        remove_sources({p: listing(p) for p in (outside, root, inside)}, root)
+        remove_sources({outside: listing(outside)}, None)
     assert not inside.exists()
     assert outside.exists() and root.exists()
     refused = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
@@ -1424,8 +1486,7 @@ def test_sweep_skips_folder_already_present_in_generic_bucket_by_name(tmp_path):
     folder = _make_sync_folder_2p(source_root, "expA", "SyncData102", mtime=two_p_mtime)
     date_str = time.strftime("%y%m%d", time.localtime(two_p_mtime))
     already_there = dest_root / "2p_only" / "expA" / date_str / folder.name
-    already_there.mkdir(parents=True)
-    shutil.copy(folder / "Episode001.h5", already_there / "Episode001.h5")
+    shutil.copytree(folder, already_there)
 
     result = _sweep(source_root, dest_root)
     assert (result.copied, result.failed) == (0, 0)
@@ -2506,7 +2567,7 @@ def test_reconcile_recordings_promotes_generic_bucket_to_new_fly(tmp_path):
         matched_paths=["PAM7xCI63/Fly1_001"],
     )
     # Under a different prefix ("Fly9"): nothing claims it.
-    orphan = dest_root / "2p_only" / "PAM7xCI63" / "260904" / "Fly9_Zstack"
+    orphan = dest_root / "2p_only" / "PAM7xCI63" / "260903" / "Fly9_Zstack"
     orphan.mkdir(parents=True)
     (orphan / "Experiment.xml").write_text(
         '<?xml version="1.0"?><ThorImageExperiment><Date date="x" uTime="2000" />'
@@ -2670,16 +2731,14 @@ def test_reconcile_recordings_dry_run_writes_no_log(tmp_path):
     assert not (dest_root / "day1" / "Fly1" / "reconciliation_log.md").exists()
 
 
-def test_reconcile_puts_a_zstack_and_its_thorsync_in_one_session(tmp_path):
-    # ThorSync is per session: a Z-stack's SyncData (one CaptureOn segment per
-    # slice) belongs in the Z-stack's RecordingN (real 2026-10-14: Fly2's
-    # SyncData171 became a Recording3_2P of its own).
+def _fly_with_a_zstack_apart_from_its_thorsync(dest_root, t0):
+    """A fly numbered 1 to 3: a Z-stack, a synced take, and the Z-stack's ThorSync
+    episode as a session of its own.
+    """
     h5py = pytest.importorskip("h5py")
     import numpy as np
 
-    dest_root = tmp_path / "dest"
     fly = dest_root / "261014_PAM7xCI80" / "Fly2"
-    t0 = 1_791_000_000.0
     zstack = fly / "Recording1_2P_Zstack" / "2P" / "Fly2_Zstack"
     zstack.mkdir(parents=True)
     (zstack / "Experiment.xml").write_text(
@@ -2708,7 +2767,15 @@ def test_reconcile_puts_a_zstack_and_its_thorsync_in_one_session(tmp_path):
         di.create_dataset("Cameras", data=np.zeros((300, 1), np.uint32))
     (sync / "ThorRealTimeDataSettings.xml").write_text("<ThorData/>")
     os.utime(sync / "ThorRealTimeDataSettings.xml", (t0 + 2, t0 + 2))
+    return fly
 
+
+def test_reconcile_puts_a_zstack_and_its_thorsync_in_one_session(tmp_path):
+    # ThorSync is per session: a Z-stack's SyncData (one CaptureOn segment per
+    # slice) belongs in the Z-stack's RecordingN (real 2026-10-14: Fly2's
+    # SyncData171 became a Recording3_2P of its own).
+    dest_root = tmp_path / "dest"
+    fly = _fly_with_a_zstack_apart_from_its_thorsync(dest_root, 1_791_000_000.0)
     result = _reconcile(
         _rig_config(tmp_path, dest_root), dest_root / "261014_PAM7xCI80"
     )
@@ -2722,6 +2789,168 @@ def test_reconcile_puts_a_zstack_and_its_thorsync_in_one_session(tmp_path):
         "SyncData171",
     ]
     assert "SyncData171" in (fly / "reconciliation_log.md").read_text()
+
+
+def test_a_filed_thorsync_folder_stays_with_its_zstack_unread(tmp_path):
+    # Whose it is was read from its signals on every run: once they could not be,
+    # its session was split in two and every later one renamed.
+    dest_root = tmp_path / "dest"
+    fly = _fly_with_a_zstack_apart_from_its_thorsync(dest_root, 1_791_000_000.0)
+    config, day = _rig_config(tmp_path, dest_root), dest_root / "261014_PAM7xCI80"
+    assert _reconcile(config, day).exit_code == 0
+    before = sorted(fly.rglob("*"))
+    (episode,) = fly.rglob("Episode001.h5")
+    episode.write_bytes(b"unreadable")
+    assert _reconcile(config, day).exit_code == 0
+    assert sorted(fly.rglob("*")) == before
+
+
+@pytest.mark.parametrize("stopped_at", range(1, 9))
+def test_a_renumber_stopped_midway_is_finished_by_the_next(
+    tmp_path, monkeypatch, stopped_at
+):
+    # The sessions it had parked under hidden names stayed there for good: they
+    # were takes to the next run, or nothing, but no 2P-only sessions.
+    from octacam.plugins.twophoton.nas import NasIndex
+    from octacam.plugins.twophoton.reconcile import reconcile_flies
+
+    dest_root = tmp_path / "dest"
+    t0 = 1_791_000_000.0
+    fly = _fly_with_a_zstack_apart_from_its_thorsync(dest_root, t0)
+    # An earlier take arrives: every session moves up.
+    _write_take(
+        dest_root,
+        "261014_PAM7xCI80/Fly2/000",
+        start_time_ns=int((t0 - 600) * 1e9),
+        duration_s=10.0,
+    )
+    real, calls = Path.rename, []
+
+    def rename(path, target):
+        calls.append(path)
+        if len(calls) == stopped_at:
+            raise KeyboardInterrupt
+        return real(path, target)
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(Path, "rename", rename)
+        reconcile_flies(NasIndex.build(dest_root), {fly}, dry_run=False)
+        if len(calls) < stopped_at:  # done before that
+            raise KeyboardInterrupt
+    result = _reconcile(_rig_config(tmp_path, dest_root), fly)
+    assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in fly.iterdir() if p.is_dir()) == [
+        "Recording1_Beh",
+        "Recording2_2P_Zstack",
+        "Recording3_Synced_Streaming",
+    ]
+    assert sorted(p.name for p in (fly / "Recording2_2P_Zstack" / "2P").iterdir()) == [
+        "Fly2_Zstack",
+        "SyncData171",
+    ]
+    assert ".reconcile-tmp" not in (fly / "reconciliation_log.md").read_text()
+
+
+def test_an_empty_folder_a_stopped_renumber_made_does_not_block_its_name(tmp_path):
+    dest_root = tmp_path / "dest"
+    fly = dest_root / "day1" / "Fly1"
+    _make_bare_image_folder_2p(fly, "2P_only", "Fly1_Zstack", u_time=1000, mtime=1000)
+    (fly / "Recording1_2P_Zstack" / "2P").mkdir(parents=True)
+    result = _reconcile(_rig_config(tmp_path, dest_root), "--all")
+    assert result.exit_code == 0, result.output
+    assert (fly / "Recording1_2P_Zstack" / "2P" / "Fly1_Zstack").is_dir()
+
+
+def test_a_session_keeps_its_number_until_an_earlier_one_arrives(tmp_path):
+    # Tables and notes name sessions by number: one deleted by hand must not
+    # rename every later one.
+    dest_root = tmp_path / "dest"
+    fly = dest_root / "day1" / "Fly1"
+    config_dir = _rig_config(tmp_path, dest_root)
+
+    def add(name, hour):
+        _write_take(
+            dest_root,
+            f"day1/Fly1/{name}",
+            start_time_ns=hour * 3_600_000_000_000,
+            duration_s=10.0,
+        )
+
+    def numbered():
+        result = _reconcile(config_dir, "--all")
+        assert result.exit_code == 0, result.output
+        return {
+            json.loads((p / "recording_summary.json").read_text())["start_time_ns"]
+            // 3_600_000_000_000: p.name
+            for p in fly.iterdir()
+            if p.is_dir()
+        }
+
+    for hour in (10, 11, 12, 13):
+        add(f"{hour:03d}", hour)
+    assert numbered()[13] == "Recording4_Beh"
+    shutil.rmtree(fly / "Recording2_Beh")
+    add("014", 14)
+    assert numbered() == {
+        10: "Recording1_Beh",
+        12: "Recording3_Beh",
+        13: "Recording4_Beh",
+        14: "Recording5_Beh",
+    }
+    add("009", 9)
+    assert numbered() == {
+        hour: f"Recording{n}_Beh" for n, hour in enumerate((9, 10, 12, 13, 14), 1)
+    }
+
+
+def test_reconcile_never_mixes_the_flies_of_two_days(tmp_path):
+    # Every day has a Fly1, and an experiment runs for weeks: grouped without the
+    # day, both became one fly in the first day folder of that experiment.
+    dest_root = tmp_path / "dest"
+    for day in ("260915", "261014"):
+        start = time.mktime(time.strptime(day, "%y%m%d")) + 36_000
+        _write_take(
+            dest_root,
+            f"{day}_PAM07xCI80/Fly1/001",
+            start_time_ns=int(start * 1e9),
+            duration_s=10.0,
+        )
+        for experiment, name in (("PAM7xCI80", "Fly4_Zstack"), ("42", "Fly1_Zstack")):
+            _make_bare_image_folder_2p(
+                dest_root / "2p_only" / experiment,
+                day,
+                name,
+                u_time=int(start) + 600,
+                mtime=start + 600,
+            )
+    result = _reconcile(_rig_config(tmp_path, dest_root), "--all")
+    assert result.exit_code == 0, result.output
+    filed = sorted(
+        str(p.parent.relative_to(dest_root)) for p in dest_root.rglob("Experiment.xml")
+    )
+    assert filed == [
+        "260915_42/Fly1/Recording1_2P_Zstack/2P/Fly1_Zstack",
+        "260915_PAM07xCI80/Fly2/Recording1_2P_Zstack/2P/Fly4_Zstack",
+        "261014_42/Fly1/Recording1_2P_Zstack/2P/Fly1_Zstack",
+        "261014_PAM07xCI80/Fly2/Recording1_2P_Zstack/2P/Fly4_Zstack",
+    ]
+
+
+def test_reconcile_leaves_a_destination_of_another_depth_alone(tmp_path):
+    # <user>/<day>/<fly>/<take>: every fly of a day was renumbered into one.
+    dest_root = tmp_path / "dest"
+    for n, fly in enumerate(("Fly1", "Fly2")):
+        _write_take(
+            dest_root,
+            f"MD/261014_exp/{fly}/001",
+            start_time_ns=(1000 + n) * 1_000_000_000,
+            duration_s=10.0,
+        )
+    result = _reconcile(_rig_config(tmp_path, dest_root), "--all")
+    assert result.exit_code == 0, result.output
+    day = dest_root / "MD" / "261014_exp"
+    assert (day / "Fly1" / "001").is_dir()
+    assert (day / "Fly2" / "001").is_dir()
 
 
 # --- doctor -------------------------------------------------------------------
