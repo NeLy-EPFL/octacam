@@ -25,7 +25,7 @@
       
       
       <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -33,10 +33,10 @@
       
     
     
-      <link rel="stylesheet" href="../assets/stylesheets/main.ec1eaa64.min.css">
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
       
         
-        <link rel="stylesheet" href="../assets/stylesheets/palette.ab4e12ef.min.css">
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
       
       
 
@@ -55,7 +55,7 @@
       
     
     
-    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -1490,14 +1490,14 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>config_dir</code>: The rig's config directory (<code>octacam_config.toml</code> and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]</li>
+<li><code>config_dir &lt;dir&gt;</code>: The rig's config directory (<code>octacam_config.toml</code> and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
 <li><code>--host &lt;str&gt;</code>: Interface to bind. Keep the loopback default and reach the GUI remotely with <code>ssh -L 8765:127.0.0.1:8765 &lt;rig-hostname&gt;</code>.  [default: 127.0.0.1]</li>
 <li><code>--port &lt;int&gt;</code>: Port to serve on. Default: 8765, or the next free port.</li>
 <li><code>--no-browser</code>: Don't open the web GUI in a browser automatically. Auto-open is also skipped over SSH and on headless sessions.</li>
-<li><code>--plugin &lt;str&gt;</code>: Enable a plugin (repeatable); adds to the config's <code>plugins</code> (e.g. --plugin flywheel). See <code>octacam doctor</code>.</li>
+<li><code>--plugin &lt;name&gt;</code>: Enable a plugin (repeatable); adds to the config's <code>plugins</code> (e.g. --plugin flywheel). See <code>octacam doctor</code>.</li>
 <li><code>--no-plugins</code>: Disable all plugins for this launch, ignoring the config.</li>
 <li><code>--set KEY=VALUE</code>: Override one config key for this launch by its dotted path, <code>table.key=value</code>; repeatable. The value is read as TOML (a list may drop its brackets), and <code>none</code> restores the default.</li>
 <li><code>-u, --user &lt;str&gt;</code>: Who records: initials from the rig config's [users] (their transfer destination and plugin folders). Default: the last user on this machine. See <code>octacam users list</code>.</li>
@@ -1513,7 +1513,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>config_dir</code>: Optional rig config dir. When given, doctor also validates that rig's config, resolves its save/transfer paths, cross-checks declared vs detected cameras, and reports the plugin selection.</li>
+<li><code>config_dir &lt;dir&gt;</code>: Optional rig config dir. When given, doctor also validates that rig's config, resolves its save/transfer paths, cross-checks declared vs detected cameras, and reports the plugin selection.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1534,7 +1534,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>config_dir</code>: Directory to create the config in. Omit to be prompted for one.</li>
+<li><code>config_dir &lt;dir&gt;</code>: Directory to create the config in. Omit to be prompted for one.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1552,7 +1552,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>config_dir</code>: The rig's config directory (<code>octacam_config.toml</code> and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]</li>
+<li><code>config_dir &lt;dir&gt;</code>: The rig's config directory (<code>octacam_config.toml</code> and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1561,7 +1561,7 @@
 <li><code>-o, --out &lt;path&gt;</code>: Save directory, overriding the config's templated <code>record.directory</code> and <code>record.relative_directory</code>.</li>
 <li><code>-y, --yes</code>: Before recording, reflash without asking a serial plugin's board that runs another build of its firmware, or one with an older protocol (a newer protocol, a blank or a foreign board is only warned about).</li>
 <li><code>-F, --force</code>: Overwrite a take in the save directory, and record with cameras missing, without asking. Without a terminal to ask on, both are refused.</li>
-<li><code>--plugin &lt;str&gt;</code>: Enable a plugin (repeatable); adds to the config's <code>plugins</code> (e.g. --plugin flywheel). See <code>octacam doctor</code>.</li>
+<li><code>--plugin &lt;name&gt;</code>: Enable a plugin (repeatable); adds to the config's <code>plugins</code> (e.g. --plugin flywheel). See <code>octacam doctor</code>.</li>
 <li><code>--no-plugins</code>: Disable all plugins for this launch, ignoring the config.</li>
 <li><code>--set KEY=VALUE</code>: Override one config key for this launch by its dotted path, <code>table.key=value</code>; repeatable. The value is read as TOML (a list may drop its brackets), and <code>none</code> restores the default.</li>
 <li><code>-u, --user &lt;str&gt;</code>: Who records: initials from the rig config's [users] (their transfer destination and plugin folders). Default: the last user on this machine. See <code>octacam users list</code>.</li>
@@ -1576,11 +1576,11 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>config_dir</code>: Rig config dir whose serial plugins to check. Optional if --plugin is given.</li>
+<li><code>config_dir &lt;dir&gt;</code>: Rig config dir whose serial plugins to check. Optional if --plugin is given.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
-<li><code>--plugin &lt;str&gt;</code>: Serial plugin whose firmware to manage (e.g. triggerbox); enables it even if not in the config.</li>
+<li><code>--plugin &lt;name&gt;</code>: Serial plugin whose firmware to manage (e.g. triggerbox); enables it even if not in the config.</li>
 <li><code>--device &lt;str&gt;</code>: Serial device override (e.g. /dev/ttyACM0 or auto).</li>
 <li><code>-y, --yes</code>: Flash without prompting when out of date.</li>
 <li><code>--check</code>: Report only; exit nonzero if any board is out of date. Never flashes.</li>
@@ -1596,7 +1596,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>config_dir</code>: The rig's config directory (<code>octacam_config.toml</code> and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]</li>
+<li><code>config_dir &lt;dir&gt;</code>: The rig's config directory (<code>octacam_config.toml</code> and its camera files), or a recording folder, whose config snapshot it uses.  [default: .]</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1620,7 +1620,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>paths...</code>: Recording folders, or directories to search for them (default: the current directory).</li>
+<li><code>paths... &lt;list[Path]&gt;</code>: Recording folders, or directories to search for them (default: the current directory).</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1640,7 +1640,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>paths...</code>: Recording folders (or parent directories with -r). Omit when using --last/--session-id/--all.</li>
+<li><code>paths... &lt;list[Path]&gt;</code>: Recording folders (or parent directories with -r). Omit when using --last/--session-id/--all.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1653,7 +1653,7 @@
 <li><code>--no-transfer</code>: Skip transferring to the [transfer] destination.</li>
 <li><code>--ignore-capture</code>: Do not pause while an octacam gui/record holds the cameras on this machine. Processing then competes with capture for CPU/GPU/disk.</li>
 <li><code>--force</code>: Re-transcode and rebuild grids even when the output already exists. By default existing transcode/grid outputs are skipped (as the transfer step skips files already at the destination).</li>
-<li><code>-c, --config &lt;directory&gt;</code>: Fallback config dir for recordings that lack an embedded octacam_config.toml (older recordings). Normally not needed.</li>
+<li><code>-c, --config &lt;dir&gt;</code>: Fallback config dir for recordings that lack an embedded octacam_config.toml (older recordings). Normally not needed.</li>
 <li><code>-d, --delete-source</code>: Delete each source .mkv/.raw once it transcodes successfully. The recording's summary, timestamps and config snapshot are kept.</li>
 <li><code>--delete-after-transfer</code>: Remove each local recording once every file in it is accounted for at the [transfer] destination (after its grids are built from it): each copy content-verified, and a .mkv/.raw capture once its transcoded mp4 is there (captures are not copied). A folder with any other file missing there is kept. Default: the config's [transfer].delete_after_transfer.</li>
 <li><code>--no-delete-after-transfer</code>: Keep the local recordings even when the config's [transfer].delete_after_transfer is set.</li>
@@ -1697,7 +1697,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>[JOB]</code>: Job id (from <code>octacam jobs list</code>). Omit for the most recent job.</li>
+<li><code>JOB &lt;str&gt;</code>: Job id (from <code>octacam jobs list</code>). Omit for the most recent job.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1711,7 +1711,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>[JOB]</code>: Job id (from <code>octacam jobs list</code>). Omit for the most recent job.</li>
+<li><code>JOB &lt;str&gt;</code>: Job id (from <code>octacam jobs list</code>). Omit for the most recent job.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1725,7 +1725,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>[JOB]</code>: Job id (from <code>octacam jobs list</code>). Omit for the most recent job.</li>
+<li><code>JOB &lt;str&gt;</code>: Job id (from <code>octacam jobs list</code>). Omit for the most recent job.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1739,7 +1739,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>[JOB]</code>: Job id (from <code>octacam jobs list</code>). Omit for the most recent job.</li>
+<li><code>JOB &lt;str&gt;</code>: Job id (from <code>octacam jobs list</code>). Omit for the most recent job.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1815,7 +1815,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>config_dir</code>: The rig's config directory.  [required]</li>
+<li><code>config_dir &lt;dir&gt;</code>: The rig's config directory.  [required]</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1829,8 +1829,8 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>config_dir</code>: The rig's config directory.  [required]</li>
-<li><code>initials</code>: 2 to 4 capital letters, like MD.  [required]</li>
+<li><code>config_dir &lt;dir&gt;</code>: The rig's config directory.  [required]</li>
+<li><code>initials &lt;str&gt;</code>: 2 to 4 capital letters, like MD.  [required]</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1866,11 +1866,11 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>paths...</code>: Only these experiment (or 2P) folders on the share.</li>
+<li><code>paths... &lt;list[Path]&gt;</code>: Only these experiment (or 2P) folders on the share.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
-<li><code>-c, --config &lt;directory&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
+<li><code>-c, --config &lt;dir&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
 <li><code>--delete</code>: Delete the share folders found identical at the destination (only inside the share folder): those under PATHS, or every one with --all.</li>
 <li><code>--all</code>: With --delete: the whole share folder.</li>
 <li><code>-u, --user &lt;str&gt;</code>: A <code>[users.&lt;initials&gt;]</code> of the rig: their destination, share folder and 2P options (delete_share_data) instead of the rig's.</li>
@@ -1884,7 +1884,7 @@
 </code></pre></div>
 <p><strong>Options</strong>:</p>
 <ul>
-<li><code>-c, --config &lt;directory&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
+<li><code>-c, --config &lt;dir&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
 <li><code>-u, --user &lt;str&gt;</code>: A <code>[users.&lt;initials&gt;]</code> of the rig: their destination, share folder and 2P options (delete_share_data) instead of the rig's.</li>
 <li><code>--dry-run</code>: List what would be done, change nothing.</li>
 <li><code>-v, --verbose</code>: Debug messages, and a traceback on errors.</li>
@@ -1897,7 +1897,7 @@
 </code></pre></div>
 <p><strong>Options</strong>:</p>
 <ul>
-<li><code>-c, --config &lt;directory&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
+<li><code>-c, --config &lt;dir&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
 <li><code>--dry-run</code>: List what would be done, change nothing.</li>
 <li><code>-v, --verbose</code>: Debug messages, and a traceback on errors.</li>
 <li><code>--help</code>: Show this message and exit.</li>
@@ -1909,11 +1909,11 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>paths...</code>: Day (experiment) or fly folders on the destination.</li>
+<li><code>paths... &lt;list[Path]&gt;</code>: Day (experiment) or fly folders on the destination.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
-<li><code>-c, --config &lt;directory&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
+<li><code>-c, --config &lt;dir&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
 <li><code>--all</code>: Every fly on the destination (slow over a share), and turn the generic bucket's groups into new flies.</li>
 <li><code>--dry-run</code>: List what would be done, change nothing.</li>
 <li><code>-v, --verbose</code>: Debug messages, and a traceback on errors.</li>
@@ -1926,11 +1926,11 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>paths...</code>: Folders to search on the destination.</li>
+<li><code>paths... &lt;list[Path]&gt;</code>: Folders to search on the destination.</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
-<li><code>-c, --config &lt;directory&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
+<li><code>-c, --config &lt;dir&gt;</code>: The rig's config directory: its [transfer].directory and the twophoton plugin's <code>source</code> and other options.  [required]</li>
 <li><code>--all</code>: Search the whole destination (slow over a share; the frames of each stacked folder are deleted).</li>
 <li><code>--dry-run</code>: List what would be done, change nothing.</li>
 <li><code>-v, --verbose</code>: Debug messages, and a traceback on errors.</li>
@@ -1943,7 +1943,7 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>paths...</code>: Transferred takes, or any folder above them (searched).  [required]</li>
+<li><code>paths... &lt;list[Path]&gt;</code>: Transferred takes, or any folder above them (searched).  [required]</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
@@ -1967,12 +1967,12 @@
 </code></pre></div>
 <p><strong>Arguments</strong>:</p>
 <ul>
-<li><code>paths...</code>: Transferred takes, or any folder above them (searched).  [required]</li>
+<li><code>paths... &lt;list[Path]&gt;</code>: Transferred takes, or any folder above them (searched).  [required]</li>
 </ul>
 <p><strong>Options</strong>:</p>
 <ul>
-<li><code>-r, --reference &lt;directory&gt;</code>: More takes (or folders above them) to measure this rig's scan timing on, for takes whose board sent no report (before 2026-10-14): ones with ThorSync or a board report, other days too.</li>
-<li><code>--airflow-logs &lt;directory&gt;</code>: airflow_control's log folder: each take aligned here also gets the air commands logged during it (its missing AirFlow channel).</li>
+<li><code>-r, --reference &lt;dir&gt;</code>: More takes (or folders above them) to measure this rig's scan timing on, for takes whose board sent no report (before 2026-10-14): ones with ThorSync or a board report, other days too.</li>
+<li><code>--airflow-logs &lt;dir&gt;</code>: airflow_control's log folder: each take aligned here also gets the air commands logged during it (its missing AirFlow channel).</li>
 <li><code>--dry-run</code>: List what would be done, change nothing.</li>
 <li><code>-v, --verbose</code>: Debug messages, and a traceback on errors.</li>
 <li><code>--help</code>: Show this message and exit.</li>
@@ -2088,10 +2088,10 @@
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.instant", "navigation.tracking", "navigation.sections", "navigation.top", "navigation.footer", "toc.follow", "search.suggest", "search.highlight", "content.code.copy", "content.code.annotate"], "search": "../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "stable", "provider": "mike"}}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.instant", "navigation.tracking", "navigation.sections", "navigation.top", "navigation.footer", "toc.follow", "search.suggest", "search.highlight", "content.code.copy", "content.code.annotate"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "stable", "provider": "mike"}}</script>
     
     
-      <script src="../assets/javascripts/bundle.d7400e89.min.js"></script>
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>
